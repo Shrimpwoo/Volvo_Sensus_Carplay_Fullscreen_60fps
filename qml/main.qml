@@ -23,6 +23,7 @@ Item {
     property int live: 0                          // 0: no, 1: the iPhone is asked, 2: its picture is there, below 0: why it ended
     property int pictureWidth: 0                  // dimensions of the iPhone's picture while it is on the screen
     property int pictureHeight: 0
+    property int videoFps: -2                    // -2: no swap signal, -1: waiting for the first sample
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -109,6 +110,23 @@ Item {
             visible: plane.full && plane.showing && plane.pictureHeight > 0 && plane.pictureHeight < 600
             color: T.text2; font.pixelSize: 24; wrapMode: Text.WordWrap
             text: "For the full size, unplug the iPhone and connect it again. If it stays small, restart the screen without the iPhone."
+        }
+        // afterRendering leaves just these pixels to Qt. The original touch area
+        // stays on top so that even a tap on the digits reaches CarPlay.
+        Rectangle {
+            objectName: "fpsBadge"
+            visible: box.covered && plane.videoFps >= -1
+            anchors.top: parent.top; anchors.right: parent.right
+            width: 56; height: 36
+            color: "#0c1411"
+            Text {
+                objectName: "fpsDigits"
+                anchors.centerIn: parent
+                text: plane.videoFps < 0 ? "--" : String(plane.videoFps)
+                color: "#39ff75"
+                font.pixelSize: plane.videoFps >= 100 ? 22 : 27
+                font.bold: true
+            }
         }
         MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }
     }

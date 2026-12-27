@@ -16,7 +16,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
-STORIES.append("renderthrottle")
+STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal"))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -32,6 +32,8 @@ PKG = os.path.abspath(os.environ.get("APP_PKG") or os.path.join(ROOT, "build", "
 UNIT = os.path.join(os.path.dirname(PKG), "test", STORY)
 MANIFEST = open(os.path.join(PKG, "ManifestFile.ini"), "rb").read().decode("utf-16")
 EXE, APP_ID = re.search(r'ViewProcessName\s*= "([^"]+)"', MANIFEST).group(1), re.search(r"PackageID\s*= (0x\w+)", MANIFEST).group(1)
+with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
+    HAS_FPS = bool(re.search(r"^\s*property\s+int\s+videoFps\b", page.read(), re.M))
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
 R = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
@@ -181,6 +183,7 @@ def call(fn, *args):
 # ---- the stand-ins ----
 files, events, next_handle, locks, last_error, held, soon_done = {}, {}, 100, {}, 0, [], []
 props, links, timers, drawn, updates, tiles = {}, {}, {}, {}, 0, []
+fps_writes = []
 came, out_at, late, rows = 0, None, [], []                                   # signals on their way to the window's thread; when a picture was decoded; how long each took to be drawn
 layout = (0, 0, 0, 0, 0, 0, 0)
 running, free_mb = ["nk.exe", "QtArbiter.exe", "DiPO.exe", EXE], 2000
@@ -404,14 +407,24 @@ def on_call(_uc, at, _size, _):
     elif n == "?fromWCharArray@QString@@SA?AV1@PBGH@Z": t = wstr(arg(1), arg(2)); a = alloc(2 * len(t) + 2); wput(a, t); w32(arg(0), a); r = arg(0)
     elif n.startswith("?utf16@"): r = u32(arg(0))
     elif n.startswith("?fromLocalFile"): w32(arg(0), u32(arg(1))); r = arg(0)
-    elif n.startswith("?setSource"): props["source"] = wstr(u32(arg(1)))
+    elif n.startswith("?setSource"):
+        props["source"] = wstr(u32(arg(1)))
+        if HAS_FPS: props["videoFps"] = -2
     elif n == "??0QVariant@@QAA@H@Z": w32(arg(0), arg(1)); r = arg(0)
     elif n == "??0QVariant@@QAA@ABVQString@@@Z": w32(arg(0), u32(arg(1))); r = arg(0)
     # the unit's network framework
     elif n.startswith("?GetInstance@QVICIF"): r = 0x7000F100
-    elif n.startswith("?setProperty"): props[cstr(arg(1))] = i32(arg(2)); r = 1
+    elif n.startswith("?setProperty"):
+        key, value = cstr(arg(1)), i32(arg(2))
+        props[key] = value
+        if key == "videoFps": fps_writes.append((now, value))
+        r = key != "videoFps" or HAS_FPS   # setProperty returns false for dynamic properties
     elif n.startswith("?rootObject"): r = 0x7000F000
-    elif n.startswith("?connect@"): links[cstr(arg(2))[1:]] = (arg(3), cstr(arg(4))[1:], arg(5)); w32(arg(0), 1); r = arg(0)
+    elif n.startswith("?connect@"):
+        signal = cstr(arg(2))[1:]
+        connected = not (STORY == "noswapsignal" and signal == "frameSwapped()")
+        if connected: links[signal] = (arg(3), cstr(arg(4))[1:], arg(5))
+        w32(arg(0), int(connected)); r = arg(0)
     elif n.startswith("?startTimer"): timers[len(timers) + 1] = [arg(1), now + arg(1), arg(0)]; r = len(timers)
     elif n.startswith("?killTimer"): timers[arg(1)][1] = NEVER
     elif n.startswith("?timerId"): r = u32(arg(0))
@@ -443,7 +456,12 @@ def on_call(_uc, at, _size, _):
     elif n == "glUniform3fv": drawn["hole"] = struct.unpack("<3f", uc.mem_read(arg(2), 12))
     elif n == "glUniform2fv": drawn["part"] = struct.unpack("<2f", uc.mem_read(arg(2), 8))
     elif n == "glViewport": drawn["last"] = tuple(arg(i) for i in range(4))
+    elif n == "glVertexAttribPointer":
+        assert (arg(0), arg(1), arg(2), arg(4)) == (0, 2, 0x1406, 0)   # tightly packed GL_FLOAT xy
+        drawn["vertex_ptr"] = arg(5)
     elif n == "glDrawArrays":
+        assert arg(0) == 5 and arg(1) == 0 and arg(2) in (4, 6)   # GL_TRIANGLE_STRIP
+        drawn["vertices"] = struct.unpack("<%df" % (2 * arg(2)), uc.mem_read(drawn["vertex_ptr"], 8 * arg(2)))
         Textures.draw()
         drawn["at"] = drawn["last"]; drawn["n"] = drawn.get("n", 0) + 1; drawn["when"] = now; out_at is not None and late.append(now - out_at); out_at = None
     uc.reg_write(R[0], int(r) & 0xFFFFFFFF)
@@ -464,6 +482,7 @@ def settings(w, h):
 
 
 class Car:
+    paused = False
     LOW, HIGH, ID, RING = 0x10000, 0x300000, 0x102, 0x70800
     CLIENT, SCREEN, INPUT, THREAD, LIST, TOLD = 0x200000, 0x201000, 0x202000, 0x203000, 0x204000, 0x205000
     UNIT, OURS = (748, 480, 134, 86, 8, 60), (748, 856, 134, 153, 8, 60)
@@ -554,6 +573,7 @@ class Car:
 
         def picture():
             if not c.stream: return
+            if c.paused: soon_done.append((now + 20, picture)); return   # static display, still connected
             n = sent[0]; sent[0] += 1
             units = (settings(*c.size) if not n else []) + [(b"\x21" if n else b"\x25") + bytes([1 + (len(c.sent) * 7 + i) % 255 for i in range(200)]) * (n % 7 * 9 + 1 if n else 150) + b"\7" * (n % 4)]
             wait = c.write(struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
@@ -696,7 +716,8 @@ def advance(ms):
         while came: came -= 1; emit("came()")
         if updates and now >= Textures.next_render:
             updates = 0
-            emit("afterRendering()"); emit("frameSwapped()")
+            emit("afterRendering()")
+            if "frameSwapped()" in links: emit("frameSwapped()")
             if STORY == "renderthrottle": Textures.next_render = now + 33
         if ran and any(t.wake <= now or (t.on and t.on()) for t in threads) or born or pending: continue
         if now >= end: return
@@ -767,6 +788,22 @@ def check_textures(height):
     check("both texture pairs match the %d-row image" % height, sizes == expected, sizes)
 
 
+def check_strip(where, cutout):
+    vertices = drawn.get("vertices", ())
+    if cutout:
+        x, y = 1 - 2 * 56 / 748, 1 - 2 * 36 / 856
+        expected = (-1, 1, x, 1, -1, -1, x, y, 1, -1, 1, y)
+    else:
+        expected = (-1, -1, 1, -1, -1, 1, 1, 1)
+    check(where + (" leaves exactly 56x36 pixels at top right" if cutout else " keeps the complete video quad"),
+          len(vertices) == len(expected) and all(abs(a - b) < 1e-6 for a, b in zip(vertices, expected)), vertices)
+
+
+def check_fps(what, expected, tolerance=0):
+    actual = props.get("videoFps", -1)
+    check(what, abs(actual - expected) <= tolerance, (actual, expected, fps_writes[-6:]))
+
+
 def show():
     connected()
     check("shown on the page: size and iPhone", now_is("car", "size", "live") == (2, 2, 0), props)
@@ -781,6 +818,8 @@ def show():
     check("60 a second on the screen, in whole blocks for the decoder", drawn["n"] > 1100 and Decoder.ports[1][12:14] == [752, 864] and drawn[0x1909][:2] == (748, 856), (drawn["n"], Decoder.ports[1]))
     check("each picture is drawn as soon as it is decoded, not at the next look", len(late) > 1100 and max(late[5:]) < 1, (len(late), max(late), sum(late) / len(late)))
     check_textures(856)
+    check_strip("full view", HAS_FPS)
+    if HAS_FPS: check_fps("full view reports the 60 fresh swaps per second", 60, 1)
     pairs = [pair for pair, _ in Textures.fresh]
     check("fresh frames alternate between two texture pairs without reallocating",
           len(pairs) > 1100 and len(Textures.allocations) == 4 and all(pair == ((11, 12), (13, 14))[i % 2] for i, pair in enumerate(pairs)),
@@ -798,6 +837,7 @@ def show():
     check("a swipe of the same finger, from its very start, and nothing of the tap", Car.touches == [(int(i < 39), x - 10, y - 56) for i, (x, y) in enumerate(way)], Car.touches)
     Car.touches.clear(); press(3, 1); advance(1000); check("a press that the unit does not have does nothing", not Car.touches and len(Car.fingers) == 2)
     place(2); advance(1500)
+    check_fps("closing the tile clears the sample", -1)
     check("closed, the car takes the screen back, and the phone stops", Car.says == [3, 6] and Car.get(Car.SCREEN + 0x1C) == 0 and not Car.stream and Car.get(0xC2ADC) == 6, Car.says)
     check("the touches' place is as before", struct.unpack_from("<4I", Car.mem, Car.INPUT + 0xC) == (10, 424, 748, 480) and Decoder.freed == 1 and props["live"] == 0)
     place(4); check("back in full view it goes on by itself", until(lambda: props["live"] == 2, 5000) and Car.says == [3, 6, 3])
@@ -823,11 +863,44 @@ def renderthrottle():
     check("a slow GUI is visible in the swap intervals", len(pace) >= 2 and
           all(26 <= int(n)*1000/int(span) <= 31 and n == gaps == late and idle == "0"
               for span, n, gaps, late, idle in pace), pace)
+    if HAS_FPS and pace:
+        span, fresh = map(int, pace[-1][:2])
+        check_fps("the counter follows the throttled GUI at about 30 fps", round(fresh * 1000 / span), 1)
     check("the decoder keeps up even when the GUI is throttled",
           re.search(r"\[speed\] a second: (59|60) came, (59|60) decoded, (2[6-9]|30) drawn", log), log[-600:])
     counts = re.findall(r"\[copy\] n=(\d+) .* skipped=(\d+) replaced=(\d+)", log)
     check("the latest picture wins and overwritten frames are counted",
           counts and all(int(n) >= 360 and skip == "0" and abs(int(n)-int(lost)-200) < 3 for n, skip, lost in counts), counts)
+
+
+def fpsidle():
+    connected(); live(); advance(400)
+    check("the packaged CarPlay Full page declares its FPS property", EXE != "CarPlayFull.exe" or HAS_FPS)
+    check_fps("the first partial second has no FPS estimate", -1)
+    advance(1700)
+    check_strip("live video", HAS_FPS)
+    if not HAS_FPS:
+        check_fps("a page without the counter keeps it disabled", -1)
+        return
+    check_fps("the first complete samples reflect the incoming video", 60, 1)
+    Car.paused = True
+    advance(150)    # drain pictures already in the queue
+    fresh, count = len(Textures.fresh), drawn["n"]
+    for _ in range(120):
+        emit("afterRendering()"); emit("frameSwapped()"); advance(20)
+    check("QML-only swaps keep the current image", len(Textures.fresh) == fresh and drawn["n"] >= count + 120)
+    check_fps("a connected but idle stream reads zero despite QML repaints", 0)
+    Car.paused = False
+    advance(2400)
+    check_fps("new video restores the live counter", 60, 1)
+
+
+def noswapsignal():
+    connected(); live(); advance(2400)
+    check("rendering continues without frameSwapped", "frameSwapped()" not in links and len(Textures.fresh) > 120)
+    check_strip("without frameSwapped", False)
+    if HAS_FPS: check_fps("without frameSwapped the FPS value is unavailable", -2)
+    check("no synthetic rate was published", not fps_writes, fps_writes[:6])
 
 
 def texturefallback():
@@ -849,10 +922,15 @@ def small():
     check("touches count from the small picture's corner", Car.touches == [(1, 0, 0), (0, 747, 479)], Car.touches)
     check("the unit's player gets every picture of its own size", len(Car.sent) - Car.played < 2 and Car.player in ("waits", "reads"), (Car.played, len(Car.sent)))
     check_textures(480)
+    advance(1200)
+    check_strip("748x480", False)
+    check_fps("the stock 480-row picture has no FPS counter", -1)
     Car.unplug(); advance(1500)
     check("the iPhone is pulled out: now the size is set", now_is("car", "size", "live") == (1, 2, 0) and picture_size() == Car.OURS and Decoder.freed == 1 and Car.says == [3], (props, Car.says))
     Car.connect(); check("and comes back with the full size, shown at once", until(lambda: props["pictureHeight"] == 856, 6000) and drawn["at"] == place_of(10, 56, 748, 856), props)
     advance(200); check_textures(856)
+    check_strip("reconnection at 748x856", HAS_FPS)
+    check_fps("reconnection starts with a fresh sample window", -1)
 
 
 def menu():
@@ -1005,13 +1083,22 @@ def again():
 
 
 def tile():
-    connected(); live(); advance(1000); place(3); drawn.pop("at", None); n = len(Decoder.given); advance(3000)
+    connected(); live(); advance(1500)
+    if HAS_FPS: check_fps("the counter is active before leaving full view", 60, 1)
+    place(3); drawn.pop("at", None); n = len(Decoder.given); advance(3000)
+    check_strip("home tile", False)
+    check_fps("tile video clears the FPS sample", -1)
     check("on the home screen its lower part goes on, all over the tile and in the same scale", drawn.get("at") == place_of(8, 320, 748, 576) and abs(drawn["part"][1] - 576 / 856) < 1e-6 and now_is("live", "pictureHeight") == (2, 856), (drawn.get("at"), props))
     check("without a new beginning", Car.says == [3] and len(Decoder.given) > n + 150 and Decoder.freed == 0, (Car.says, len(Decoder.given) - n))
     fingers = len(Car.fingers); Car.touch(1, (300, 600), (300, 600)); advance(3); press(3, 1); advance(300)
     Car.touch(1, *[(300, 520 + 8 * i) for i in range(40)]); advance(500)
     check("no touch there is passed on: the unit turns its pages with them", len(Car.fingers) == fingers and not Car.touches, Car.touches)
-    place(4); advance(1000); check("nor in full view later", len(Car.fingers) == fingers, Car.touches)
+    place(4); advance(250)
+    check_strip("restored full view", HAS_FPS)
+    check_fps("the tile's swaps do not affect the next sample", -1)
+    advance(1500)
+    if HAS_FPS: check_fps("the counter restarts after returning to full view", 60, 1)
+    check("nor in full view later", len(Car.fingers) == fingers, Car.touches)
     check("full view has the full size, and touches", drawn["at"] == place_of(10, 56, 748, 856) and drawn["part"] == (1, 1) and tap() and Car.says == [3], (drawn["at"], Car.says))
     Car.menu(0); place(3); advance(2000); Car.menu(6); check("after the reversing camera it comes back in the tile too", until(lambda: Car.says == [3, 3], 5000), Car.says)
     place(2); advance(1500); check("closed, the car has its screen back", props["live"] == 0 and Car.says[-1] == 6 and Decoder.freed == 1, Car.says)

@@ -60,6 +60,8 @@ int screen_start(void);                                /* 0: OpenGL ES cannot be
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 void screen_requested(void);                           /* GUI thread, before scheduling a video redraw */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
+unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */
+void screen_fps_corner(int on);                        /* reserve the 56 x 36 top right corner for the QML counter in full view */
 void screen_hole(int x, int y, int r);                 /* a round place left out of the picture, for a button of yours; r 0: none */
 extern void (*volatile video_came)(void);              /* called for each decoded picture, on the decoder's thread: only pass a signal on */
 extern volatile unsigned video_pictures, screen_drawn; /* how many have been decoded, and drawn */

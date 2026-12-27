@@ -182,9 +182,12 @@ public:
   }
 
   /* the QML is there: show the window if the unit already gave the app its place */
+  bool swapConnected = false;
   void start()
   {
     loaded = true;
+    /* Opt in only on a page with the badge and a working swap callback. */
+    hasCounter = swapConnected && root() && root()->setProperty("videoFps", QVariant(-1));
     /* Video is signal-driven. Only poll at the old rate if the link failed. */
     beat = startTimer(video_came ? 20 : 10, Qt::CoarseTimer);
     if (!sysui) {                                      /* no way to ask the unit: just show it */
@@ -236,6 +239,13 @@ public:
     updateProperty("live", carplay_live, lastLive);
     set("pictureWidth", shown ? carplay_w : 0);
     set("pictureHeight", shown ? carplay_h : 0);
+    bool counter = hasCounter && full && there && last.x == FULL_X && last.y == FULL_Y
+                   && last.width == FULL_W && last.height == FULL_H && carplay_w == FULL_W && carplay_h == FULL_H;
+    if (counter != counting) {
+      counting = counter;
+      screen_fps_corner(counter);
+      startSample();
+    }
     view->quickWindow()->update();
   }
 
@@ -262,6 +272,27 @@ private:
     if (value != saved && root()) { set(name, value); saved = value; }
   }
 
+  /* Sample on the existing GUI timer. No video or QML redraw is requested to
+   * measure a frame. Use elapsed milliseconds even if a timer tick was late. */
+  void startSample()
+  {
+    sampleTime = GetTickCount();
+    sampleFrames = screen_fresh_swaps();
+    updateProperty("videoFps", -1, lastFps);
+  }
+
+  void sampleFps()
+  {
+    unsigned now = GetTickCount(), elapsed = now - sampleTime;
+    if (elapsed < 1000) return;
+    if (elapsed > 2500) { startSample(); return; }  // resume after a long stall
+    unsigned total = screen_fresh_swaps();
+    unsigned fps = ((total - sampleFrames) * 1000u + elapsed / 2) / elapsed;
+    sampleTime = now;
+    sampleFrames = total;
+    updateProperty("videoFps", (int)fps, lastFps);
+  }
+
   void onBeat()
   {
     if (!firstReported && frameCount()) {
@@ -272,6 +303,7 @@ private:
     if (shown != (open() && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0)) show();
     if (!video_came) onPicture();                      /* only where its signal could not be connected */
     if (beats++ % (video_came ? 10u : 20u)) return;
+    if (counting) sampleFps();
     updateProperty("car", carplay_link, lastCar);
     updateProperty("size", carplay_size, lastSize);
     updateProperty("live", carplay_live, lastLive);
@@ -302,6 +334,9 @@ private:
   bool changing, allowed, loaded;
   unsigned frames, blank;
   bool firstReported = false;
+  bool hasCounter = false, counting = false;
+  unsigned sampleTime = 0, sampleFrames = 0;
+  int lastFps = -1;
   int lastCar = -99, lastSize = -99, lastLive = -99;
   int beat;                                            /* the timer of onBeat */
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
@@ -369,7 +404,7 @@ ViewShell *shell_start(QQuickView *view)
   ViewShell *shell = new (ihu_alloc(sizeof(ViewShell) + 64)) ViewShell(view, sysui);
   the_shell = shell;
   if (link_signal(shell, "2came()", shell, "1onPicture()", "a new picture", Qt::QueuedConnection)) video_came = picture_came;      /* queued: from the decoder's thread to the window's */
-  link_signal(view->object(), "2frameSwapped()", shell, "1onFrame()", "frameSwapped", Qt::DirectConnection);
+  shell->swapConnected = link_signal(view->object(), "2frameSwapped()", shell, "1onFrame()", "frameSwapped", Qt::DirectConnection);
   if (screen_start()) link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);
   if (sysui) {
     link_signal(sysui->object(), "2notifyWillSetWidgetState()", shell, "1onWill()", "notifyWillSetWidgetState");

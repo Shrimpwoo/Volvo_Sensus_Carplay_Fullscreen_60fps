@@ -7,17 +7,29 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.6",
-      "versionCode": 7,
-      "summary": "Experimental full-screen CarPlay. 60 fps target, not verified on a vehicle. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.7",
+      "versionCode": 8,
+      "summary": "Green FPS counter in full view (748 x 856). Counts new video frames at Qt buffer swap. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.6.zip",
-      "size": 66859,
-      "sha256": "81124dba19063f382748540e285aa4292b81e4070837ca135d092fed5b4fef12",
+      "url": "packages/0x000000DB-0.1.7.zip",
+      "size": 67624,
+      "sha256": "84759ea58b706c33f8e75825a465e8dc335f9c635dcd745be71b63c665e3a5c2",
       "ihu": [
         "3.2"
       ],
-      "icon": "images/0x000000DB.png"
+      "icon": "images/0x000000DB.png",
+      "versions": [
+        {
+          "version": "0.1.6",
+          "versionCode": 7,
+          "url": "packages/0x000000DB-0.1.6.zip",
+          "size": 66859,
+          "sha256": "81124dba19063f382748540e285aa4292b81e4070837ca135d092fed5b4fef12",
+          "ihu": [
+            "3.2"
+          ]
+        }
+      ]
     }
   ]
 }

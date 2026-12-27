@@ -50,7 +50,7 @@ void carplay_show(int on);                             /* 1: shown whenever your
  * The core never asks for a layout. Consume the indication at most once. */
 int carplay_camera_ready(void);
 int carplay_camera_consume(void);
-void carplay_camera_cancel(void);
+int carplay_allow_full_request(void);                  /* gate page requests during camera dismissal */
 void carplay_end(void);
 
 /* ---- the picture ---- */

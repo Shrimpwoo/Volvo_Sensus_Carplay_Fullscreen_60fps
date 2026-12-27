@@ -187,7 +187,7 @@ public:
 
   void onFull()
   {
-    carplay_camera_cancel();                           /* a manual request supersedes automatic return */
+    if (!carplay_allow_full_request()) return;           /* opening timer or tile tap underneath a camera */
     LOG("[view] full screen asked for");
     if (sysui) sysui->requestFullScreenView();
   }
@@ -196,7 +196,7 @@ public:
   {
     if (!sysui || changing || !carplay_camera_ready()) return;
     /* A long camera session can outlast the normal six-second layout watch.
-     * Refresh before deciding and consume even if already full. Never raise
+     * Refresh before deciding and let a Home transition settle. Never raise
      * a closed app, retry a declined request or force a window activation. */
     applyLayout();
     if (changing || !carplay_camera_consume()) return;

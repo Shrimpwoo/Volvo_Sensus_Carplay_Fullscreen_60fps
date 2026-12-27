@@ -272,6 +272,14 @@ enum { ALL, FIRST, NONE };                             /* what it gets of the st
 static volatile int player_gets;
 static const volatile u32 *guarded;                    /* once the guard runs: how much is in the ring */
 
+/* SysUI's Home transition and the phone stream run on separate clocks.
+ * Use the same confirmed menu sample for the page's own full-screen requests
+ * and the automatic camera return, including when playback is paused. */
+enum { CAM_IDLE, CAM_INTERRUPTED, CAM_WAIT_VIDEO, CAM_READY };
+enum { HOME_SETTLE_MS = 400 };
+static int camera_phase, view_menu = SAID_UNKNOWN;
+static void cancel_camera(void) { __atomic_store_n(&camera_phase, CAM_IDLE, __ATOMIC_RELEASE); }
+
 static int look(void)                                  /* 0: DiPO.exe is not there any more */
 {
   static u32 told[4] = { 99, 99, 99, 99 };
@@ -279,6 +287,8 @@ static int look(void)                                  /* 0: DiPO.exe is not the
   u32 client, saved = 0, session = 0;
   u8 stream = 0;
   if (!peek(CLIENT, &client, 4)) {
+    __atomic_store_n(&view_menu, SAID_UNKNOWN, __ATOMIC_RELEASE);
+    cancel_camera();
     __atomic_store_n(&restore_status, RESTORE_IDLE, __ATOMIC_RELEASE);
     return 0;
   }
@@ -308,6 +318,10 @@ static int look(void)                                  /* 0: DiPO.exe is not the
   if (refused) size = new_size = 0;
   carplay_size = size;
   carplay_link = refused ? LINK_CLOSED : phone ? LINK_PHONE : LINK_READY;
+  __atomic_store_n(&view_menu, (int)is.status, __ATOMIC_RELEASE);
+  if (carplay_link != LINK_PHONE || rival ||
+      (is.status != SAID_CAMERA && is.status != SAID_MEDIA && is.status != SAID_OTHER))
+    cancel_camera();
   if (phase != RESTORE_IDLE) {
     int result = phase;
     if ((known_session && is.session > 1) || refused || ending || carplay_live > LIVE_NO) result = RESTORE_IDLE;
@@ -338,22 +352,43 @@ static int taken;
 static const u8 no = 0;
 static u32 said;                                       /* what the menu itself said last */
 
-/* Restoring the phone stream and restoring the app's layout are independent.
- * Observe the menu on the existing worker poll. Only this worker may arm a
- * return. The GUI may cancel it or consume READY once, even if SysUI refuses. */
-enum { CAM_IDLE, CAM_INTERRUPTED, CAM_WAIT_VIDEO, CAM_READY };
-static int camera_phase, touches_paused;
-static u32 last_full, released_at, buffered_at_take, confirmed_at;
+/* Only the worker can confirm fresh video. The GUI consumes READY once,
+ * even if SysUI declines the request. */
+static int touches_paused;
+static u32 last_full, released_at, buffered_at_take, confirmed_at, resumed_at;
 static int was_full;
 
-void carplay_camera_cancel(void) { __atomic_store_n(&camera_phase, CAM_IDLE, __ATOMIC_RELEASE); }
+int carplay_allow_full_request(void)
+{
+  int menu = __atomic_load_n(&view_menu, __ATOMIC_ACQUIRE);
+  if (menu == SAID_CAMERA) {
+    /* A brief 4 -> 2 -> 3 closes playback. The QML opening timer can
+     * then fire before the camera is gone. Remember that request only
+     * for the open tile and let the worker validate the resumed stream. */
+    if (full == PLACE_TILE && carplay_link == LINK_PHONE) {
+      int idle = CAM_IDLE;
+      __atomic_compare_exchange_n(&camera_phase, &idle, CAM_INTERRUPTED, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    return 0;
+  }
+  if (menu == SAID_CALL || menu == SAID_POPUP || menu == SAID_OFF || (unsigned)menu >= SAID_UNKNOWN) return 0;
+  return __atomic_load_n(&camera_phase, __ATOMIC_ACQUIRE) == CAM_IDLE;
+}
+
 int carplay_camera_ready(void) { return __atomic_load_n(&camera_phase, __ATOMIC_ACQUIRE) == CAM_READY; }
 int carplay_camera_consume(void)
 {
+  /* On Home, the menu can leave camera mode and deliver a fresh frame
+   * while SysUI still reports the old full layout. Give its tile update
+   * one short settling interval, never the whole five-second video wait. */
+  if (full == PLACE_FULL && GetTickCount() - __atomic_load_n(&resumed_at, __ATOMIC_ACQUIRE) < HOME_SETTLE_MS)
+    return 0;
   int ready = CAM_READY;
   if (!__atomic_compare_exchange_n(&camera_phase, &ready, CAM_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
   /* Do not act on a stale sample if the menu worker has stopped polling. */
-  return GetTickCount() - __atomic_load_n(&confirmed_at, __ATOMIC_ACQUIRE) <= 200;
+  int menu = __atomic_load_n(&view_menu, __ATOMIC_ACQUIRE);
+  return (menu == SAID_MEDIA || menu == SAID_OTHER) &&
+         GetTickCount() - __atomic_load_n(&confirmed_at, __ATOMIC_ACQUIRE) <= 200;
 }
 
 static void observe_menu(u32 now)
@@ -379,7 +414,10 @@ static void observe_menu(u32 now)
     next = CAM_IDLE;
   } else {
     if (phase == CAM_INTERRUPTED) { released_at = now; next = CAM_WAIT_VIDEO; }
-    if (next == CAM_WAIT_VIDEO && playing) next = CAM_READY;
+    if (next == CAM_WAIT_VIDEO && playing) {
+      __atomic_store_n(&resumed_at, now, __ATOMIC_RELEASE);
+      next = CAM_READY;
+    }
     if ((next != CAM_IDLE && now - released_at > 5000) || (phase == CAM_READY && !playing))
       next = CAM_IDLE;
     if (full == PLACE_FULL && playing && carplay_w == FULL_W && carplay_h == FULL_H) {
@@ -623,7 +661,7 @@ static void first_size(void)
 static void end_live(int how)
 {
   was_full = 0;
-  carplay_camera_cancel();
+  cancel_camera();
   LOG("[car] end (%d): %u pictures, %u key pictures, %u kB, the largest %u bytes, emptied %u times; decoded %u, drawn %u", how, count.pictures, count.keys, count.bytes >> 10, count.most, count.freed, video_pictures, screen_drawn);
   if (gate.hidden) LOG("[ring] the unit's player: %u pictures kept from it, %u times it was faster", gate.hidden, gate.slipped);
   gate.hidden = gate.slipped = 0;
@@ -828,13 +866,14 @@ void carplay_resize(void)
 }
 void carplay_show(int on)
 {
-  if (!on) carplay_camera_cancel();
+  if (!on) cancel_camera();
   if (on && carplay_live < 0) carplay_live = LIVE_NO;
   wanted = on;
 }
 void carplay_on(int place)
 {
-  if (place == PLACE_NONE || (place == PLACE_FULL && full == PLACE_TILE)) carplay_camera_cancel();
+  /* A transient full layout under the camera does not complete Home. */
+  if (place == PLACE_NONE) cancel_camera();
   full = place;
 }
 void carplay_press(void) { presses++; }

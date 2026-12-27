@@ -23,6 +23,8 @@ STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerara
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
                 "cameraclosed", "cameracall", "camerapopup", "cameraoff", "cameranative", "cameraread",
                 "camerasilentlayout", "camerachanging", "camerasecond"))
+STORIES.extend(("camerahomedismiss", "camerahomelate", "camerahomebounce", "camerahomereopen",
+                "camerahomeafter", "camerahometap"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, "extprefix", *CLOCKS, "pacechange", "restorecancel", "restoreread"))
@@ -1683,6 +1685,61 @@ def camerahome():
     Car.menu(6); advance(4000)
     check("Home before the camera keeps the resumed picture in its tile",
           Car.stream and Car.says == [3, 3] and not full_requests, (Car.says, full_requests))
+
+
+def camerahomedismiss():
+    # Home is handled by SysUI. The app sees only the camera/menu and widget
+    # notifications, whose order relative to the first picture is not fixed.
+    camera_live()
+    Car.menu(0); advance(1100)
+    decoded = Decoder.made
+    if STORY == "camerahomelate":
+        emit("notifyWillSetWidgetState()")
+        Car.menu(6); advance(100)
+        emit("notifyDidSetWidgetState()")   # old full layout still reported
+        advance(1240)
+        check("fresh picture precedes the Home tile", Decoder.made > decoded and
+              props["layoutState"] == 4 and not full_requests, full_requests)
+        place(3)
+    else:
+        if STORY == "camerahomebounce":
+            place(3); place(4)              # temporary full layout under the camera
+        elif STORY == "camerahomereopen":
+            place(2); press(2, 0)          # QML onShownChanged
+            advance(150)
+        place(3)
+        if STORY in ("camerahomereopen", "camerahometap"):
+            advance(400); emit("fullScreenAsked()")    # QML opening timer or tile tap
+            advance(100)
+            if STORY == "camerahomereopen": press(2, 1)
+        advance(550)
+        check("Home does not cover the camera or restart its suspended stream",
+              not full_requests and Car.get(0xC2ADC) == 0 and not Car.stream, full_requests)
+        Car.menu(6)
+    advance(2000)
+    check("Home dismissing the camera restores once after a fresh picture",
+          len(full_requests) == 1 and full_requests[0]["layout"] == 3 and full_requests[0]["status"] == 6
+          and full_requests[0]["phone"] and full_requests[0]["stream"] and full_requests[0]["decoded"] > decoded,
+          full_requests)
+    place(4); advance(900)
+    check("the grant restores the full view and touch input",
+          drawn.get("at") == place_of(10, 56, 748, 856) and tap() and len(full_requests) == 1,
+          (drawn.get("at"), full_requests))
+
+
+camerahomelate = camerahomebounce = camerahomereopen = camerahometap = camerahomedismiss
+
+
+def camerahomeafter():
+    camera_live()
+    Car.menu(0); advance(1100); Car.menu(6); advance(2200)
+    check("camera has closed and full playback has settled", Car.stream and not full_requests)
+    place(3); advance(2000)
+    check("a subsequent normal Home stays in the tile", props["layoutState"] == 3 and not full_requests,
+          full_requests)
+    emit("fullScreenAsked()")
+    check("a later deliberate tile tap can still open full view",
+          len(full_requests) == 1 and full_requests[0]["layout"] == 3, full_requests)
 
 
 def cameraunplug():

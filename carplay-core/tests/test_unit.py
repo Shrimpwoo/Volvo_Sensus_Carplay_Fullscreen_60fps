@@ -19,6 +19,10 @@ STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale",
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recorderror"))
+STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
+                "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
+                "cameraclosed", "cameracall", "camerapopup", "cameraoff", "cameranative", "cameraread",
+                "camerasilentlayout", "camerachanging", "camerasecond"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, "extprefix", *CLOCKS, "pacechange", "restorecancel", "restoreread"))
@@ -197,6 +201,7 @@ fps_writes = []
 priorities = []
 out_at, late, rows = None, [], []
 layout = (0, 0, 0, 0, 0, 0, 0)
+full_requests = []       # SysUI may ignore a request. Only place(4) grants it.
 running, free_mb = ["nk.exe", "QtArbiter.exe", "DiPO.exe", EXE], 2000
 owned = []                                                                   # names that other programs have
 MAY_WRITE = re.compile(re.escape(HOME) + r"data|^\\UH\d\\CarPlay-logs\\view-\d+\.log$", re.I)
@@ -517,7 +522,10 @@ def on_call(_uc, at, _size, _):
     elif n == "ReadProcessMemory":
         a, size = arg(1), arg(3)
         assert files[arg(0)] == "DiPO.exe"
-        if Car.lives and Car.LOW <= a and a + size <= Car.HIGH: uc.mem_write(arg(2), bytes(Car.mem[a:a + size])); w32(arg(4), size); r = 1
+        if Car.status_unavailable and a == 0xC2ADC:
+            Car.status_failures += 1
+            w32(arg(4), 0)
+        elif Car.lives and Car.LOW <= a and a + size <= Car.HIGH: uc.mem_write(arg(2), bytes(Car.mem[a:a + size])); w32(arg(4), size); r = 1
     elif n == "WriteProcessMemory":
         a, size = arg(1), arg(3); assert files[arg(0)] == "DiPO.exe"
         assert a >= 0xC0000, "it writes into the code: %x" % a
@@ -590,6 +598,10 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?activate@"): PictureSignal.post()
     elif n.startswith("?exec@"): return pause("exec", NEVER)
     elif n == "?getWidgetAttribute@QIVIBuiltInSystemUI@@QBA?AUSystemUI_LayoutInfo@@XZ": w32(arg(1), *layout); r = arg(1)
+    elif n == "?requestFullScreenView@QIVIBuiltInSystemUI@@QBAXXZ":
+        assert current is gui, "SysUI must be called on the GUI thread"
+        full_requests.append(dict(time=now, status=Car.get(0xC2ADC), layout=layout[-1],
+                                  phone=Car.phone(), stream=Car.stream, decoded=Decoder.made))
     elif n.startswith("?requestGetStartUp"): w32(arg(1), 0, 0, 0, 0); r = arg(1)
     elif n.startswith("?registerApp"): tiles.append(wstr(u32(arg(1))))
     elif n.startswith("??0"): r = arg(0)
@@ -658,6 +670,7 @@ def settings(w, h):
 
 class Car:
     paused = False
+    status_unavailable, status_failures = False, 0
     LOW, HIGH, ID, RING = 0x10000, 0x300000, 0x102, 0x70800
     CLIENT, SCREEN, INPUT, THREAD, LIST, TOLD = 0x200000, 0x201000, 0x202000, 0x203000, 0x204000, 0x205000
     UNIT, OURS = (748, 480, 134, 86, 8, 60), (748, 856, 134, 153, 8, 60)
@@ -1540,6 +1553,180 @@ def menu():
     live(); Car.menu(3); place(2); advance(1500)
     check("the unit's own CarPlay view comes: nothing is said against it", Car.says[-1] == 3 and Car.get(0xC2ADC) == 3 and Car.stream, Car.says)
     check("the menu was never asked to switch", not Car.asked_menu)
+
+
+def camera_live():
+    connected(); live(); advance(600)       # let the worker observe the live full view
+    check("live full view before the interruption", now_is("layoutState", "car", "live") == (4, 2, 2)
+          and Car.stream and not full_requests, (props, full_requests))
+
+
+def camera_tile():
+    camera_live()
+    if STORY in ("cameralayout", "camerahome"):
+        place(3); advance(1500 if STORY == "camerahome" else 100)
+        Car.menu(0)
+    else:
+        Car.menu(0); advance(200); place(3)
+    advance(7500 if STORY == "cameralong" else 800)
+    if STORY == "camerarapid":
+        Car.menu(6); advance(200); Car.menu(0); advance(900)
+    check("camera keeps the screen, no premature restart or expansion",
+          Car.get(0xC2ADC) == 0 and layout[-1] == 3 and not Car.stream and Car.says == [3]
+          and not full_requests, (Car.says, full_requests))
+
+
+def camera():
+    camera_tile()
+    status = 2 if STORY == "cameramedia" else 6
+    released, decoded = now, Decoder.made
+    Car.menu(status)
+    check("one full view request only after the new stream produces a picture",
+          until(lambda: full_requests, 5000) and len(full_requests) == 1
+          and full_requests[0]["time"] > released and full_requests[0]["status"] == status
+          and full_requests[0]["layout"] == 3 and full_requests[0]["phone"] and full_requests[0]["stream"]
+          and full_requests[0]["decoded"] > decoded, full_requests)
+    advance(8000 if STORY == "camerareject" else 500)
+    check("no retry or self-grant while SysUI leaves the app in its tile", len(full_requests) == 1
+          and now_is("layoutState", "live") == (3, 2) and drawn.get("at") == place_of(8, 320, 748, 576)
+          and Car.says == [3, 3] and not Car.asked_menu, (full_requests, Car.says, props))
+    if STORY == "camerareject": return
+    drawn.pop("at", None); place(4); advance(500)
+    check("SysUI grant restores the whole 748x856 picture", drawn.get("at") == place_of(10, 56, 748, 856)
+          and drawn.get("part") == (1, 1) and now_is("live", "pictureWidth", "pictureHeight") == (2, 748, 856), props)
+    way = [(600 - 10 * i, 500) for i in range(20)]
+    Car.touch(1, *way); advance(500)
+    check("a swipe reaches the resumed picture once, in full-view coordinates",
+          Car.touches == [(int(i < len(way) - 1), x - 10, y - 56) for i, (x, y) in enumerate(way)], Car.touches)
+    check("a tap works after recovery", tap(), Car.touches)
+    place(3); advance(1500)
+    check("manual Home after recovery stays Home", len(full_requests) == 1, full_requests)
+
+
+cameramedia = cameralayout = cameralong = camerarapid = camerareject = camera
+
+
+def cameraoverlay():
+    camera_live()
+    Car.menu(0); advance(200)
+    Car.touch(9, *[(600 - 10 * i, 500) for i in range(20)]); advance(300)
+    check("camera overlay still in layout 4 takes the swipe", layout[-1] == 4 and Car.get(0xC2ADC) == 0
+          and not Car.fingers and not Car.touches, Car.fingers)
+    decoded = Decoder.made
+    Car.menu(6); advance(3000)
+    check("no expansion or delayed camera swipe when already full",
+          Car.stream and Decoder.made > decoded and not full_requests and not Car.fingers and not Car.touches,
+          (full_requests, Car.fingers, Car.touches))
+    check("new touches work once the overlay closes", tap(), Car.touches)
+
+
+def cameraauto():
+    camera_tile()
+    Car.menu(6); place(4); advance(3000)
+    check("SysUI already returned to full view", Car.stream and not full_requests, full_requests)
+    place(3); advance(1500)
+    check("the earlier camera does not undo a later Home action", not full_requests, full_requests)
+
+
+def camerasilentlayout():
+    global layout
+    camera_live()
+    Car.menu(0); advance(8500)     # the normal layout polling timer has expired
+    layout = (8, 320, 748, 576, 8, 499, 3)    # SysUI sends no widget signals
+    advance(500)
+    check("no layout action while the camera owns the screen", not full_requests and props["layoutState"] == 4)
+    Car.menu(6); advance(3000)
+    check("a fresh layout read discovers the tile and requests full view once",
+          len(full_requests) == 1 and props["layoutState"] == 3 and full_requests[0]["layout"] == 3,
+          (full_requests, props))
+    layout = (10, 56, 748, 856, 10, 56, 4)
+    advance(1000)
+    check("an unsignalled SysUI grant is drawn at full size without another request",
+          len(full_requests) == 1 and props["layoutState"] == 4 and drawn.get("at") == place_of(10, 56, 748, 856),
+          (full_requests, drawn.get("at")))
+
+
+def camerachanging():
+    camera_tile()
+    emit("notifyWillSetWidgetState()"); Car.menu(6); advance(2200)
+    check("no full request in the middle of an HMI transaction", Car.stream and not full_requests, full_requests)
+    emit("notifyDidSetWidgetState()"); advance(600)
+    check("the settled tile gets a single request", len(full_requests) == 1, full_requests)
+
+
+def camerasecond():
+    camera_tile()
+    Car.menu(6); advance(2500)
+    check("first interruption gets one request", len(full_requests) == 1, full_requests)
+    place(4); advance(1000)
+    Car.menu(0); place(3); advance(2000)
+    check("no request during the second camera session", len(full_requests) == 1, full_requests)
+    Car.menu(6); advance(3000)
+    check("the second interruption gets its own request", len(full_requests) == 2, full_requests)
+
+
+def cameranoframe():
+    camera_tile()
+    decoded = Decoder.made
+    Car.paused = True
+    Car.menu(6); advance(6500)
+    check("stream flag alone cannot expand a stale picture",
+          Car.stream and Decoder.made == decoded and not full_requests, (Car.stream, full_requests))
+    Car.paused = False
+    advance(2000)
+    check("a late picture after the return window leaves the tile alone",
+          Decoder.made > decoded and not full_requests, full_requests)
+
+
+def camerahome():
+    camera_tile()
+    Car.menu(6); advance(4000)
+    check("Home before the camera keeps the resumed picture in its tile",
+          Car.stream and Car.says == [3, 3] and not full_requests, (Car.says, full_requests))
+
+
+def cameraunplug():
+    camera_tile()
+    Car.unplug(); advance(1200); Car.menu(6); advance(1200)
+    check("unplug cancels recovery", props["car"] == 1 and not full_requests, (props, full_requests))
+    Car.connect(); advance(4000)
+    check("no pending expansion follows the next connection", Car.phone() and not full_requests, full_requests)
+
+
+def camerastop():
+    camera_tile()
+    if STORY == "cameraclosed": place(2)
+    else: press(2, 0)
+    advance(1000); Car.menu(6); advance(3000)
+    check("stopped or closed view stays inactive after camera release",
+          props["live"] == 0 and not Car.stream and not full_requests, (props, full_requests))
+
+
+cameraclosed = camerastop
+
+
+def cameracall():
+    camera_tile()
+    status = {"cameracall": 1, "camerapopup": 5, "cameraoff": 4, "cameranative": 3}[STORY]
+    Car.menu(status); advance(1500)
+    check("intervening menu is left alone", Car.get(0xC2ADC) == status and Car.says == [3]
+          and not full_requests, (Car.says, full_requests))
+    Car.menu(6); advance(4000)
+    check("a later normal screen cannot revive the old camera request", not full_requests, full_requests)
+
+
+camerapopup = cameraoff = cameranative = cameracall
+
+
+def cameraread():
+    camera_live()
+    Car.status_unavailable = True
+    advance(200); place(3); advance(600)
+    Car.status_unavailable = False
+    advance(3500)
+    check("an unreadable status is not evidence of camera status zero",
+          Car.status_failures > 0 and Car.get(0xC2ADC) == 6 and not full_requests,
+          (Car.status_failures, full_requests))
 
 
 def jam():

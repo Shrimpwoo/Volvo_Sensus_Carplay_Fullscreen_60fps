@@ -46,6 +46,11 @@ void carplay_start(void);
 void carplay_resize(void);                             /* the large size from the next connection on. carplay_start does it too, unless the last start ended badly */
 int carplay_restore_status(void);                     /* 0 idle, 1 queued, 2 checking, 3 ready, -1 unconfirmed */
 void carplay_show(int on);                             /* 1: shown whenever your app is on the screen, until 0 or until it fails */
+/* GUI only. A camera interruption may have left this app in a home tile.
+ * The core never asks for a layout. Consume the indication at most once. */
+int carplay_camera_ready(void);
+int carplay_camera_consume(void);
+void carplay_camera_cancel(void);
 void carplay_end(void);
 
 /* ---- the picture ---- */

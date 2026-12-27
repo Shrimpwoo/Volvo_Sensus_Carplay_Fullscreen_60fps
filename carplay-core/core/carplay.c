@@ -35,7 +35,7 @@ enum {
   INPUT = 0xD03AC,                                     /* -> +8: the touch thread; +0xC: x, y, w, h of the picture; +0x38: touches are wanted */
   ASK = 0xD03B9, ASK_NOT = 0xD03BC, STREAM = 0xD03ED   /* bytes: ask the phone for its screen; but do not; a picture stream runs */
 };
-enum { SAID_CAMERA, SAID_CALL, SAID_MEDIA, SAID_CARPLAY, SAID_OFF, SAID_POPUP, SAID_OTHER };
+enum { SAID_CAMERA, SAID_CALL, SAID_MEDIA, SAID_CARPLAY, SAID_OFF, SAID_POPUP, SAID_OTHER, SAID_UNKNOWN };
 enum { OWNER_CAR = 0, OWNER_PHONE = 3 };               /* 1, 2: lent to the car; 4: the phone's for a while */
 
 static HANDLE dipo;
@@ -288,7 +288,10 @@ static int look(void)                                  /* 0: DiPO.exe is not the
   if (is.settings) is.settings += 0x60;
   is.screen = word(SCREEN); is.input = word(INPUT);
   int known_session = peek(SESSION, &session, sizeof session);
-  is.session = known_session ? session : 0; is.status = word(STATUS); is.owner = is.screen ? word(is.screen + 0x1C) : 0;
+  is.session = known_session ? session : 0;
+  /* A failed word() reads as zero, which is also SAID_CAMERA. */
+  if (!peek(STATUS, &is.status, sizeof is.status)) is.status = SAID_UNKNOWN;
+  is.owner = is.screen ? word(is.screen + 0x1C) : 0;
   int known_stream = peek(STREAM, &stream, 1); is.stream = stream;
   if (guarded && !is.stream && (player_gets == ALL || !*guarded)) player_gets = FIRST;
   if (told[0] != is.session || told[1] != is.status || told[2] != is.owner || told[3] != is.stream)
@@ -334,6 +337,60 @@ static void place_touches(const u32 *a)
 static int taken;
 static const u8 no = 0;
 static u32 said;                                       /* what the menu itself said last */
+
+/* Restoring the phone stream and restoring the app's layout are independent.
+ * Observe the menu on the existing worker poll. Only this worker may arm a
+ * return. The GUI may cancel it or consume READY once, even if SysUI refuses. */
+enum { CAM_IDLE, CAM_INTERRUPTED, CAM_WAIT_VIDEO, CAM_READY };
+static int camera_phase, touches_paused;
+static u32 last_full, released_at, buffered_at_take, confirmed_at;
+static int was_full;
+
+void carplay_camera_cancel(void) { __atomic_store_n(&camera_phase, CAM_IDLE, __ATOMIC_RELEASE); }
+int carplay_camera_ready(void) { return __atomic_load_n(&camera_phase, __ATOMIC_ACQUIRE) == CAM_READY; }
+int carplay_camera_consume(void)
+{
+  int ready = CAM_READY;
+  if (!__atomic_compare_exchange_n(&camera_phase, &ready, CAM_IDLE, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+  /* Do not act on a stale sample if the menu worker has stopped polling. */
+  return GetTickCount() - __atomic_load_n(&confirmed_at, __ATOMIC_ACQUIRE) <= 200;
+}
+
+static void observe_menu(u32 now)
+{
+  int phase = __atomic_load_n(&camera_phase, __ATOMIC_ACQUIRE);
+  int normal = is.status == SAID_MEDIA || is.status == SAID_OTHER;
+  int playing = taken && is.status == said && is.owner == OWNER_PHONE && is.stream &&
+                carplay_live == LIVE_YES && video_buffered() != buffered_at_take;
+  if (is.status == SAID_CAMERA || is.status == SAID_CALL || is.status == SAID_POPUP ||
+      is.status == SAID_OFF || is.status >= SAID_UNKNOWN)
+    __atomic_store_n(&touches_paused, 1, __ATOMIC_RELEASE);
+  else if (playing) __atomic_store_n(&touches_paused, 0, __ATOMIC_RELEASE);
+
+  int next = phase;
+  if (is.status == SAID_CAMERA) {
+    /* The tile notification can precede the menu sample. Allow a short
+     * ordering skew, never a previously established home-tile session. */
+    if (phase != CAM_IDLE || (was_full && now - last_full <= 250 && taken))
+      next = CAM_INTERRUPTED;
+    was_full = 0;
+  } else if (!normal || rival) {
+    was_full = 0;
+    next = CAM_IDLE;
+  } else {
+    if (phase == CAM_INTERRUPTED) { released_at = now; next = CAM_WAIT_VIDEO; }
+    if (next == CAM_WAIT_VIDEO && playing) next = CAM_READY;
+    if ((next != CAM_IDLE && now - released_at > 5000) || (phase == CAM_READY && !playing))
+      next = CAM_IDLE;
+    if (full == PLACE_FULL && playing && carplay_w == FULL_W && carplay_h == FULL_H) {
+      last_full = now;
+      was_full = 1;
+    } else if (!playing || now - last_full > 250) was_full = 0;
+  }
+  if (next == CAM_READY) __atomic_store_n(&confirmed_at, now, __ATOMIC_RELEASE);
+  if (next != phase && __atomic_compare_exchange_n(&camera_phase, &phase, next, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    LOG("[car] camera return %d -> %d, place %d", phase, next, full);
+}
 
 static int wait_status(u32 v)                          /* a call is only noted down; its one thread for all of this comes to it later */
 {
@@ -565,6 +622,8 @@ static void first_size(void)
 /* ---- the thread that does all this ---- */
 static void end_live(int how)
 {
+  was_full = 0;
+  carplay_camera_cancel();
   LOG("[car] end (%d): %u pictures, %u key pictures, %u kB, the largest %u bytes, emptied %u times; decoded %u, drawn %u", how, count.pictures, count.keys, count.bytes >> 10, count.most, count.freed, video_pictures, screen_drawn);
   if (gate.hidden) LOG("[ring] the unit's player: %u pictures kept from it, %u times it was faster", gate.hidden, gate.slipped);
   gate.hidden = gate.slipped = 0;
@@ -642,6 +701,8 @@ static DWORD worker(void *unused)
     }
     if (!go || carplay_link != LINK_PHONE) { LOG("[car] %s", !wanted ? "stopped" : !full ? "not on the screen any more" : "the iPhone is gone"); state = 0; end_live(LIVE_NO); continue; }
 
+    if (looked == now) observe_menu(now);
+    if (is.status >= SAID_UNKNOWN) { changed = now; continue; }
     if (taken && is.status != said) {                  /* the menu shows something else: a call, the camera, a message. It has taken the screen back itself */
       LOG("[car] the menu now says %u, it said %u", is.status, said);
       taken = 0; tries = 0; changed = now;
@@ -649,7 +710,8 @@ static DWORD worker(void *unused)
     /* if the menu said "CarPlay" last and this page is there all the same for three seconds, that is out of date */
     if (!taken && (is.status == SAID_MEDIA || is.status == SAID_OTHER ? now - changed > 500 : is.status == SAID_CARPLAY && full == PLACE_FULL && now - changed > 3000)) {
       if (tries++ >= 3 || !take()) { LOGE("[car] given up after %u tries", tries); int how = tries > 3 ? LIVE_NO_PICTURE : LIVE_NO_ANSWER; wanted = 0; state = 0; end_live(how); continue; }
-      since = decoded_at = GetTickCount(); decoded = video_pictures; need_key = 1; lost = 0; given = count.pictures;
+      since = decoded_at = GetTickCount(); decoded = video_pictures; buffered_at_take = video_buffered();
+      need_key = 1; lost = 0; given = count.pictures;
       continue;
     }
     if (is.status == SAID_CAMERA || is.status == SAID_CALL) changed = now;      /* half a second after it ends */
@@ -715,6 +777,9 @@ static DWORD fingers(void *unused)
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
     int n = 0, i, from = -1;
+    if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE)) {
+      mode = PLACE_NONE; done = presses; waits = 0; continue;  /* discard contacts under an overlay, even if the layout stayed full */
+    }
     if (full != mode) { mode = full; done = presses; waits = 0; before = now | 1; }      /* what was touched in the other place is not for this one */
     if (carplay_live == LIVE_YES && !tried++) name_finger = finger_call();
     if (carplay_live != LIVE_YES || !name_finger) { waits = 0; done = presses; continue; }
@@ -761,7 +826,16 @@ void carplay_resize(void)
   if (previous != RESTORE_QUEUED && previous != RESTORE_CHECK)
     __atomic_compare_exchange_n(&restore_status, &previous, RESTORE_QUEUED, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
-void carplay_show(int on) { if (on && carplay_live < 0) carplay_live = LIVE_NO; wanted = on; }
-void carplay_on(int place) { full = place; }
+void carplay_show(int on)
+{
+  if (!on) carplay_camera_cancel();
+  if (on && carplay_live < 0) carplay_live = LIVE_NO;
+  wanted = on;
+}
+void carplay_on(int place)
+{
+  if (place == PLACE_NONE || (place == PLACE_FULL && full == PLACE_TILE)) carplay_camera_cancel();
+  full = place;
+}
 void carplay_press(void) { presses++; }
 void carplay_end(void) { ending = 1; for (int i = 0; i < 100 && ending != 2; i++) Sleep(20); }

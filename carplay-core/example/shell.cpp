@@ -187,8 +187,28 @@ public:
 
   void onFull()
   {
+    carplay_camera_cancel();                           /* a manual request supersedes automatic return */
     LOG("[view] full screen asked for");
     if (sysui) sysui->requestFullScreenView();
+  }
+
+  void resumeAfterCamera()
+  {
+    if (!sysui || changing || !carplay_camera_ready()) return;
+    /* A long camera session can outlast the normal six-second layout watch.
+     * Refresh before deciding and consume even if already full. Never raise
+     * a closed app, retry a declined request or force a window activation. */
+    applyLayout();
+    if (changing || !carplay_camera_consume()) return;
+    if (!allowed || !shown || carplay_link != LINK_PHONE || carplay_live != LIVE_YES ||
+        carplay_w != FULL_W || carplay_h != FULL_H) return;
+    if (last.layoutState == 4) {
+      view->quickWindow()->update();
+    } else if (last.layoutState == 3 && last.width > 0 && last.height > 0) {
+      LOG("[view] camera ended, video resumed in tile: requesting full view once");
+      sysui->requestFullScreenView();
+      watch();                                         /* a grant may also arrive without a widget signal */
+    }
   }
 
   void publishTest()
@@ -434,6 +454,7 @@ private:
     }
     requestLatest(true);
     if (beats++ % (video_came ? 10u : 20u)) return;
+    resumeAfterCamera();
     if (fps_poll()) publishTest();
     if (counting) sampleFps();
     updateProperty("car", carplay_link, lastCar);

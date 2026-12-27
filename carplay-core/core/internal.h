@@ -26,5 +26,13 @@ void video_push(const u8 *p, u32 n, u32 ts, int config);
 int video_room(void);                                  /* how many more video_push takes now */
 void video_stop(void);
 void video_drawn(void);                                /* the picture that video_take gave has been drawn: for the log */
-/* the newest picture: planes of w x h bytes and w/2 x h/2 pairs; 0: none. Drawing thread only; it stays valid until the next call. */
-const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh);
+typedef struct {
+  const u8 *y, *uv;
+  int w, h, pitch, fresh, direct;
+  u32 age, copy;
+} video_frame;
+/* Render thread only. A direct frame borrows an OMX output. Call
+ * video_uploaded after both client-memory reads, including failure paths. */
+int video_take(video_frame *frame);
+void video_uploaded(void);
+void video_direct(int mode);  /* 0 packed copy, 1 contiguous OMX, 2 also strided */

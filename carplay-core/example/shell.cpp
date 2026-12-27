@@ -321,7 +321,15 @@ private:
                         meanMs(s.upload, s.swaps), meanMs(s.submit, s.swaps), meanMs(s.swap, s.swaps) };
     for (int i = 0; i < 5; ++i)
       updateProperty(timingNames[i], elapsed ? ms[i] : -1, lastMs[i]);
+    static const char *const transferNames[5] = { "ageMs", "copyMs", "yMs", "uvMs", "pairCount" };
+    const int path[5] = { meanMs(s.age, s.swaps), meanMs(s.copy, s.copies), meanMs(s.y, s.swaps),
+                          meanMs(s.uv, s.swaps), s.swaps ? (int)s.pairs : -1 };
+    for (int i = 0; i < 5; ++i)
+      updateProperty(transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
+    updateProperty("directFrames", elapsed ? (int)s.direct : 0, lastDirect);
     if (elapsed) {
+      LOGD("[transfer] age=%d copy=%d y=%d uv=%d pairs=%d direct=%u packed=%u",
+           path[0], path[1], path[2], path[3], path[4], s.direct, s.copies);
       LOGD("[pipeline] span=%u in=%d dec=%d buf=%d ui=%d gl=%d fps=%d stalls=%u timer=%u",
            elapsed, lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5], stalls - sampleStalls, rescued);
       LOGD("[timing] queue=%d peak=%u beatmax=%u wait=%d upload=%d submit=%d swap=%d signals=%u waits=%u swaps=%u",
@@ -391,6 +399,7 @@ private:
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
   int lastMs[5] = { -1, -1, -1, -1, -1 };
+  int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1;
   int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
   int lastCar = -99, lastSize = -99, lastLive = -99;
   int beat;                                            /* the timer of onBeat */

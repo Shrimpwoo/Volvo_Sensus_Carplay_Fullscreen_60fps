@@ -18,6 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
+DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror")
+PAIR_TRIAL = ("pairfast", "pairsame", "pairfail")
+STORIES.extend((*DIRECT, "extprefix", *PAIR_TRIAL))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -34,8 +37,11 @@ UNIT = os.path.join(os.path.dirname(PKG), "test", STORY)
 MANIFEST = open(os.path.join(PKG, "ManifestFile.ini"), "rb").read().decode("utf-16")
 EXE, APP_ID = re.search(r'ViewProcessName\s*= "([^"]+)"', MANIFEST).group(1), re.search(r"PackageID\s*= (0x\w+)", MANIFEST).group(1)
 FPS_KEYS = ("inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps")
+TIMING_KEYS = ("queueMs", "waitMs", "uploadMs", "submitMs", "swapMs")
+TRANSFER_KEYS = ("ageMs", "copyMs", "yMs", "uvMs", "pairCount", "directFrames")
 with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
-    FPS_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+Fps)\b", page.read(), re.M))
+    INT_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+)\b", page.read(), re.M))
+    FPS_PROPS = {name for name in INT_PROPS if name.endswith("Fps")}
 HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
@@ -187,6 +193,7 @@ def call(fn, *args):
 files, events, next_handle, locks, last_error, held, soon_done = {}, {}, 100, {}, 0, [], []
 props, links, timers, drawn, updates, tiles = {}, {}, {}, {}, 0, []
 fps_writes = []
+priorities = []
 out_at, late, rows = None, [], []
 layout = (0, 0, 0, 0, 0, 0, 0)
 running, free_mb = ["nk.exe", "QtArbiter.exe", "DiPO.exe", EXE], 2000
@@ -197,6 +204,32 @@ MAY_WRITE = re.compile(re.escape(HOME) + r"data|^\\UH\d\\CarPlay-logs\\view-\d+\
 class Decoder:
     comp, cb, state, ports, buffers, inputs, free_out, given, made, freed, delay, deaf, ready = 0, 0, 1, {}, {0: [], 1: []}, [], [], [], 0, 0, 0, False, 0
     use, open_ = "", 0
+    # A buffer is unavailable to GLES as soon as it is returned or released.
+    client = {}
+
+    @classmethod
+    def recycle(cls, b):
+        assert b != Textures.reading, "OMX recycled a picture between the two client-memory uploads"
+        cls.client.pop(b, None)
+
+
+def nv12_fixture():
+    """Distinct visible planes, right-edge padding and an eight-row gap before UV."""
+    visible, padded = [], bytearray()
+    for plane, height in enumerate((856, 428)):
+        rows = []
+        for j in range(height):
+            row = bytes([(j + 53 * plane) % 251]) * 748
+            if not j: row = (b"\xc0" if plane else b"\x51") * 8 + row[8:]
+            rows.append(row)
+            padded.extend(row + b"\xfa" * 20)
+        visible.append(b"".join(rows))
+        padded.extend(b"\xfb" * (768 * (4 if plane else 8)))
+    return visible, bytes(padded)
+
+
+if STORY in DIRECT:
+    visible_planes, padded_picture = nv12_fixture()
 
 
 class PictureSignal:
@@ -229,9 +262,53 @@ class Textures:
     next_render = 0
     rate = {"render28": 28, "render8": 8}.get(STORY, 0)
     fresh_at = []
+    # A valid extension changes Qt's pre-existing pixel-store state. An almost
+    # matching name must never authorize touching any of the three parameters.
+    qt_unpack = {0x0CF2: 991, 0x0CF3: 2, 0x0CF4: 3} if STORY in DIRECT else {}
+    unpack = qt_unpack.copy()
+    extensions = (b"GL_EXT_unpack_subimage GL_OES_EGL_image" if STORY in DIRECT else
+                  b"GL_EXT_unpack_subimageX XGL_EXT_unpack_subimage GL_OES_EGL_image" if STORY == "extprefix" else b"")
+    extension_ptr = extension_queries = 0
+    reading, planes = None, set()
+    direct_draws, upload_sources = [], {}
+    slow_uploads, trial_started = 0, None
+    retry_failed = False
+
+    @classmethod
+    def check_plane(cls, data, height):
+        # Require an exact live decoder address, or one of the packed NV12 planes.
+        # In particular, accepting a returned buffer just because its bytes still
+        # look intact would mask a lifetime bug.
+        uv = cls.active == 1
+        origin = data - (768 * 864 if uv else 0)
+        owner = next((b for b, base in Decoder.client.items() if base == origin), None)
+        if owner is not None:
+            assert STORY in DIRECT and cls.failed is None, "unexpected direct upload"
+            assert owner not in Decoder.free_out and owner in Decoder.buffers[1]
+            assert cls.reading in (None, owner) and cls.active not in cls.planes
+            cls.reading = owner
+            cls.planes.add(cls.active)
+            if len(cls.planes) == 2:
+                cls.reading = None
+                cls.planes.clear()
+        elif STORY in DIRECT or STORY == "extprefix":
+            assert sizes.get(data - (748 * 856 if uv else 0)) == 748 * 856 * 3 // 2, "unknown packed plane"
+        pixels = (384 if uv else 768) if owner is not None else 0
+        if cls.qt_unpack:
+            assert cls.unpack == {0x0CF2: pixels, 0x0CF3: 0, 0x0CF4: 0}, (cls.unpack, pixels)
+        pitch = 768 if owner is not None else 748
+        row = bytes(uc.mem_read(data + pitch * 3, 748))
+        if STORY in DIRECT:
+            raw = bytes(uc.mem_read(data, pitch * height))
+            image = raw if pitch == 748 else b"".join(raw[i:i+748] for i in range(0, len(raw), pitch))
+            base = visible_planes[cls.active]
+            assert image == base[:3*748] + row + base[4*748:], "damaged visible plane or padding leak"
+            assert row == bytes((7 * i + row[0]) % 251 for i in range(748))
+        return row, owner
 
     @classmethod
     def upload(cls, allocate):
+        global now
         tex = cls.bound[cls.active]
         fmt, data = arg(6), arg(8)
         assert 11 <= tex < cls.next_id and fmt == (0x1909, 0x190A)[cls.active], (tex, fmt, cls.active)
@@ -243,13 +320,36 @@ class Textures:
             size = (arg(4), arg(5))
             assert (arg(2), arg(3)) == (0, 0) and cls.images[tex][:2] == size, (tex, size)
         # A whole nonuniform row includes the 44 bytes after the last 64-byte block.
-        row = bytes(uc.mem_read(data + 748 * 3, 748))
+        row, owner = cls.check_plane(data, size[1])
+        if allocate and STORY == "pairfail" and tex >= 15 and cls.failed is None:
+            cls.error, cls.failed = 0x0505, (len(cls.fresh), row)
+            return
         if allocate and STORY == "texturefallback" and tex >= 13 and cls.failed is None:
             cls.error, cls.failed = 0x0505, (len(cls.fresh), row)   # GL_OUT_OF_MEMORY, once
+            return
+        if not allocate and STORY in PAIR_TRIAL:
+            # Deliberately spend virtual time in the GL calls, not in the
+            # preceding read or the swap. The trial accelerates both planes.
+            quick = STORY == "pairfast" and cls.trial_started is not None
+            now += ((2, 1) if quick else (8, 4))[cls.active]
+            if cls.trial_started is None and cls.uploaded: cls.slow_uploads += 1
+        if STORY == "directslow" and owner is not None:
+            now += 5
+        if not allocate and STORY in ("directerror", "retryerror") and owner is not None and cls.reading is None:
+            # The first plane succeeded. Both planes must now be retried from
+            # staging memory before allowing a draw, with this exact row.
+            cls.error, cls.failed = 0x0502, (len(cls.fresh), row)
+            cls.uploaded.clear()
+            return
+        if STORY == "retryerror" and cls.failed and not cls.retry_failed and cls.active == 0:
+            assert owner is None and row == cls.failed[1]
+            cls.error, cls.retry_failed = 0x0505, True
+            cls.uploaded.clear()
             return
         head = bytes(uc.mem_read(data, 8))
         assert head == (b"\x51" if cls.active == 0 else b"\xC0") * 8, (tex, head)
         cls.images[tex] = (*size, row)
+        cls.upload_sources[tex] = owner
         cls.uploaded.append(tex)
         if allocate: drawn[fmt] = (*size, head)
         else: rows.append(row)
@@ -261,6 +361,9 @@ class Textures:
         assert y[0] == 748 and uv[:2] == (374, y[1] // 2) and y[2] == uv[2], "Y and UV are from different frames"
         if cls.uploaded:
             assert all(t in cls.uploaded for t in pair), "draw uses a stale texture"
+            assert cls.reading is None and len({cls.upload_sources[t] for t in pair}) == 1
+            if cls.upload_sources[pair[0]] is not None:
+                cls.direct_draws.append(len(cls.fresh))
             cls.fresh.append((pair, y[2]))
             cls.fresh_at.append(now)
             cls.uploaded.clear()
@@ -382,7 +485,10 @@ def on_call(_uc, at, _size, _):
         wput(arg(0), out); r = len(out)
     # programs and libraries
     elif n == "CreateThread": r = handle("thread"); born.append((arg(2), arg(3))); arg(5) and w32(arg(5), 0x500)
-    elif n in ("CeSetThreadPriority", "AddVectoredExceptionHandler"): r = 1
+    elif n == "CeSetThreadPriority":
+        assert files[arg(0)] == "thread"
+        priorities.append(arg(1)); r = 1
+    elif n == "AddVectoredExceptionHandler": r = 1
     elif n == "LoadLibraryW": r = handle(wstr(arg(0)))
     elif n == "GetProcAddressW": r = stub(wstr(arg(1)))
     elif n == "??_FIPI_ExternalInterface@@QAAXXZ": uc.mem_write(arg(0), b"\1" * 0x600); Car.interface = arg(0)
@@ -412,6 +518,7 @@ def on_call(_uc, at, _size, _):
         dec = Decoder; assert not dec.use; dec.use = "used"
         c = dec.comp = alloc(0x80); dec.cb = arg(3); dec.state = 1; dec.inputs = []; dec.free_out = []; dec.buffers = {0: [], 1: []}
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
+        if STORY == "tightpool": dec.ports[1][5] = 5
         for off, f in ((0x14, "omx.command"), (0x18, "omx.get"), (0x1C, "omx.set"), (0x38, "omx.allocate"), (0x3C, "omx.free"), (0x40, "omx.empty"), (0x44, "omx.fill")): w32(c + off, stub(f))
         w32(arg(0), c)
     elif n == "omx.command": omx_state(dec, arg(2)) if arg(2) != 2 or dec.state == 3 else setattr(dec, "want_idle", True)
@@ -427,8 +534,18 @@ def on_call(_uc, at, _size, _):
     elif n == "omx.allocate":
         b = alloc(0x4C); w32(b, 0x4C, 0, alloc(arg(4)), arg(4)); w32(arg(1), b); dec.buffers[arg(2)].append(b)
         if sum(len(x) for x in dec.buffers.values()) == 10: omx_state(dec, 2)
-    elif n == "omx.free": assert dec.state == 1; b = arg(2); dec.buffers[arg(1)].remove(b); [spare.setdefault(sizes.pop(x), []).append(x) for x in (u32(b + 8), b)]
-    elif n == "omx.fill": dec.free_out.append(arg(1))
+    elif n == "omx.free":
+        assert dec.state == 1
+        b = arg(2)
+        if arg(1): dec.recycle(b)
+        dec.buffers[arg(1)].remove(b)
+        for x in (u32(b + 8), b): spare.setdefault(sizes.pop(x), []).append(x)
+    elif n == "omx.fill":
+        b = arg(1)
+        assert b in dec.buffers[1] and b not in dec.free_out, "duplicate or closed output buffer"
+        assert current is not gui, "decoder refill on the render thread"
+        dec.recycle(b)
+        dec.free_out.append(b)
     elif n == "omx.empty": b = arg(1); assert dec.state == 3; dec.inputs.append((bytes(uc.mem_read(u32(b + 8), u32(b + 0x10))), b)); assert u32(b + 0x40) == 0x10
     # Qt
     elif n == "?fromWCharArray@QString@@SA?AV1@PBGH@Z": t = wstr(arg(1), arg(2)); a = alloc(2 * len(t) + 2); wput(a, t); w32(arg(0), a); r = arg(0)
@@ -463,19 +580,38 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?registerApp"): tiles.append(wstr(u32(arg(1))))
     elif n.startswith("??0"): r = arg(0)
     # OpenGL ES
+    elif n == "glGetString":
+        assert arg(0) == 0x1F03 and current is gui and in_call
+        Textures.extension_queries += 1
+        if Textures.extensions:
+            if not Textures.extension_ptr:
+                Textures.extension_ptr = alloc(len(Textures.extensions) + 1)
+                uc.mem_write(Textures.extension_ptr, Textures.extensions + b"\0")
+            r = Textures.extension_ptr
+    elif n == "eglGetCurrentDisplay": r = 0  # Some systems have no EGL display available to the probe.
     elif n in ("glGetShaderiv", "glGetProgramiv"): w32(arg(2), 1)
     elif n == "glGetIntegerv":
         values = {0x0BA2: (0, 0, 768, 1024), 0x0CF5: (Textures.alignment,), 0x84E0: (0x84C0 + Textures.active,),
                   0x8069: (Textures.bound[Textures.active],)}
+        if arg(0) in (0x0CF2, 0x0CF3, 0x0CF4):
+            assert arg(0) in Textures.unpack, "queried an unsupported unpack parameter"
+            values[arg(0)] = (Textures.unpack[arg(0)],)
         w32(arg(1), *values.get(arg(0), (7,)))
     elif n == "glGetVertexAttribiv": w32(arg(2), 0)
     elif n in ("glCreateShader", "glCreateProgram"): r = 5
     elif n == "glGenTextures":
+        if STORY in PAIR_TRIAL and Textures.next_id >= 15:
+            assert Textures.trial_started is None and Textures.slow_uploads >= 12, Textures.slow_uploads
+            Textures.trial_started = len(Textures.fresh)
         w32(arg(1), *range(Textures.next_id, Textures.next_id + arg(0)))
         Textures.next_id += arg(0)
     elif n == "glActiveTexture": Textures.active = arg(0) - 0x84C0
     elif n == "glBindTexture": Textures.bound[Textures.active] = arg(1)
-    elif n == "glPixelStorei": assert arg(0) == 0x0CF5; Textures.alignment = arg(1)
+    elif n == "glPixelStorei":
+        if arg(0) == 0x0CF5: Textures.alignment = arg(1)
+        else:
+            assert arg(0) in Textures.unpack, "set an unsupported unpack parameter"
+            Textures.unpack[arg(0)] = arg(1)
     elif n == "glTexImage2D": Textures.upload(True)
     elif n == "glTexSubImage2D": Textures.upload(False)
     elif n == "glGetError": r, Textures.error = Textures.error, 0
@@ -704,8 +840,14 @@ def decode(d_):
         pending.append((u32(d_.cb + 4), (d_.comp, 0, b)))
         if d_.deaf: continue
         out, p = d_.free_out.pop(0), d_.ports[1]
-        for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
-        uc.mem_write(u32(out + 8) + p[14] * p[15], b"\xC0" * 8)
+        assert out not in d_.client
+        d_.client[out] = u32(out + 8)
+        if STORY in DIRECT:
+            assert p[14:16] == [768, 864] and p[6] == len(padded_picture)
+            uc.mem_write(u32(out + 8), padded_picture)
+        else:
+            for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
+            uc.mem_write(u32(out + 8) + p[14] * p[15], b"\xC0" * 8)
         for at in (0, p[14] * p[15]): uc.mem_write(u32(out + 8) + at + p[14] * 3, bytes((7 * i + d_.made) % 251 for i in range(p[14])))      # a row of its own in each picture
         w32(out + 0x10, p[14] * p[15] * 3 // 2); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
         pending.append((u32(d_.cb + 8), (d_.comp, 0, out))); out_at = now
@@ -726,6 +868,8 @@ def emit(signal, *values):
     call(u32(meta + 12), receiver, 0, ids[slot], SCRATCH)
     if signal == "afterRendering()":
         assert (Textures.active, Textures.bound, Textures.alignment) == (1, [7, 8], 8), "Qt's texture state changed"
+        assert Textures.unpack == Textures.qt_unpack, ("Qt's unpack state changed", Textures.unpack)
+        assert Textures.reading is None, "partial direct upload"
 
 
 def advance(ms):
@@ -874,7 +1018,13 @@ def show():
     check("each picture is drawn as soon as it is decoded, not at the next look", len(late) > 1100 and max(late[5:]) < 1, (len(late), max(late), sum(late) / len(late)))
     check_textures(856)
     check_strip("full view", HAS_FPS)
-    if HAS_FPS: check_fps("full view reports the 60 fresh swaps per second", 60, 1)
+    if HAS_FPS:
+        check_fps("full view reports the 60 fresh swaps per second", 60, 1)
+        check("the page declares the complete transfer and timing counters",
+              set(TIMING_KEYS + TRANSFER_KEYS) <= INT_PROPS, INT_PROPS)
+        check("instant mock pipeline reports zero elapsed times and two packed texture pairs",
+              now_is(*TIMING_KEYS) == (0,) * 5 and now_is(*TRANSFER_KEYS) == (0, 0, 0, 0, 2, 0), props)
+    check("null GL extension string retains packed uploads", Textures.extension_queries == 1 and not Textures.direct_draws)
     pairs = [pair for pair, _ in Textures.fresh]
     check("fresh frames alternate between two texture pairs without reallocating",
           len(pairs) > 1100 and len(Textures.allocations) == 4 and all(pair == ((11, 12), (13, 14))[i % 2] for i, pair in enumerate(pairs)),
@@ -902,9 +1052,12 @@ def show():
     check("frame pacing and copy measurements reach the USB log",
           re.search(r"\[pace\] span=50\d\d fresh=30[01] gaps=30[01] late=0 idle=0 .* pairs=2", t)
           and re.search(r"\[copy\] n=200 .* skipped=0 replaced=0", t), t[-600:])
-    check("decoder priority unchanged and picture thread uses the OS default",
-          re.search(r"\[thread\] decoder: .*priority 246", t) and re.search(r"\[thread\] pictures: .*priority 251", t))
-    if HAS_FPS: check("pipeline rates and timing reach the USB log", "[pipeline]" in t and "[timing]" in t)
+    check("decoder and picture worker request priorities 246 and 250",
+          re.search(r"\[thread\] decoder: .*priority 246", t) and re.search(r"\[thread\] pictures: .*priority 250", t)
+          and 246 in priorities and 250 in priorities, priorities)
+    if HAS_FPS:
+        check("pipeline rates, timings and transfer samples reach the USB log",
+              "[pipeline]" in t and "[timing]" in t and t.count("[transfer]") > 1)
     check("DiPO.exe is called with both signals, and let go at once", not Car.waits and max(int(x) for x in re.findall(r"(?:done|taken in) after (\d+) ms", the_log())) < 20, re.findall(r".* after \d+ ms", the_log()))
     Car.unplug(); advance(600)
     check("the player was let go", Car.player == "none")
@@ -1053,6 +1206,126 @@ def noswapsignal():
     check_strip("without frameSwapped", False)
     if HAS_FPS: check_fps("without frameSwapped all counters remain hidden", (-1, -1, -1, -1, -1, -2))
     check("no synthetic rate was published", not fps_writes, fps_writes[:6])
+
+
+def extprefix():
+    connected(); live(); advance(2600)
+    check("extension names are matched as whole tokens", Textures.extension_queries == 1
+          and not Textures.direct_draws and len(Textures.fresh) > 140 and "[transfer] unpack_rows=0" in the_log())
+    check_textures(856)
+    if HAS_FPS:
+        check("no direct transfers with only prefix matches", now_is("pairCount", "directFrames") == (2, 0), props)
+
+
+def direct():
+    connected(); live(); advance(2600)
+    check("warm-up uses packed pictures before the first padded direct upload",
+          Textures.extension_queries == 1 and len(Textures.direct_draws) > 50
+          and 18 <= Textures.direct_draws[0] <= 35, Textures.direct_draws[:5])
+    check_textures(856)
+    if HAS_FPS:
+        check("successful direct uploads reach the HUD", props.get("directFrames", 0) > 0 and props.get("pairCount") == 2, props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    count, pair = len(Textures.fresh), Textures.last_pair
+    for _ in range(20):
+        emit("afterRendering()"); emit("frameSwapped()"); advance(10)
+    check("idle redraws use the previous textures after returning the borrowed buffer",
+          not Decoder.client and len(Textures.fresh) == count and Textures.last_pair == pair, Decoder.client)
+    # Hold off the next render so a live offer must be cancelled on disconnect.
+    Textures.next_render = now + 500
+    Car.paused = False; advance(90)
+    check("a new decoder picture is pending without a render", bool(Decoder.client) and len(Textures.fresh) == count)
+    Car.unplug(); advance(1500)
+    check("disconnect releases all decoder buffers including the pending offer",
+          Decoder.freed == 1 and not Decoder.client and not any(Decoder.buffers.values()), Decoder.client)
+    first = len(Textures.direct_draws)
+    Car.connect()
+    check("reconnect resumes direct uploads from the new session",
+          until(lambda: len(Textures.direct_draws) >= first + 20, 6000))
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def directerror():
+    connected(); live(); advance(3200)
+    failure = Textures.failed
+    check("a direct subimage error retries the same Y and UV frame from packed storage",
+          failure is not None and len(Textures.fresh) > failure[0] and Textures.fresh[failure[0]][1] == failure[1]
+          and not Textures.error)
+    # One plane may have been modified. Reinitialize both on the failed
+    # target, without generating another pair or changing the rotation.
+    allocs = Textures.allocations
+    check("both planes of the damaged pair alone are reinitialized once",
+          failure is not None and len(allocs) == 6 and Textures.next_id == 15 and
+          allocs[4:] == [a for a in allocs[:4] if a[0] in Textures.fresh[failure[0]][0]], allocs)
+    check("the rest of the session stays packed with both original texture pairs",
+          failure is not None and len(Textures.fresh) > failure[0] + 100 and not Textures.direct_draws
+          and all(pair == ((11, 12), (13, 14))[i % 2] for i, (pair, _) in enumerate(Textures.fresh)),
+          (len(Textures.fresh), Textures.allocations))
+    if HAS_FPS:
+        check("failed direct uploads are excluded from the counter", now_is("pairCount", "directFrames") == (2, 0), props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    check("failed upload leaves no outstanding decoder buffer", not Decoder.client, Decoder.client)
+
+
+def directslow():
+    connected(); live(); advance(3200)
+    check("a slower direct trial is retired and packed uploads resume",
+          len(Textures.direct_draws) == 16 and len(Textures.fresh) > 160
+          and "enabled=0" in the_log(), Textures.direct_draws)
+    if HAS_FPS: check("slow path retires from the HUD", now_is("copyMs", "directFrames") == (0, 0), props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def tightpool():
+    connected(); live(); advance(2700)
+    check("one spare OMX output is not enough to borrow a buffer",
+          Textures.extension_queries == 1 and not Textures.direct_draws and len(Textures.fresh) > 140)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def retryerror():
+    connected(); live(); advance(3000)
+    failed = Textures.failed
+    check("a second upload error cannot mix two frames",
+          failed and Textures.retry_failed and not Textures.error and
+          len(Textures.fresh) > failed[0] and Textures.fresh[failed[0]][1] == failed[1])
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def pair_trial(wanted):
+    connected(); live(); advance(4000)
+    pairs = [pair for pair, _ in Textures.fresh]
+    third = (15, 16)
+    check("a third pair was tested only after sustained slow uploads",
+          Textures.trial_started is not None and Textures.slow_uploads >= 12 and len(pairs) > 140, Textures.trial_started)
+    if STORY == "pairfail":
+        failure = Textures.failed
+        check("failed third allocation retries the same frame on the existing pairs",
+              failure is not None and len(pairs) > failure[0] and Textures.fresh[failure[0]][1] == failure[1]
+              and third not in pairs and not Textures.error)
+    else:
+        check("the trial actually drew from three pairs", third in pairs, pairs[:30])
+    expected = {(11, 12), (13, 14)} | ({third} if wanted == 3 else set())
+    check("the final rotation uses exactly %d pairs" % wanted,
+          len(pairs) >= 30 and all(set(pairs[i:i+wanted]) == expected for i in range(len(pairs)-30, len(pairs)-wanted+1)),
+          pairs[-12:])
+    if HAS_FPS:
+        check("Y and UV times and active pair count reflect the selected path",
+              now_is("yMs", "uvMs", "uploadMs", "pairCount", "directFrames") ==
+              ((2, 1, 3, 3, 0) if wanted == 3 else (8, 4, 12, 2, 0)), props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def pairfast(): pair_trial(3)
+def pairsame(): pair_trial(2)
+def pairfail(): pair_trial(2)
 
 
 def texturefallback():

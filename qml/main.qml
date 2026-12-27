@@ -30,12 +30,18 @@ Item {
     property int requestFps: -1
     property int drawFps: -1
     property int queueBlocked: 0
-    property bool timingView: false
+    property int diagnosticMode: 0              // 0: frame rates, 1: timings, 2: copy and upload
     property int queueMs: -1
     property int waitMs: -1
     property int uploadMs: -1
     property int submitMs: -1
     property int swapMs: -1
+    property int ageMs: -1                      // decoder callback to copy start, including any intentional wait
+    property int copyMs: -1
+    property int yMs: -1
+    property int uvMs: -1
+    property int pairCount: -1
+    property int directFrames: 0                 // direct uploads in the latest sample, independent of the pair count
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -96,7 +102,7 @@ Item {
             visible: !plane.showing
             anchors.centerIn: parent; anchors.verticalCenterOffset: (plane.freeY - plane.safeY) / 2
             width: parent.width - 72
-            spacing: 32
+            spacing: diagnostics.visible ? 20 : 32
             Image { anchors.horizontalCenter: parent.horizontalCenter; width: 64; height: 64; source: "phone.png"; opacity: plane.car === 2 ? 1 : 0.5 }
             Text {
                 objectName: "says"
@@ -113,13 +119,23 @@ Item {
                     if (plane.car === 2) plane.show()
                 }
             }
-            Key {
-                objectName: "timingToggle"
+            Column {
+                id: diagnostics
                 visible: plane.shown && plane.car === 1 && plane.large && plane.videoFps >= -1
                          && plane.safeY + plane.safeHeight - plane.freeY >= 300
-                width: parent.width; height: 90
-                label: plane.timingView ? "Show frame rates" : "Show timings (ms)"
-                onTapped: plane.timingView = !plane.timingView
+                width: parent.width; spacing: 12
+                Text {
+                    objectName: "selectedView"
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    text: "Current view · " + ["Frame rates", "Timings (ms)", "Copy & upload"][plane.diagnosticMode]
+                    color: T.text2; font.pixelSize: 24
+                }
+                Key {
+                    objectName: "timingToggle"
+                    width: parent.width; height: 90
+                    label: ["Show timings (ms)", "Show copy & upload", "Show frame rates"][plane.diagnosticMode]
+                    onTapped: plane.diagnosticMode = (plane.diagnosticMode + 1) % 3
+                }
             }
         }
 
@@ -144,20 +160,26 @@ Item {
                 delegate: Item {
                     id: cell
                     x: index * 48; width: 48; height: 48
-                    property int rate: plane.timingView ? (index === 0 ? plane.queueMs : index === 1 ? plane.waitMs
-                                      : index === 2 ? plane.uploadMs : index === 3 ? plane.submitMs
-                                      : index === 4 ? plane.swapMs : plane.videoFps)
-                                      : index === 0 ? plane.inputFps : index === 1 ? plane.decodeFps
-                                      : index === 2 ? plane.bufferFps : index === 3 ? plane.requestFps
-                                      : index === 4 ? plane.drawFps : plane.videoFps
-                    property bool blocked: !plane.timingView && index === 0 && plane.queueBlocked !== 0
+                    property int rate: {
+                        if (index === 5) return plane.videoFps
+                        if (plane.diagnosticMode === 2)
+                            return index === 0 ? plane.ageMs : index === 1 ? plane.copyMs
+                                 : index === 2 ? plane.yMs : index === 3 ? plane.uvMs : plane.pairCount
+                        if (plane.diagnosticMode === 1)
+                            return index === 0 ? plane.queueMs : index === 1 ? plane.waitMs
+                                 : index === 2 ? plane.uploadMs : index === 3 ? plane.submitMs : plane.swapMs
+                        return index === 0 ? plane.inputFps : index === 1 ? plane.decodeFps
+                             : index === 2 ? plane.bufferFps : index === 3 ? plane.requestFps : plane.drawFps
+                    }
+                    property bool blocked: plane.diagnosticMode === 0 && index === 0 && plane.queueBlocked !== 0
                     Rectangle {
                         visible: index === 5; anchors.fill: parent; color: "#123320"
                     }
                     Text {
                         objectName: "fpsLabel" + index
                         anchors.horizontalCenter: parent.horizontalCenter; y: 1
-                        text: plane.timingView ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
+                        text: plane.diagnosticMode === 2 ? ["AGE", "CP", "Y", "UV", plane.directFrames > 0 ? "DIR" : "PAIR", "FPS"][index]
+                              : plane.diagnosticMode === 1 ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
                               : cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
                         color: cell.blocked ? "#ffbe55" : index === 5 ? "#91efb3" : "#b6c9c3"
                         font.pixelSize: 13; font.bold: true

@@ -2,6 +2,7 @@
 """Drives the packaged page on a PC the way carplay-core/example/shell.cpp does on the unit.
 
   python carplay-core/build.py --app . && python tests/test_page.py [folder for screenshots]
+  Set APP_PKG to the application root to check QML before packaging.
 
 Needs PySide6. A PC has Qt 6, the unit Qt 5.1. carplay-core/tests/test_unit.py runs the program itself."""
 import os
@@ -15,7 +16,8 @@ from PySide6.QtGui import QGuiApplication  # noqa: E402
 from PySide6.QtQuick import QQuickItem, QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
-PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "build", "pkg")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PKG = os.path.abspath(os.environ.get("APP_PKG") or os.path.join(ROOT, "build", "pkg"))
 SHOTS = sys.argv[1] if len(sys.argv) > 1 else None
 warnings, failed, commands, full = [], [], [], []
 
@@ -154,7 +156,7 @@ if SHOTS:
 tell(queueBlocked=1)
 check("queue pressure is flagged", labels[0].property("text") == "IN!" and labels[0].property("color").name() == "#ffbe55")
 check("the live view has no mode switch", not part("timingToggle").isVisible())
-tell(timingView=True, queueMs=77, waitMs=-1, uploadMs=0, submitMs=123, swapMs=1001, videoFps=28)
+tell(diagnosticMode=1, queueMs=77, waitMs=-1, uploadMs=0, submitMs=123, swapMs=1001, videoFps=28)
 check("timing labels replace only the first five stages",
       [label.property("text") for label in labels] == ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"])
 check("timings distinguish missing from zero and keep the swap rate",
@@ -163,7 +165,7 @@ check("timings fit in the same rectangle", all(n.parentItem().boundingRect().con
       n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers + labels))
 look("timings")
 tap("fpsBadge"); did("taps on timings also reach CarPlay", (3, 1))
-tell(timingView=False)
+tell(diagnosticMode=0)
 tell(queueBlocked=0)
 check("queue pressure can clear", labels[0].property("text") == "IN")
 for fps in (0, 9, 30, 120, 60):
@@ -203,14 +205,62 @@ tell(size=0); tap("again"); did("a tap sets the size too, if it is not", (1, 1),
 place(3); wait(1100); look("tile, ended"); check("the same in the tile", button() == "Try again"); commands.clear(); full.clear()
 
 tell(live=0, car=1, size=2); wait(1000); look("no iPhone"); check("no iPhone", says() == "Connect the iPhone." and not button(), (says(), button()))
-mode = part("timingToggle")
-check("timings can be selected while disconnected", mode.isVisible() and mode.property("label") == "Show timings (ms)")
+mode, selected = part("timingToggle"), part("selectedView")
+
+
+def check_mode(current, action):
+    check("disconnected view identifies " + current, selected.isVisible() and selected.property("text") == "Current view · " + current)
+    check("next action is " + action, mode.isVisible() and mode.property("label") == action)
+
+
+check_mode("Frame rates", "Show timings (ms)")
+tell(videoFps=-2)
+check("no diagnostic controls without the swap callback", not selected.isVisible() and not mode.isVisible())
+tell(videoFps=-1)
 tap("timingToggle")
-check("timing mode can be switched back", mode.property("label") == "Show frame rates")
+check_mode("Timings (ms)", "Show copy & upload")
+look("select timings")
 tap("timingToggle")
-check("back to rates without any CarPlay commands", mode.property("label") == "Show timings (ms)" and not commands)
+check_mode("Copy & upload", "Show frame rates")
+look("select copy")
+tap("timingToggle")
+check_mode("Frame rates", "Show timings (ms)")
+tap("timingToggle"); tap("timingToggle")
+did("switching views sends no CarPlay commands")
 tell(car=2); wait(600); did("the iPhone comes: CarPlay by itself", (2, 1)); asked("in the tile, if that was open for long", 0)
-place(2); commands.clear(); tell(car=1); place(3); wait(600); did("opened without an iPhone: asked for all the same, it costs nothing", (2, 1)); asked("it stays on the home screen", 0)
+check("a connected phone hides both mode controls", not mode.isVisible() and not selected.isVisible())
+place(4); tell(live=2, pictureWidth=748, pictureHeight=856, queueBlocked=1)
+check_background("copy and upload", covered=True)
+check("copy selection survives connecting and entering full view",
+      badge.isVisible() and [label.property("text") for label in labels] == ["AGE", "CP", "Y", "UV", "PAIR", "FPS"])
+check("copy mode shows no synthetic measurements", all(n.property("text") == "--" for n in numbers))
+tell(ageMs=19, copyMs=8, yMs=5, uvMs=0, videoFps=28)
+for pairs in (1, 2, 3):
+    tell(pairCount=pairs)
+    check("copy and upload fields with %d texture pairs" % pairs,
+          [n.property("text") for n in numbers] == ["19", "8", "5", "0", str(pairs), "28"])
+check("copy view retains green FPS and ignores the IN warning",
+      digits.property("color").name() == "#39ff75" and labels[0].property("color").name() == "#b6c9c3")
+look("copy and upload")
+tap("fpsBadge"); did("taps on copy measurements reach CarPlay", (3, 1))
+tell(directFrames=1)
+check("even one direct upload marks DIR without changing the pair count or packed copy time",
+      labels[4].property("text") == "DIR" and numbers[4].property("text") == "3" and numbers[1].property("text") == "8")
+tell(directFrames=28, copyMs=-1)
+check("no packed copies leave CP unavailable while DIR shows the active pair count",
+      [n.property("text") for n in numbers] == ["19", "--", "5", "0", "3", "28"])
+look("direct upload")
+tell(directFrames=0)
+check("a sample without direct uploads restores PAIR", labels[4].property("text") == "PAIR" and numbers[4].property("text") == "3")
+tell(ageMs=1000, copyMs=-1, yMs=123, uvMs=987, pairCount=-1, videoFps=60)
+check("copy mode distinguishes missing and oversized measurements",
+      [n.property("text") for n in numbers] == ["999+", "--", "123", "987", "--", "60"])
+check("all copy labels and measurements fit their cells", all(n.parentItem().boundingRect().contains(
+      n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers + labels))
+place(3); check("copy view stays out of the home tile", not badge.isVisible())
+place(2); commands.clear(); tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1)
+place(3); wait(600); did("opened without an iPhone: asked for all the same, it costs nothing", (2, 1)); asked("it stays on the home screen", 0)
+check_mode("Copy & upload", "Show frame rates")
 look("tile, no iPhone"); tell(car=2); wait(600); asked("until the iPhone is there", 1)
 commands.clear(); place(2); commands.clear(); place(3); place(2); wait(700); asked("closed at once: no full view", 0); did("and no CarPlay", (2, 0))
 place(4); tell(car=1, size=0); wait(1700); look("size left alone"); commands.clear(); tap("again"); did("after a bad start the size is set by a tap", (1, 1))

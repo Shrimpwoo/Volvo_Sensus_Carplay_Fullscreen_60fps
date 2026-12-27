@@ -30,6 +30,12 @@ Item {
     property int requestFps: -1
     property int drawFps: -1
     property int queueBlocked: 0
+    property bool timingView: false
+    property int queueMs: -1
+    property int waitMs: -1
+    property int uploadMs: -1
+    property int submitMs: -1
+    property int swapMs: -1
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -107,6 +113,14 @@ Item {
                     if (plane.car === 2) plane.show()
                 }
             }
+            Key {
+                objectName: "timingToggle"
+                visible: plane.shown && plane.car === 1 && plane.large && plane.videoFps >= -1
+                         && plane.safeY + plane.safeHeight - plane.freeY >= 300
+                width: parent.width; height: 90
+                label: plane.timingView ? "Show frame rates" : "Show timings (ms)"
+                onTapped: plane.timingView = !plane.timingView
+            }
         }
 
         Text {
@@ -130,17 +144,21 @@ Item {
                 delegate: Item {
                     id: cell
                     x: index * 48; width: 48; height: 48
-                    property int rate: index === 0 ? plane.inputFps : index === 1 ? plane.decodeFps
+                    property int rate: plane.timingView ? (index === 0 ? plane.queueMs : index === 1 ? plane.waitMs
+                                      : index === 2 ? plane.uploadMs : index === 3 ? plane.submitMs
+                                      : index === 4 ? plane.swapMs : plane.videoFps)
+                                      : index === 0 ? plane.inputFps : index === 1 ? plane.decodeFps
                                       : index === 2 ? plane.bufferFps : index === 3 ? plane.requestFps
                                       : index === 4 ? plane.drawFps : plane.videoFps
-                    property bool blocked: index === 0 && plane.queueBlocked !== 0
+                    property bool blocked: !plane.timingView && index === 0 && plane.queueBlocked !== 0
                     Rectangle {
                         visible: index === 5; anchors.fill: parent; color: "#123320"
                     }
                     Text {
                         objectName: "fpsLabel" + index
                         anchors.horizontalCenter: parent.horizontalCenter; y: 1
-                        text: cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
+                        text: plane.timingView ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
+                              : cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
                         color: cell.blocked ? "#ffbe55" : index === 5 ? "#91efb3" : "#b6c9c3"
                         font.pixelSize: 13; font.bold: true
                     }
@@ -148,9 +166,9 @@ Item {
                         objectName: index === 5 ? "fpsDigits" : "stage" + index
                         anchors.horizontalCenter: parent.horizontalCenter; anchors.verticalCenter: parent.verticalCenter
                         anchors.verticalCenterOffset: 8
-                        text: cell.rate < 0 ? "--" : String(cell.rate)
+                        text: cell.rate < 0 ? "--" : cell.rate > 999 ? "999+" : String(cell.rate)
                         color: index === 5 ? "#39ff75" : "#ffffff"
-                        font.pixelSize: cell.rate >= 100 ? 18 : 23
+                        font.pixelSize: cell.rate > 999 ? 14 : cell.rate >= 100 ? 18 : 23
                         font.bold: true
                     }
                 }

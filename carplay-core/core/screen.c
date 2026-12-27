@@ -41,9 +41,20 @@ static planes textures[2];                            /* one Y/UV pair per in-fl
 static int current, single, mask_failed;
 static void (*delete_textures)(int, const unsigned *);
 volatile unsigned screen_drawn;
+static lock timing_lock;
+static screen_timing times;
+
+void screen_read_timing(screen_timing *out)
+{
+  lock_in(&timing_lock);
+  *out = times;
+  memset(&times, 0, sizeof times);
+  lock_out(&timing_lock);
+}
 
 int screen_start(void)
 {
+  lock_init(&timing_lock);
   HANDLE dll = LoadLibraryW(L"libGLESv2.dll");
   if (!dll) { LOGE("[screen] libGLESv2.dll cannot be loaded, error %u", GetLastError()); return 0; }
 #define X(ret, name, args) if (!(gl##name = GetProcAddressW(dll, L"gl" L## #name))) { LOGE("[screen] no gl%s", #name); return 0; }
@@ -155,8 +166,8 @@ static int bind_picture(int w, int h, const u8 *y, const u8 *uv, int fresh)
   return 1;
 }
 
-/* Draw and swap are direct callbacks from the same render loop. Only
- * independent atomic counters and flags cross to/from the GUI thread. */
+/* Draw and swap are direct callbacks from the same render loop. The
+ * GUI reads atomic counters and a short locked snapshot of the times. */
 static u32 requested, fresh_swaps, fps_corner;
 unsigned screen_fresh_draws(void) { return __atomic_load_n(&screen_drawn, __ATOMIC_RELAXED); }
 unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMIC_RELAXED); }
@@ -181,6 +192,14 @@ void screen_swapped(void)
   /* Never count a repaint of the counter itself, or a repeat of the last frame. */
   __atomic_add_fetch(&fresh_swaps, 1u, __ATOMIC_RELAXED);
   u32 now = GetTickCount();
+  /* Host elapsed time only. Never force completion of asynchronous GL work. */
+  lock_in(&timing_lock);
+  times.swaps++;
+  if (pending.waited) { times.waits++; times.wait += pending.wait; }
+  times.upload += pending.upload;
+  times.submit += pending.submit;
+  times.swap += now - pending.end;
+  lock_out(&timing_lock);
   /* Count intervals, not both endpoints. Carry the last swap into the
    * next window and start over after a long pause or a switch of apps. */
   u32 gap = now - pace.last;

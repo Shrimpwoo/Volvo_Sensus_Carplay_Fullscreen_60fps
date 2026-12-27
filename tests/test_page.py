@@ -153,6 +153,17 @@ if SHOTS:
     check("badge preview saved", preview.saveToFile(os.path.join(SHOTS, "diagnostic-example.png")))
 tell(queueBlocked=1)
 check("queue pressure is flagged", labels[0].property("text") == "IN!" and labels[0].property("color").name() == "#ffbe55")
+check("the live view has no mode switch", not part("timingToggle").isVisible())
+tell(timingView=True, queueMs=77, waitMs=-1, uploadMs=0, submitMs=123, swapMs=1001, videoFps=28)
+check("timing labels replace only the first five stages",
+      [label.property("text") for label in labels] == ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"])
+check("timings distinguish missing from zero and keep the swap rate",
+      [n.property("text") for n in numbers] == ["77", "--", "0", "123", "999+", "28"])
+check("timings fit in the same rectangle", all(n.parentItem().boundingRect().contains(
+      n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers + labels))
+look("timings")
+tap("fpsBadge"); did("taps on timings also reach CarPlay", (3, 1))
+tell(timingView=False)
 tell(queueBlocked=0)
 check("queue pressure can clear", labels[0].property("text") == "IN")
 for fps in (0, 9, 30, 120, 60):
@@ -192,6 +203,12 @@ tell(size=0); tap("again"); did("a tap sets the size too, if it is not", (1, 1),
 place(3); wait(1100); look("tile, ended"); check("the same in the tile", button() == "Try again"); commands.clear(); full.clear()
 
 tell(live=0, car=1, size=2); wait(1000); look("no iPhone"); check("no iPhone", says() == "Connect the iPhone." and not button(), (says(), button()))
+mode = part("timingToggle")
+check("timings can be selected while disconnected", mode.isVisible() and mode.property("label") == "Show timings (ms)")
+tap("timingToggle")
+check("timing mode can be switched back", mode.property("label") == "Show frame rates")
+tap("timingToggle")
+check("back to rates without any CarPlay commands", mode.property("label") == "Show timings (ms)" and not commands)
 tell(car=2); wait(600); did("the iPhone comes: CarPlay by itself", (2, 1)); asked("in the tile, if that was open for long", 0)
 place(2); commands.clear(); tell(car=1); place(3); wait(600); did("opened without an iPhone: asked for all the same, it costs nothing", (2, 1)); asked("it stays on the home screen", 0)
 look("tile, no iPhone"); tell(car=2); wait(600); asked("until the iPhone is there", 1)

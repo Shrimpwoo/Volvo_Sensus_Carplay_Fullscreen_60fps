@@ -28,20 +28,20 @@ typedef char omx_check[__builtin_offsetof(omx, command) == 0x14 && __builtin_off
 /* ---- what is asked for ---- */
 static struct { int w, h, x, y, cw, ch; } want, now;       /* now: what the open decoder was opened for */
 static volatile int asked, wanted;                     /* asked: counts video_start and video_stop; wanted: 1 after a start */
-static lock lk;
+static lock lk, handoff;
 static HANDLE work, room, state_event, filled_event;
 volatile unsigned video_pictures;
 /* Keep the existing notification/watchdog counter separate. A decoded buffer
  * may be skipped if a newer one is already available. */
 static u32 outputs, buffered;
 unsigned video_decoded(void) { return __atomic_load_n(&outputs, __ATOMIC_RELAXED); }
-unsigned video_buffered(void) { return __atomic_load_n(&buffered, __ATOMIC_RELAXED); }
+unsigned video_buffered(void) { return __atomic_load_n(&buffered, __ATOMIC_ACQUIRE); }
 void (*volatile video_came)(void);
 volatile int video_failed;
 
 /* ---- the queue from carplay.c ---- */
 #define SLOTS 24
-static struct { u8 *p; u32 n, cap, ts; int config; } slot[SLOTS];
+static struct input_slot { u8 *p; u32 n, cap, ts; int config; } slot[SLOTS];
 static u32 slot_in, slot_out, slots_full;
 
 /* ---- the pictures ---- */
@@ -49,6 +49,8 @@ static u8 *picture[4];
 static u32 picture_room;
 static u32 pic_came[4];                                /* when each came from the phone */
 static int pic_w, pic_h, newest = -1, showing = -1, looking = -1, is_fresh, picture_mode;
+static u32 published_at, taken_at, last_gap, next_gap;
+static int deferred;
 
 void video_push(const u8 *p, u32 n, u32 ts, int config)
 {
@@ -91,6 +93,7 @@ static u32 first_port;
 #define MOST 32
 static omx_buffer *in_all[MOST], *out_all[MOST];
 static omx_buffer *in_free[MOST], *out_full[64];
+static u32 output_at[64];                             /* callback time, before any coalescing */
 static volatile u32 in_put, in_got, out_put, out_got;
 static u32 fed, fed_bytes, ready_told;
 
@@ -108,8 +111,11 @@ static int on_filled(omx *h, void *app, omx_buffer *b)
 {
   (void)h; (void)app;
   lock_in(&lk);
-  if (picture_mode && b->filled) __atomic_add_fetch(&outputs, 1u, __ATOMIC_RELAXED);
-  out_full[out_put++ % 64] = b;
+  if (picture_mode) {
+    if (b->filled) __atomic_add_fetch(&outputs, 1u, __ATOMIC_RELAXED);
+    output_at[out_put % 64] = GetTickCount();
+    out_full[out_put++ % 64] = b;
+  }
   lock_out(&lk);
   SetEvent(filled_event);
   return 0;
@@ -139,9 +145,20 @@ static int shut(void)
 {
   if (!dec) return 0;
   LOG("[video] closing the decoder, %u pictures were given to it, %u kB", fed, fed_bytes >> 10);
+  /* Finish the current output copy and return before changing OMX state.
+   * A deferred output belongs to the queue, never to a sleeping worker. */
+  lock_in(&handoff);
+  lock_in(&lk);
+  picture_mode = deferred = is_fresh = 0;
+  out_got = out_put;
+  /* The render thread may still be reading showing after video_take()
+   * returned. Reserve that slot across a quick reopen until the next take. */
+  newest = -1;
+  lock_out(&lk);
+  lock_out(&handoff);
+  SetEvent(filled_event);
   if (at_state == STATE_RUN && !go_to(STATE_IDLE, "idle")) reached(STATE_IDLE, "idle");
   if (at_state == STATE_IDLE) go_to(STATE_LOADED, "loaded");
-  lock_in(&lk); picture_mode = 0; lock_out(&lk);
   for (int i = 0; i < MOST; i++) {
     if (in_all[i]) dec->release(dec, first_port, in_all[i]);
     if (out_all[i]) dec->release(dec, first_port + 1, out_all[i]);
@@ -167,7 +184,10 @@ static int open_decoder(int w, int h)
   }
   if (lib.log_mode) lib.log_mode(0);
   broken = 0; at_state = STATE_LOADED;
-  in_put = in_got = out_put = out_got = 0; fed = fed_bytes = ready_told = 0;
+  lock_in(&lk);
+  in_put = in_got = out_put = out_got = 0;
+  lock_out(&lk);
+  fed = fed_bytes = ready_told = 0;
   TRY("OMX_Init", lib.init());
   TRY("OMX_GetHandle", lib.get(&dec, "OMX.RENESAS.VIDEO.DECODER.H264", 0, (void *)callbacks));
   if (!dec) return 0;
@@ -206,7 +226,11 @@ static int open_decoder(int w, int h)
   }
   if (!reached(STATE_IDLE, "idle")) return 0;
   if (go_to(STATE_RUN, "running") || !reached(STATE_RUN, "running")) return 0;
-  lock_in(&lk); picture_mode = 1; lock_out(&lk);
+  lock_in(&lk);
+  taken_at = GetTickCount();
+  last_gap = next_gap = 0;
+  picture_mode = 1;
+  lock_out(&lk);
   for (u32 i = 0; i < port[1][4]; i++) {
     int r = dec->fill(dec, out_all[i]);
     if (r) { LOGE("[video] giving output buffer %u: %x", i, r); return 0; }
@@ -262,6 +286,7 @@ static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
 static DWORD decoder(void *unused)
 {
   static u8 config[1024];
+  struct input_slot current = {0};
   u32 config_n = 0, config_all = 0;
   int seen = 0, open = 0, bad = 0;
   (void)unused;
@@ -273,26 +298,31 @@ static DWORD decoder(void *unused)
       shut();
       config_n = config_all = 0; open = 0; bad = 0;
       lock_in(&lk);
-      if (!wanted) { newest = showing = -1; is_fresh = 0; slot_out = slot_in; }
+      if (!wanted) { newest = -1; is_fresh = 0; slot_out = slot_in; }
       lock_out(&lk);
     }
     while (wanted && seen == asked) {
-      u32 i, have;
-      lock_in(&lk); have = slot_in - slot_out; i = slot_out % SLOTS; lock_out(&lk);
-      if (!have) break;
-      /* the slot is ours until slot_out moves on */
+      /* A restart may reset slot_out while give() waits for decoder space.
+       * Swap ownership, so the producer cannot reuse the in-flight bytes. */
+      lock_in(&lk);
+      if (!wanted || seen != asked || slot_in == slot_out) { lock_out(&lk); break; }
+      u32 i = slot_out % SLOTS;
+      struct input_slot spare = current;
+      current = slot[i];
+      slot[i] = spare;
+      if (!open) now = want;
+      lock_out(&lk);
       if (!open) {
-        lock_in(&lk); now = want; lock_out(&lk);
         open = open_decoder(now.w, now.h) ? 1 : -1;
         if (open < 0) { LOGE("[video] there will be no picture"); video_failed = 1; shut(); }
       }
-      if (slot[i].config) {
+      if (current.config) {
         char h[200];
-        LOG("[video] the stream's settings, %u bytes: %s", slot[i].n, hex_text(h, sizeof h, slot[i].p, slot[i].n, 48));
-        if (slot[i].n <= sizeof config) { memcpy(config, slot[i].p, slot[i].n); config_n = config_all = slot[i].n; } else LOGE("[video] settings too large");
+        LOG("[video] the stream's settings, %u bytes: %s", current.n, hex_text(h, sizeof h, current.p, current.n, 48));
+        if (current.n <= sizeof config) { memcpy(config, current.p, current.n); config_n = config_all = current.n; } else LOGE("[video] settings too large");
       } else if (open > 0) {
-        if (fed < 3 || slot[i].n > 200000) { char h[80]; LOGD("[video] picture %u, %u bytes, time %u: %s", fed, slot[i].n, slot[i].ts, hex_text(h, sizeof h, slot[i].p, slot[i].n, 16)); }
-        if (give(config, config_n, slot[i].p, slot[i].n, slot[i].ts)) { config_n = 0; bad = 0; } else bad++;
+        if (fed < 3 || current.n > 200000) { char h[80]; LOGD("[video] picture %u, %u bytes, time %u: %s", fed, current.n, current.ts, hex_text(h, sizeof h, current.p, current.n, 16)); }
+        if (give(config, config_n, current.p, current.n, current.ts)) { config_n = 0; bad = 0; } else bad++;
         if (bad > 3 || broken > 20) {
           LOGE("[video] the decoder is started anew");
           shut(); open = 0; bad = 0; config_n = config_all;
@@ -404,7 +434,8 @@ static void keep(const omx_buffer *b)
   if (copied > 15) stats.slow++;
   if (newest >= 0 && is_fresh) stats.replaced++;
   pic_w = (int)w; pic_h = (int)h; newest = to; is_fresh = 1; pic_came[to] = came_at(b);
-  __atomic_add_fetch(&buffered, 1u, __ATOMIC_RELAXED);
+  published_at = begin + copied;
+  __atomic_add_fetch(&buffered, 1u, __ATOMIC_RELEASE);
   lock_out(&lk);
   video_pictures++;
   if (video_came) video_came();
@@ -416,33 +447,63 @@ static void keep(const omx_buffer *b)
   if (++count == 300) { LOGD("[video] taking a picture over: %u ms on average, %u at most, %u of 300 over 15 ms", sum / 300, most, slow); count = sum = most = slow = 0; }
 }
 
+/* Only coalesce under sustained presentation pressure. Stop waiting 12 ms
+ * before the next expected take, or 40 ms after publication, whichever is
+ * earlier. A take wakes us immediately. Empty outputs never displace a frame. */
+static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
+{
+  deferred = 0;
+  if (!picture_mode || out_got == out_put) return 0;
+  omx_buffer *b = out_full[out_got % 64];
+  if (b->filled) {
+    for (u32 i = out_got + 1; i != out_put; i++) {
+      if (out_full[i % 64]->filled) { *newer = 1; break; }
+    }
+    if (!*newer && is_fresh && next_gap >= 50 && port[1][4] >= 3 && out_put - out_got == 1) {
+      u32 t = GetTickCount(), age = t - published_at, since = t - taken_at;
+      if (since < next_gap - 12 && age < 40) {
+        *wait = next_gap - 12 - since;
+        if (*wait > 40 - age) *wait = 40 - age;
+        deferred = 1;
+        return 0;
+      }
+    }
+  }
+  *decoded_at = output_at[out_got % 64];
+  out_got++;
+  return b;
+}
+
 static DWORD taker(void *unused)
 {
   (void)unused;
   touch_stack(8);
   for (;;) {
-    WaitForSingleObject(filled_event, 250);
-    for (;;) {
-      omx_buffer *b = 0;
-      int run;
-      lock_in(&lk); run = picture_mode; if (out_got != out_put) b = out_full[out_got++ % 64]; lock_out(&lk);
-      if (!b) break;
-      if (!run) continue;
-      if (b->filled) {
-        if (!ready_told) { ready_told = 1; LOG("[video] the first picture has come out: %u bytes, flags %x, brightness of its middle %u", b->filled, b->flags, b->data[b->offset + port[1][14] * (u32)(now.h / 2) + (u32)now.w / 2]); }
-        broken = 0;                                    /* it copes */
-        u32 a = GetTickCount() - came_at(b);
-        lock_in(&lk);
-        if (a < 5000) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
-        int newer = out_got != out_put;
-        if (newer) stats.skipped++;
-        lock_out(&lk);
-        if (newer) video_pictures++; else keep(b);
-      } else LOGD("[video] an empty buffer has come out, flags %x", b->flags);
-      b->filled = 0; b->offset = 0; b->flags = 0;
-      int e = dec ? dec->fill(dec, b) : -1;
-      if (e && picture_mode) LOGE("[video] giving an output buffer back: %x", e);
+    u32 wait = 250, decoded_at = 0;
+    int newer = 0;
+    lock_in(&handoff);
+    lock_in(&lk);
+    omx_buffer *b = next_output(&wait, &newer, &decoded_at);
+    lock_out(&lk);
+    if (!b) {
+      lock_out(&handoff);
+      WaitForSingleObject(filled_event, wait);
+      continue;
     }
+    if (b->filled) {
+      if (!ready_told) { ready_told = 1; LOG("[video] the first picture has come out: %u bytes, flags %x, brightness of its middle %u", b->filled, b->flags, b->data[b->offset + port[1][14] * (u32)(now.h / 2) + (u32)now.w / 2]); }
+      broken = 0;
+      u32 a = decoded_at - came_at(b);
+      lock_in(&lk);
+      if (a < 5000) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
+      if (newer) stats.skipped++;
+      lock_out(&lk);
+      if (newer) video_pictures++; else keep(b);
+    } else LOGD("[video] an empty buffer has come out, flags %x", b->flags);
+    b->filled = 0; b->offset = 0; b->flags = 0;
+    int e = dec->fill(dec, b);
+    if (e) LOGE("[video] giving an output buffer back: %x", e);
+    lock_out(&handoff);
   }
   return 0;
 }
@@ -450,10 +511,25 @@ static DWORD taker(void *unused)
 const u8 *video_take(const u8 **uv, int *w, int *h, int *fresh)
 {
   const u8 *r = 0;
+  int wake = 0;
   if (!work) return 0;
   lock_in(&lk);
-  if (newest >= 0) { *fresh = is_fresh || showing != newest; is_fresh = 0; showing = newest; r = picture[newest]; *w = pic_w; *h = pic_h; *uv = r + pic_w * pic_h; }
+  if (newest >= 0) {
+    *fresh = is_fresh || showing != newest;
+    if (*fresh) {
+      u32 t = GetTickCount(), gap = t - taken_at;
+      /* Two slow takes to engage. A single fast take or pause cancels it. */
+      if (gap > 200) gap = 0;
+      next_gap = gap < last_gap ? gap : last_gap;
+      last_gap = gap;
+      taken_at = t;
+      wake = deferred;
+    }
+    is_fresh = 0; showing = newest;
+    r = picture[newest]; *w = pic_w; *h = pic_h; *uv = r + pic_w * pic_h;
+  }
   lock_out(&lk);
+  if (wake) SetEvent(filled_event);
   return r;
 }
 
@@ -461,9 +537,10 @@ static void threads(void)
 {
   if (work) return;
   lock_init(&lk);
+  lock_init(&handoff);
   room = CreateEventW(0, 0, 0, 0); state_event = CreateEventW(0, 0, 0, 0); filled_event = CreateEventW(0, 0, 0, 0); work = CreateEventW(0, 0, 0, 0);
   thread_start("decoder", decoder, 0, 256 * 1024, 246);
-  thread_start("pictures", taker, 0, 128 * 1024, 246);
+  thread_start("pictures", taker, 0, 128 * 1024, 251);  /* OS default, leave time for Qt */
 }
 
 void video_start(int w, int h, int x, int y, int cw, int ch)

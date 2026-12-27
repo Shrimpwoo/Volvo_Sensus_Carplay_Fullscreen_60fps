@@ -60,6 +60,8 @@ int screen_start(void);                                /* 0: OpenGL ES cannot be
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 void screen_requested(void);                           /* GUI thread, before scheduling a video redraw */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
+typedef struct { unsigned swaps, waits, wait, upload, submit, swap; } screen_timing;
+void screen_read_timing(screen_timing *out);           /* GUI sample, totals in elapsed milliseconds */
 /* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
  * The input is read from the head unit's ring, not measured on the phone. */
 unsigned carplay_inputs(void);                         /* H.264 records with picture data, excluding configuration-only records */

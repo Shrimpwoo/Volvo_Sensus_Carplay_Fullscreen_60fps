@@ -142,21 +142,40 @@ public:
     watch();
   }
 
-  /* A picture of the phone has been decoded: reason to draw the window again. In the window's thread. The mark goes first, so that a
-   * picture which comes during this gives a signal of its own. */
-  void onPicture()
+  /* Both paths run on the GUI thread. Request once per published picture,
+   * even if a queued notification arrives after the timer. */
+  void requestLatest(bool fromTimer)
   {
-    __atomic_store_n(&coming, 0, __ATOMIC_SEQ_CST);
-    if (shown && allowed && seen != video_pictures) {
-      seen = video_pictures;
+    if (!shown || !allowed) return;
+    unsigned generation = video_buffered();
+    if (seen != generation) {
+      seen = generation;
       ++pictureRequests;
+      if (fromTimer) ++rescued;
       screen_requested();
       view->quickWindow()->update();
     }
   }
 
-  /* On the decoder's thread. One signal at a time is on its way: where the window is slower than the phone, it draws the newest picture. */
-  void came() { if (!__atomic_exchange_n(&coming, 1, __ATOMIC_SEQ_CST)) QMetaObject::activate(this, &shell_meta, 0, 0); }
+  void onPicture()
+  {
+    unsigned sent = __atomic_exchange_n(&coming, 0u, __ATOMIC_ACQ_REL);
+    if (sent && counting) {
+      unsigned delay = GetTickCount() - sent;
+      if (delay < 2500) {
+        queueTotal += delay; ++queueCount;
+        if (delay > queueMax) queueMax = delay;
+      }
+    }
+    requestLatest(false);
+  }
+
+  /* Only delivery of the actual signal may clear its pending timestamp. */
+  void came() {
+    unsigned empty = 0, t = GetTickCount();
+    if (__atomic_compare_exchange_n(&coming, &empty, t ? t : 1u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      QMetaObject::activate(this, &shell_meta, 0, 0);
+  }
 
   /* Direct on the render thread. Keep the file operation and Qt objects on the GUI thread. */
   void onFrame() {
@@ -190,7 +209,7 @@ public:
     /* Opt in only on a page with the badge and a working swap callback. */
     hasCounter = swapConnected && root() && root()->setProperty("inputFps", QVariant(-1))
                  && root()->setProperty("videoFps", QVariant(-1));
-    /* Video is signal-driven. Only poll at the old rate if the link failed. */
+    /* The existing GUI timer also covers delayed queued notifications. */
     beat = startTimer(video_came ? 20 : 10, Qt::CoarseTimer);
     if (!sysui) {                                      /* no way to ask the unit: just show it */
       last.x = 10; last.y = 56; last.width = 748; last.height = 856; last.layoutState = 4;
@@ -274,6 +293,11 @@ private:
     if (value != saved && root()) { set(name, value); saved = value; }
   }
 
+  static int meanMs(unsigned total, unsigned count)
+  {
+    return count ? (int)((total + count / 2) / count) : -1;
+  }
+
   /* Read all stages first, then update QML. These are rates over one common
    * interval, not identities of individual frames. GUI requests can coalesce. */
   void readSample(unsigned now, unsigned elapsed)
@@ -282,6 +306,8 @@ private:
     const unsigned totals[6] = { carplay_inputs(), video_decoded(), video_buffered(), pictureRequests,
                                  screen_fresh_draws(), screen_fresh_swaps() };
     unsigned stalls = carplay_queue_stalls();
+    screen_timing s;
+    screen_read_timing(&s);
     sampleTime = now;
     for (int i = 0; i < 6; ++i) {
       unsigned delta = totals[i] - sampleFrames[i];
@@ -290,6 +316,19 @@ private:
       updateProperty(names[i], rate, lastFps[i]);
     }
     updateProperty("queueBlocked", elapsed && stalls != sampleStalls, lastBlocked);
+    static const char *const timingNames[5] = { "queueMs", "waitMs", "uploadMs", "submitMs", "swapMs" };
+    const int ms[5] = { meanMs(queueTotal, queueCount), meanMs(s.wait, s.waits),
+                        meanMs(s.upload, s.swaps), meanMs(s.submit, s.swaps), meanMs(s.swap, s.swaps) };
+    for (int i = 0; i < 5; ++i)
+      updateProperty(timingNames[i], elapsed ? ms[i] : -1, lastMs[i]);
+    if (elapsed) {
+      LOGD("[pipeline] span=%u in=%d dec=%d buf=%d ui=%d gl=%d fps=%d stalls=%u timer=%u",
+           elapsed, lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5], stalls - sampleStalls, rescued);
+      LOGD("[timing] queue=%d peak=%u beatmax=%u wait=%d upload=%d submit=%d swap=%d signals=%u waits=%u swaps=%u",
+           ms[0], queueMax, maxBeatGap, ms[1], ms[2], ms[3], ms[4], queueCount, s.waits, s.swaps);
+    }
+    queueCount = queueTotal = queueMax = rescued = maxBeatGap = 0;
+    lastBeat = now;
     sampleStalls = stalls;
   }
 
@@ -310,7 +349,12 @@ private:
       if (plain) DeleteFileW(plain_mark);
     }
     if (shown != (open() && carplay_live == LIVE_YES ? carplay_w * 4096 + carplay_h : 0)) show();
-    if (!video_came) onPicture();                      /* only where its signal could not be connected */
+    if (counting) {
+      unsigned now = GetTickCount(), gap = now - lastBeat;
+      if (gap > maxBeatGap) maxBeatGap = gap;
+      lastBeat = now;
+    }
+    requestLatest(true);
     if (beats++ % (video_came ? 10u : 20u)) return;
     if (counting) sampleFps();
     updateProperty("car", carplay_link, lastCar);
@@ -345,12 +389,14 @@ private:
   bool firstReported = false;
   bool hasCounter = false, counting = false;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
-  int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = 0;
+  unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
+  int lastMs[5] = { -1, -1, -1, -1, -1 };
+  int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
   int lastCar = -99, lastSize = -99, lastLive = -99;
   int beat;                                            /* the timer of onBeat */
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
   unsigned beats, seen;
-  int coming = 0;                                      /* 1: the signal of a new picture is on its way to onPicture */
+  unsigned coming = 0;                                 /* timestamp of outstanding notification, 0 if none */
   int shown;                                           /* the size of the picture that is on the screen, 0: none */
   SystemUI_LayoutInfo last;
 };

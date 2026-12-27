@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
+STORIES.extend(("latecallback", "render8"))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -186,7 +187,7 @@ def call(fn, *args):
 files, events, next_handle, locks, last_error, held, soon_done = {}, {}, 100, {}, 0, [], []
 props, links, timers, drawn, updates, tiles = {}, {}, {}, {}, 0, []
 fps_writes = []
-came, out_at, late, rows = 0, None, [], []                                   # signals on their way to the window's thread; when a picture was decoded; how long each took to be drawn
+out_at, late, rows = None, [], []
 layout = (0, 0, 0, 0, 0, 0, 0)
 running, free_mb = ["nk.exe", "QtArbiter.exe", "DiPO.exe", EXE], 2000
 owned = []                                                                   # names that other programs have
@@ -198,6 +199,27 @@ class Decoder:
     use, open_ = "", 0
 
 
+class PictureSignal:
+    """The GUI timer can still run while an earlier queued picture signal is delayed."""
+    delay = 77 if STORY == "latecallback" else 0
+    due = None
+    queued = delivered = requests = 0
+
+    @classmethod
+    def post(cls):
+        assert links["came()"][2] == 2, "not queued: it would run on the decoder's thread"
+        assert cls.due is None, "more than one queued picture signal in flight"
+        cls.queued += 1
+        cls.due = now + cls.delay
+
+    @classmethod
+    def deliver(cls):
+        if cls.due is not None and now >= cls.due:
+            cls.due = None
+            cls.delivered += 1
+            emit("came()")
+
+
 class Textures:
     """Qt leaves both texture units in use and the second one active."""
     active, bound, alignment = 1, [7, 8], 8
@@ -205,6 +227,8 @@ class Textures:
     images, allocations, uploaded, fresh = {}, [], [], []
     last_pair = None
     next_render = 0
+    rate = {"render28": 28, "render8": 8}.get(STORY, 0)
+    fresh_at = []
 
     @classmethod
     def upload(cls, allocate):
@@ -238,6 +262,7 @@ class Textures:
         if cls.uploaded:
             assert all(t in cls.uploaded for t in pair), "draw uses a stale texture"
             cls.fresh.append((pair, y[2]))
+            cls.fresh_at.append(now)
             cls.uploaded.clear()
         else:
             assert cls.last_pair == pair, "redraw switched textures without uploading"
@@ -270,7 +295,7 @@ def omx_state(d, new): d.state = new; pending.append((u32(d.cb), (d.comp, 0, 0, 
 
 
 def on_call(_uc, at, _size, _):
-    global updates, last_error, came, out_at
+    global updates, last_error, out_at
     n = names[(at - STUBS) // 4]
     r = 0
     if n.startswith("omx."): dec = Decoder; assert dec.use and dec.comp == arg(0)
@@ -430,8 +455,8 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?startTimer"): timers[len(timers) + 1] = [arg(1), now + arg(1), arg(0)]; r = len(timers)
     elif n.startswith("?killTimer"): timers[arg(1)][1] = NEVER
     elif n.startswith("?timerId"): r = u32(arg(0))
-    elif n.startswith("?update@"): updates += 1
-    elif n.startswith("?activate@"): assert links["came()"][2] == 2, "not queued: it would run on the decoder's thread"; came += 1
+    elif n.startswith("?update@"): updates += 1; PictureSignal.requests += 1
+    elif n.startswith("?activate@"): PictureSignal.post()
     elif n.startswith("?exec@"): return pause("exec", NEVER)
     elif n == "?getWidgetAttribute@QIVIBuiltInSystemUI@@QBA?AUSystemUI_LayoutInfo@@XZ": w32(arg(1), *layout); r = arg(1)
     elif n.startswith("?requestGetStartUp"): w32(arg(1), 0, 0, 0, 0); r = arg(1)
@@ -705,7 +730,7 @@ def emit(signal, *values):
 
 def advance(ms):
     """lets the unit run for this long"""
-    global now, updates, came
+    global now, updates
     end = now + ms
     while True:
         decode(Decoder)
@@ -720,19 +745,20 @@ def advance(ms):
                 run(t, then() if then else None); ran = True
         for i, t in list(timers.items()):
             if t[1] <= now: t[1] = now + t[0]; w32(SCRATCH + 128, i); call(u32(u32(t[2]) + 24), t[2], SCRATCH + 128)
-        while came: came -= 1; emit("came()")
+        PictureSignal.deliver()
         if updates and now >= Textures.next_render:
             updates = 0
             emit("afterRendering()")
             if "frameSwapped()" in links and (STORY != "missingswaps" or len(Textures.fresh) % 2 == 0):
                 emit("frameSwapped()")
             if STORY == "renderthrottle": Textures.next_render = now + 33
-            if STORY == "render28": Textures.next_render = now + 1000 / 28
+            if Textures.rate: Textures.next_render = now + 1000 / Textures.rate
         if ran and any(t.wake <= now or (t.on and t.on()) for t in threads) or born or pending: continue
         if now >= end: return
         soon = [end] + [t.wake for t in threads if t.wake > now] + [t[1] for t in timers.values() if t[1] > now] + [x[0] for x in soon_done]
         soon += [Decoder.ready] * (Decoder.ready > now)
-        if STORY == "render28" and updates and Textures.next_render > now: soon.append(Textures.next_render)
+        if PictureSignal.due is not None and PictureSignal.due > now: soon.append(PictureSignal.due)
+        if Textures.rate and updates and Textures.next_render > now: soon.append(Textures.next_render)
         now = max(now + .01, min(soon))
 
 
@@ -816,6 +842,23 @@ def check_fps(what, expected, tolerance=0):
     check(what, all(abs(a - b) <= tolerance for a, b in zip(actual, expected)), (FPS_KEYS, actual, expected, fps_writes[-6:]))
 
 
+def check_slow_render(rate):
+    if not HAS_FPS: return
+    source, decoded, copied, requested, submitted, swapped = values = now_is(*FPS_KEYS)
+    check("input and decoder sustain 60 fps without backpressure",
+          abs(source - 60) <= 1 and abs(decoded - 60) <= 1 and props.get("queueBlocked") == 0, values)
+    check("copying and requests keep up with the available render slots",
+          abs(submitted - rate) <= 1 and abs(swapped - rate) <= 1 and
+          submitted - 1 <= requested <= copied + 1 and submitted - 1 <= copied <= decoded + 1, values)
+
+
+def check_last_picture():
+    # The nonuniform row is unique within 251 frames. Check the whole row including its 44-byte tail.
+    last = bytes((7 * i + Decoder.made - 1) % 251 for i in range(748))
+    check("after input pauses the last decoded picture reaches the screen",
+          Decoder.made == len(Car.sent) and Textures.fresh[-1][1] == last, (Decoder.made, len(Car.sent)))
+
+
 def show():
     connected()
     check("shown on the page: size and iPhone", now_is("car", "size", "live") == (2, 2, 0), props)
@@ -859,6 +902,9 @@ def show():
     check("frame pacing and copy measurements reach the USB log",
           re.search(r"\[pace\] span=50\d\d fresh=30[01] gaps=30[01] late=0 idle=0 .* pairs=2", t)
           and re.search(r"\[copy\] n=200 .* skipped=0 replaced=0", t), t[-600:])
+    check("decoder priority unchanged and picture thread uses the OS default",
+          re.search(r"\[thread\] decoder: .*priority 246", t) and re.search(r"\[thread\] pictures: .*priority 251", t))
+    if HAS_FPS: check("pipeline rates and timing reach the USB log", "[pipeline]" in t and "[timing]" in t)
     check("DiPO.exe is called with both signals, and let go at once", not Car.waits and max(int(x) for x in re.findall(r"(?:done|taken in) after (\d+) ms", the_log())) < 20, re.findall(r".* after \d+ ms", the_log()))
     Car.unplug(); advance(600)
     check("the player was let go", Car.player == "none")
@@ -875,15 +921,15 @@ def renderthrottle():
     check("a slow GUI is visible in the swap intervals", len(pace) >= 2 and
           all(26 <= int(n)*1000/int(span) <= 31 and n == gaps == late and idle == "0"
               for span, n, gaps, late, idle in pace), pace)
-    if HAS_FPS and pace:
+    if pace:
         span, fresh = map(int, pace[-1][:2])
-        displayed = round(fresh * 1000 / span)
-        check_fps("only drawing and swaps slow down with the compositor", (60, 60, 60, 60, displayed, displayed), 1)
+        check_slow_render(round(fresh * 1000 / span))
     check("the decoder keeps up even when the GUI is throttled",
           re.search(r"\[speed\] a second: (59|60) came, (59|60) decoded, (2[6-9]|30) drawn", log), log[-600:])
     counts = re.findall(r"\[copy\] n=(\d+) .* skipped=(\d+) replaced=(\d+)", log)
-    check("the latest picture wins and overwritten frames are counted",
-          counts and all(int(n) >= 360 and skip == "0" and abs(int(n)-int(lost)-200) < 3 for n, skip, lost in counts), counts)
+    check("each decoder output is either skipped or copied and each copy is drawn or replaced",
+          counts and all(360 <= int(n) + int(skip) <= 475 and abs(int(n) - int(lost) - 200) < 3
+                         for n, skip, lost in counts), counts)
 
 
 def input28():
@@ -897,7 +943,65 @@ def render28():
     connected(); live(); advance(3500)
     check("rendering at 28 fps coalesces updates from a 60 fps source",
           len(Decoder.given) >= 200 and 90 <= len(Textures.fresh) <= 105, (len(Decoder.given), len(Textures.fresh)))
-    if HAS_FPS: check_fps("60 fps through update requests, 28 fps at GL and swap", (60, 60, 60, 60, 28, 28), 1)
+    check_slow_render(28)
+
+
+def latecallback():
+    """Signal delivery is delayed 77 ms, while the 20 ms GUI timer can still run."""
+    connected(); live(); advance(800)
+    first, delivered, requested = len(Textures.fresh), PictureSignal.delivered, PictureSignal.requests
+    advance(3000)
+    times = Textures.fresh_at[first:]
+    signals = PictureSignal.delivered - delivered
+    requests = PictureSignal.requests - requested
+    check("the GUI timer continues to show fresh frames while the queued callback waits",
+          20 <= signals <= 40 and len(times) >= 2 * signals and max(b - a for a, b in zip(times, times[1:])) <= 50,
+          (signals, requests, len(times)))
+    check("timer and late callback do not request the same generation twice", requests == len(times), (requests, len(times)))
+    if HAS_FPS:
+        check("queue timing reports the delayed signal even after a timer redraw",
+              76 <= props.get("queueMs", -1) <= 78, props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    check("the pending callback drains exactly once", PictureSignal.queued == PictureSignal.delivered and PictureSignal.due is None)
+    before = PictureSignal.requests
+    advance(500)
+    check("no requests for unchanged video", PictureSignal.requests == before)
+    PictureSignal.delay = 0; Car.paused = False; advance(2600)
+    if HAS_FPS: check_fps("immediate signal delivery recovers 60 fps", 60, 1)
+
+
+def render8():
+    """The GUI receives signals immediately but rendering is held to eight slots per second."""
+    connected(); live(); advance(500)
+    first, delivered = len(Textures.fresh), PictureSignal.delivered
+    advance(3000)
+    copies = PictureSignal.delivered - delivered  # immediate dispatch, one signal for each published copy
+    frames = len(Textures.fresh) - first
+    check("an 8 fps compositor makes progress with fewer than 48 copies per second",
+          23 <= frames <= 25 and frames <= copies < 3 * 48, (frames, copies))
+    check_slow_render(8)
+    if HAS_FPS:
+        check("wait covers the oldest pending request, simulated GL and swap take zero time",
+              60 <= props.get("waitMs", -1) <= 130 and
+              all(props.get(key) == 0 for key in ("uploadMs", "submitMs", "swapMs")), props)
+    if HAS_FPS: check("the reported buffer rate reflects the reduced copying", 7 <= props["bufferFps"] < 48, props)
+    # Stop partway through a render interval with a newer decoded frame waiting.
+    advance(Textures.next_render - now + 47)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    count = len(Textures.fresh)
+    advance(400)
+    check("the idle picture stays put without fresh uploads", len(Textures.fresh) == count)
+    # Disconnect with pending work and recover at normal speed.
+    Car.paused = False; advance(350); Car.unplug(); advance(1500)
+    check("a slow renderer releases the decoder on disconnect", Decoder.freed == 1 and props["live"] == 0, props)
+    Textures.rate = Textures.next_render = 0
+    first = len(Textures.fresh)
+    Car.connect()
+    check("new pictures after reconnect", until(lambda: len(Textures.fresh) > first, 6000))
+    advance(2400)
+    if HAS_FPS: check_fps("full speed after reconnect", 60, 1)
 
 
 def missingswaps():
@@ -936,6 +1040,8 @@ def fpsidle():
         emit("afterRendering()"); emit("frameSwapped()"); advance(20)
     check("QML-only swaps keep the current image", len(Textures.fresh) == fresh and drawn["n"] >= count + 120)
     check_fps("a connected but idle stream reads zero despite QML repaints", 0)
+    check("no timing sample on an idle stream",
+          all(props.get(key) == -1 for key in ("queueMs", "waitMs", "uploadMs", "submitMs", "swapMs")), props)
     Car.paused = False
     advance(2400)
     check_fps("new video restores the live counter", 60, 1)

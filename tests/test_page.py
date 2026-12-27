@@ -192,6 +192,9 @@ place(4); place(3); wait(700); asked("and home again", 0)
 place(2); did("closing the tile ends it", (2, 0)); tell(live=0, pictureWidth=0, pictureHeight=0)
 place(3); wait(600); asked("the next opening leads to full view again", 1); did("with CarPlay", (2, 1))
 place(4); tell(live=2, pictureWidth=748, pictureHeight=480, size=1); look("live, small"); check("a small picture says how it gets large", part("small").isVisible())
+restore = part("restoreFullScreen")
+check("the short picture guides the user to disconnect without offering a live resize",
+      "Restore Full Screen" in part("small").property("text") and not restore.isVisible())
 check_background("short picture")
 check("no badge on the short picture", not badge.isVisible())
 place(3); check("but not in the tile", not part("small").isVisible())
@@ -201,10 +204,25 @@ check("no badge when CarPlay has ended", not badge.isVisible())
 tap("again"); did("which opens it", (2, 1)); check("and goes", not button(), button())
 for live, why in ((-1, "not found"), (-2, "did not answer"), (-3, "sent no picture"), (-4, "no second video decoder")):
     tell(live=live); wait(1000); look("ended %d" % live); check("why it ended: " + why, why in says() and button() == "Try again", (says(), button()))
-tell(size=0); tap("again"); did("a tap sets the size too, if it is not", (1, 1), (2, 1))
+tell(size=0); tap("again"); did("an attached phone can retry playback without resizing", (2, 1))
 place(3); wait(1100); look("tile, ended"); check("the same in the tile", button() == "Try again"); commands.clear(); full.clear()
 
 tell(live=0, car=1, size=2); wait(1000); look("no iPhone"); check("no iPhone", says() == "Connect the iPhone." and not button(), (says(), button()))
+check("full screen can be rechecked even when already selected",
+      restore.isVisible() and restore.isEnabled() and restore.property("label") == "Restore Full Screen")
+tap("restoreFullScreen"); did("one explicit size request", (1, 1)); asked("not a tile layout request", 0)
+check("the cached size does not confirm the new request", not restore.isEnabled() and "Checking" in says(), says())
+tap("restoreFullScreen"); did("no duplicate command while checking")
+tell(restoreStatus=2); check("wait for a fresh read", "Checking" in says() and not restore.isEnabled())
+tell(restoreStatus=3); check("full screen is confirmed after readback", says() == "Full screen ready. Connect the iPhone." and restore.isEnabled())
+look("tile restored")
+for name in ("says", "restoreFullScreen", "selectedView", "timingToggle"):
+    item = part(name)
+    check("tile controls below the reserved header: " + name, item.mapToScene(QPoint(0, 0)).y() >= root.property("freeY"))
+tap("restoreFullScreen"); did("one more explicit check", (1, 1))
+tell(restoreStatus=-1); check("an unconfirmed request can be retried", "not confirmed" in says() and restore.isEnabled())
+tell(restoreStatus=0, live=1); check("no recovery during connection", not restore.isVisible())
+tell(live=0)
 mode, selected = part("timingToggle"), part("selectedView")
 
 
@@ -216,26 +234,29 @@ def check_mode(current, action):
 check_mode("Frame rates", "Show timings (ms)")
 tell(videoFps=-2)
 check("no diagnostic controls without the swap callback", not selected.isVisible() and not mode.isVisible())
+check("restoration is independent of the graphics counter", restore.isVisible())
 tell(videoFps=-1)
 tap("timingToggle")
 check_mode("Timings (ms)", "Show copy & upload")
 look("select timings")
 tap("timingToggle")
-check_mode("Copy & upload", "Show frame rates")
+check_mode("Copy & upload", "Show load")
 look("select copy")
+tap("timingToggle")
+check_mode("Load", "Show frame rates")
 tap("timingToggle")
 check_mode("Frame rates", "Show timings (ms)")
 tap("timingToggle"); tap("timingToggle")
 did("switching views sends no CarPlay commands")
 tell(car=2); wait(600); did("the iPhone comes: CarPlay by itself", (2, 1)); asked("in the tile, if that was open for long", 0)
-check("a connected phone hides both mode controls", not mode.isVisible() and not selected.isVisible())
+check("a connected phone hides the disconnected controls", not mode.isVisible() and not selected.isVisible() and not restore.isVisible())
 place(4); tell(live=2, pictureWidth=748, pictureHeight=856, queueBlocked=1)
 check_background("copy and upload", covered=True)
 check("copy selection survives connecting and entering full view",
       badge.isVisible() and [label.property("text") for label in labels] == ["AGE", "CP", "Y", "UV", "PAIR", "FPS"])
 check("copy mode shows no synthetic measurements", all(n.property("text") == "--" for n in numbers))
 tell(ageMs=19, copyMs=8, yMs=5, uvMs=0, videoFps=28)
-for pairs in (1, 2, 3):
+for pairs in (1, 2):
     tell(pairCount=pairs)
     check("copy and upload fields with %d texture pairs" % pairs,
           [n.property("text") for n in numbers] == ["19", "8", "5", "0", str(pairs), "28"])
@@ -243,29 +264,49 @@ check("copy view retains green FPS and ignores the IN warning",
       digits.property("color").name() == "#39ff75" and labels[0].property("color").name() == "#b6c9c3")
 look("copy and upload")
 tap("fpsBadge"); did("taps on copy measurements reach CarPlay", (3, 1))
+for reason, label in enumerate(("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME")):
+    tell(transferReason=reason)
+    check("copy path is " + label, labels[4].property("text") == label and
+          labels[4].parentItem().boundingRect().contains(labels[4].mapRectToItem(labels[4].parentItem(), labels[4].boundingRect())))
 tell(directFrames=1)
 check("even one direct upload marks DIR without changing the pair count or packed copy time",
-      labels[4].property("text") == "DIR" and numbers[4].property("text") == "3" and numbers[1].property("text") == "8")
+      labels[4].property("text") == "DIR" and numbers[4].property("text") == "2" and numbers[1].property("text") == "8")
 tell(directFrames=28, copyMs=-1)
 check("no packed copies leave CP unavailable while DIR shows the active pair count",
-      [n.property("text") for n in numbers] == ["19", "--", "5", "0", "3", "28"])
+      [n.property("text") for n in numbers] == ["19", "--", "5", "0", "2", "28"])
 look("direct upload")
-tell(directFrames=0)
-check("a sample without direct uploads restores PAIR", labels[4].property("text") == "PAIR" and numbers[4].property("text") == "3")
+tell(directFrames=0, transferReason=1)
+check("a packed sample restores the actual reason", labels[4].property("text") == "ROW" and numbers[4].property("text") == "2")
 tell(ageMs=1000, copyMs=-1, yMs=123, uvMs=987, pairCount=-1, videoFps=60)
 check("copy mode distinguishes missing and oversized measurements",
       [n.property("text") for n in numbers] == ["999+", "--", "123", "987", "--", "60"])
 check("all copy labels and measurements fit their cells", all(n.parentItem().boundingRect().contains(
       n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers + labels))
+tell(diagnosticMode=3, skippedRate=40, replacedRate=8, beatMaxMs=120, videoFps=12)
+check("load counters show unavailable clocks honestly",
+      [item.property("text") for item in labels] == ["SKIP", "REPL", "BEAT", "CPU", "WALL", "FPS"] and
+      [item.property("text") for item in numbers] == ["40", "8", "120", "--", "--", "12"])
+tell(cpuMs=6, wallMs=12)
+check("CPU and elapsed upload time fit alongside FPS",
+      [item.property("text") for item in numbers] == ["40", "8", "120", "6", "12", "12"] and
+      all(n.parentItem().boundingRect().contains(n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers + labels))
+look("load")
+tap("fpsBadge"); did("load view forwards touch", (3, 1))
+tell(diagnosticMode=2)
 place(3); check("copy view stays out of the home tile", not badge.isVisible())
 place(2); commands.clear(); tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1)
 place(3); wait(600); did("opened without an iPhone: asked for all the same, it costs nothing", (2, 1)); asked("it stays on the home screen", 0)
-check_mode("Copy & upload", "Show frame rates")
+check_mode("Copy & upload", "Show load")
 look("tile, no iPhone"); tell(car=2); wait(600); asked("until the iPhone is there", 1)
 commands.clear(); place(2); commands.clear(); place(3); place(2); wait(700); asked("closed at once: no full view", 0); did("and no CarPlay", (2, 0))
-place(4); tell(car=1, size=0); wait(1700); look("size left alone"); commands.clear(); tap("again"); did("after a bad start the size is set by a tap", (1, 1))
+place(4); tell(car=1, size=0); wait(1700); look("size left alone"); commands.clear()
+check("one restore action is available even when the full size was left alone", restore.isVisible() and not mode.isVisible() and not button())
+tap("restoreFullScreen"); did("the same button requests the size after a bad start", (1, 1))
+tell(restoreStatus=2, size=2); check("size alone cannot confirm the request", "Checking" in says())
+tell(restoreStatus=3); look("full screen restored"); check("restoration keeps the selected diagnostics", mode.isVisible() and "ready" in says())
+did("no automatic follow-up request")
 for car, why in ((-1, "out of reach"), (-2, "another CarPlay program"), (-3, "Another CarPlay app"), (0, "Looking for")):
-    tell(car=car); look("car %d" % car); check(why, why in says() and not button(), (says(), button()))
+    tell(car=car); look("car %d" % car); check(why, why in says() and not button() and not restore.isVisible(), (says(), button()))
 place(3); look("tile, Lysview"); 
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

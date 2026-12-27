@@ -20,6 +20,9 @@ Item {
     property int layoutState: 0                   // 2: closed on the home screen, 3: open there, 4: full view
     property int car: 0                           // the car's CarPlay program. -3: another app shows CarPlay already, -2: another one than we know, -1: out of reach, 0: not found yet, 1: there, 2: with an iPhone
     property int size: 0                          // 0: the car's own, 1: full once the iPhone is unplugged, 2: full
+    property int restoreStatus: 0                 // 0 idle, 1 requested, 2 checking, 3 confirmed, -1 unconfirmed
+    property bool checkingSize: restoreStatus === 1 || restoreStatus === 2
+    property bool canRestore: shown && car === 1 && live < 1
     property int live: 0                          // 0: no, 1: the iPhone is asked, 2: its picture is there, below 0: why it ended
     property int pictureWidth: 0                  // dimensions of the iPhone's picture while it is on the screen
     property int pictureHeight: 0
@@ -30,7 +33,7 @@ Item {
     property int requestFps: -1
     property int drawFps: -1
     property int queueBlocked: 0
-    property int diagnosticMode: 0              // 0: frame rates, 1: timings, 2: copy and upload
+    property int diagnosticMode: 0              // 0: frame rates, 1: timings, 2: copy and upload, 3: load
     property int queueMs: -1
     property int waitMs: -1
     property int uploadMs: -1
@@ -42,6 +45,14 @@ Item {
     property int uvMs: -1
     property int pairCount: -1
     property int directFrames: 0                 // direct uploads in the latest sample, independent of the pair count
+    property int transferReason: 0
+    property string transferLabel: directFrames > 0 ? "DIR" :
+        (["PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME"][transferReason] || "PAIR")
+    property int skippedRate: -1
+    property int replacedRate: -1
+    property int beatMaxMs: -1
+    property int cpuMs: -1
+    property int wallMs: -1
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -75,7 +86,12 @@ Item {
         if (car === -2) return "This car has another CarPlay program. Nothing was changed."
         if (car === -1) return "The car's CarPlay program is out of reach. Nothing was changed."
         if (car === 0) return "Looking for the car's CarPlay program."
-        if (car === 1) return "Connect the iPhone."
+        if (car === 1) {
+            if (canRestore && checkingSize) return "Checking full screen…"
+            if (canRestore && restoreStatus === 3 && size === 2) return "Full screen ready. Connect the iPhone."
+            if (canRestore && restoreStatus < 0) return "Full screen not confirmed. Try again."
+            return "Connect the iPhone."
+        }
         if (live === -1) return "The car's CarPlay picture was not found."
         if (live === -2) return "The car's CarPlay program did not answer."
         if (live === -3) return "The iPhone sent no picture."
@@ -102,8 +118,12 @@ Item {
             visible: !plane.showing
             anchors.centerIn: parent; anchors.verticalCenterOffset: (plane.freeY - plane.safeY) / 2
             width: parent.width - 72
-            spacing: diagnostics.visible ? 20 : 32
-            Image { anchors.horizontalCenter: parent.horizontalCenter; width: 64; height: 64; source: "phone.png"; opacity: plane.car === 2 ? 1 : 0.5 }
+            spacing: diagnostics.visible ? 12 : 32
+            Image {
+                visible: !diagnostics.visible || plane.safeY + plane.safeHeight - plane.freeY >= 430
+                anchors.horizontalCenter: parent.horizontalCenter; width: 64; height: 64
+                source: "phone.png"; opacity: plane.car === 2 ? 1 : 0.5
+            }
             Text {
                 objectName: "says"
                 width: parent.width; horizontalAlignment: Text.AlignHCenter
@@ -111,12 +131,22 @@ Item {
             }
             Key {                                  // only where it does not go on by itself
                 objectName: "again"
-                visible: plane.shown && !asked.running && !goLive.running && (plane.car === 2 ? plane.live < 1 : plane.car === 1 && !plane.large)
+                visible: plane.shown && !asked.running && !goLive.running && plane.car === 2 && plane.live < 1
                 width: parent.width; height: 120
-                label: plane.car === 1 ? "Use the full size" : plane.live < 0 ? "Try again" : "CarPlay"
+                label: plane.live < 0 ? "Try again" : "CarPlay"
+                onTapped: plane.show()
+            }
+            Key {
+                objectName: "restoreFullScreen"
+                visible: plane.canRestore
+                enabled: !plane.checkingSize
+                opacity: enabled ? 1 : 0.55
+                width: parent.width; height: 90
+                label: "Restore Full Screen"
                 onTapped: {
-                    if (!plane.large) plane.command(1, 1)
-                    if (plane.car === 2) plane.show()
+                    if (!plane.canRestore || plane.checkingSize) return
+                    plane.restoreStatus = 1
+                    plane.command(1, 1)
                 }
             }
             Column {
@@ -127,14 +157,14 @@ Item {
                 Text {
                     objectName: "selectedView"
                     anchors.horizontalCenter: parent.horizontalCenter
-                    text: "Current view · " + ["Frame rates", "Timings (ms)", "Copy & upload"][plane.diagnosticMode]
+                    text: "Current view · " + ["Frame rates", "Timings (ms)", "Copy & upload", "Load"][plane.diagnosticMode]
                     color: T.text2; font.pixelSize: 24
                 }
                 Key {
                     objectName: "timingToggle"
                     width: parent.width; height: 90
-                    label: ["Show timings (ms)", "Show copy & upload", "Show frame rates"][plane.diagnosticMode]
-                    onTapped: plane.diagnosticMode = (plane.diagnosticMode + 1) % 3
+                    label: ["Show timings (ms)", "Show copy & upload", "Show load", "Show frame rates"][plane.diagnosticMode]
+                    onTapped: plane.diagnosticMode = (plane.diagnosticMode + 1) % 4
                 }
             }
         }
@@ -145,7 +175,7 @@ Item {
             anchors.bottom: parent.bottom; anchors.bottomMargin: 36
             visible: plane.full && plane.showing && plane.pictureHeight > 0 && plane.pictureHeight < 600
             color: T.text2; font.pixelSize: 24; wrapMode: Text.WordWrap
-            text: "For the full size, unplug the iPhone and connect it again. If it stays small, restart the screen without the iPhone."
+            text: "Unplug the iPhone, tap Restore Full Screen and wait for confirmation before reconnecting."
         }
         // afterRendering leaves just these pixels to Qt. The original touch area
         // stays on top so that even a tap on the digits reaches CarPlay.
@@ -162,6 +192,9 @@ Item {
                     x: index * 48; width: 48; height: 48
                     property int rate: {
                         if (index === 5) return plane.videoFps
+                        if (plane.diagnosticMode === 3)
+                            return index === 0 ? plane.skippedRate : index === 1 ? plane.replacedRate
+                                 : index === 2 ? plane.beatMaxMs : index === 3 ? plane.cpuMs : plane.wallMs
                         if (plane.diagnosticMode === 2)
                             return index === 0 ? plane.ageMs : index === 1 ? plane.copyMs
                                  : index === 2 ? plane.yMs : index === 3 ? plane.uvMs : plane.pairCount
@@ -178,7 +211,8 @@ Item {
                     Text {
                         objectName: "fpsLabel" + index
                         anchors.horizontalCenter: parent.horizontalCenter; y: 1
-                        text: plane.diagnosticMode === 2 ? ["AGE", "CP", "Y", "UV", plane.directFrames > 0 ? "DIR" : "PAIR", "FPS"][index]
+                        text: plane.diagnosticMode === 3 ? ["SKIP", "REPL", "BEAT", "CPU", "WALL", "FPS"][index]
+                              : plane.diagnosticMode === 2 ? ["AGE", "CP", "Y", "UV", plane.transferLabel, "FPS"][index]
                               : plane.diagnosticMode === 1 ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
                               : cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
                         color: cell.blocked ? "#ffbe55" : index === 5 ? "#91efb3" : "#b6c9c3"

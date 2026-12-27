@@ -48,7 +48,10 @@ static u32 slot_in, slot_out, slots_full;
 static u8 *picture[4];
 static u32 picture_room;
 static int newest = -1, showing = -1, is_fresh, picture_mode;
-static u32 published_at, taken_at, last_gap, next_gap;
+static u32 published_at, taken_at, last_gap, next_gap, copy_lead;
+static u32 skipped_total, replaced_total;
+unsigned video_skipped(void) { return __atomic_load_n(&skipped_total, __ATOMIC_RELAXED); }
+unsigned video_replaced(void) { return __atomic_load_n(&replaced_total, __ATOMIC_RELAXED); }
 static int deferred;
 /* At most one borrowed OMX output. The picture thread alone calls FillThisBuffer.
  * lk protects transitions, upload_guard protects the client's GL read from shut(). */
@@ -238,6 +241,7 @@ static int open_decoder(int w, int h)
   lock_in(&lk);
   taken_at = GetTickCount();
   last_gap = next_gap = 0;
+  copy_lead = 8;
   picture_mode = 1;
   lock_out(&lk);
   for (u32 i = 0; i < port[1][4]; i++) {
@@ -415,7 +419,10 @@ static void recycle(omx_buffer *b)
 static void publish(omx_buffer *b, omx_buffer *loan, const video_frame *f, int index, u32 decoded_at)
 {
   omx_buffer *stale = offered;
-  if (is_fresh) stats.replaced++;
+  if (is_fresh) {
+    stats.replaced++;
+    __atomic_add_fetch(&replaced_total, 1u, __ATOMIC_RELAXED);
+  }
   latest = *f;
   latest_came = came_at(b);
   offered = loan;
@@ -449,18 +456,23 @@ static int keep(omx_buffer *b, u32 decoded_at)
   }
   const u8 *y = b->data + b->offset + row * (u32)now.y + (u32)now.x;
   const u8 *uv = b->data + b->offset + row * rows + row * (u32)(now.y / 2) + (u32)now.x;
-  video_frame f = { y, uv, (int)w, (int)h, (int)row, 1, 1, 0, 0 };
+  video_frame f = { y, uv, (int)w, (int)h, (int)row, 1, 1, 0, 0, PACKED };
   u32 mode = __atomic_load_n(&direct_mode, __ATOMIC_ACQUIRE);
   /* Only the known full-size linear NV12 format, with two spare outputs.
    * No assumptions about opaque OMX handles or the decoder's padding. */
-  if (mode && b->room && (row == w || mode == 2) && p[20] == NV12 && p[14] == row && p[15] == rows &&
-      w == FULL_W && h == FULL_H && !now.x && !now.y && !(row & 3) &&
-      p[4] >= 4 && p[5] && p[5] <= p[4] - 2 && b->filled >= extent && b->filled <= b->room - b->offset) {
+  if (!mode) f.path = WARMING;
+  else if (!b->room || p[20] != NV12 || p[14] != row || p[15] != rows ||
+           w != FULL_W || h != FULL_H || now.x || now.y || (row & 3) ||
+           b->filled < extent || b->filled > b->room - b->offset) f.path = BAD_LAYOUT;
+  else if (row != w && mode != 2) f.path = NO_ROWS;
+  else if (p[4] < 4 || !p[5] || p[5] > p[4] - 2) f.path = NO_SPARES;
+  else {
     lock_in(&lk);
     if (!reading && !finished) {
       publish(b, b, &f, -1, decoded_at);
       return 1;
     }
+    f.path = LOAN_BUSY;
     lock_out(&lk);
   }
   need = w * h * 3 / 2;
@@ -492,6 +504,8 @@ static int keep(omx_buffer *b, u32 decoded_at)
   u32 copied = GetTickCount() - begin;
   lock_in(&lk);
   stats.copies++; stats.copy_ms += copied;
+  /* Bounded moving estimate of the time needed for the next packed copy. */
+  copy_lead = (3 * copy_lead + (copied > 24 ? 24 : copied) + 2) / 4;
   if (copied > stats.max_copy) stats.max_copy = copied;
   if (copied > 15) stats.slow++;
   f.y = picture[to]; f.uv = picture[to] + w * h; f.pitch = (int)w; f.direct = 0;
@@ -506,9 +520,11 @@ static int keep(omx_buffer *b, u32 decoded_at)
   return 0;
 }
 
-/* Only coalesce under sustained presentation pressure. Stop waiting 12 ms
- * before the next expected take, or 40 ms after publication, whichever is
- * earlier. A take wakes us immediately. Empty outputs never displace a frame. */
+/* The first picture after a take always wakes Qt immediately. When a packed
+ * picture is already waiting, keep at most one newer output queued until its
+ * copy would be useful. Never slide this deadline on incoming frames. Return
+ * superseded buffers immediately. A take, flush or new output wakes the worker.
+ * No extra buffer is retained on top of a direct loan or without a spare. */
 static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
 {
   deferred = 0;
@@ -518,11 +534,18 @@ static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
     for (u32 i = out_got + 1; i != out_put; i++) {
       if (out_full[i % 64]->filled) { *newer = 1; break; }
     }
-    if (!*newer && !offered && is_fresh && next_gap >= 50 && port[1][4] >= 3 && out_put - out_got == 1) {
+    if (!*newer && is_fresh && !offered && !reading && !finished &&
+        next_gap >= 32 && out_put - out_got == 1 &&
+        port[1][4] >= 3 && port[1][5] && port[1][4] > port[1][5]) {
       u32 t = GetTickCount(), age = t - published_at, since = t - taken_at;
-      if (since < next_gap - 12 && age < 40) {
-        *wait = next_gap - 12 - since;
-        if (*wait > 40 - age) *wait = 40 - age;
+      u32 cutoff = next_gap - copy_lead - 5;  /* lead <= 24, plus scheduling margin */
+      /* Cover a 125 ms cadence without doing an extra replacement just
+       * before the predicted copy. At slower rates refresh at least once
+       * every 120 ms even if the next take never arrives. */
+      const u32 max_wait = 120;
+      if (since < cutoff && age < max_wait) {
+        *wait = cutoff - since;
+        if (*wait > max_wait - age) *wait = max_wait - age;
         deferred = 1;
         return 0;
       }
@@ -563,7 +586,10 @@ static DWORD taker(void *unused)
       u32 a = decoded_at - came_at(b);
       lock_in(&lk);
       if (a < 5000) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
-      if (newer) stats.skipped++;
+      if (newer) {
+        stats.skipped++;
+        __atomic_add_fetch(&skipped_total, 1u, __ATOMIC_RELAXED);
+      }
       lock_out(&lk);
       if (newer) video_pictures++;
       else if (keep(b, decoded_at)) b = 0;
@@ -590,7 +616,7 @@ int video_take(video_frame *f)
   f->direct = offered != 0;
   if (is_fresh) {
     u32 t = GetTickCount(), gap = t - taken_at;
-    if (gap > 200) gap = 0;
+    if (gap > 250) gap = 0;
     next_gap = gap < last_gap ? gap : last_gap;
     last_gap = gap;
     taken_at = t;
@@ -631,7 +657,7 @@ static void threads(void)
   lock_init(&upload_guard);
   room = CreateEventW(0, 0, 0, 0); state_event = CreateEventW(0, 0, 0, 0); filled_event = CreateEventW(0, 0, 0, 0); work = CreateEventW(0, 0, 0, 0);
   thread_start("decoder", decoder, 0, 256 * 1024, 246);
-  thread_start("pictures", taker, 0, 128 * 1024, 250);  /* below decoder, input and touch workers */
+  thread_start("pictures", taker, 0, 128 * 1024, 251);  /* 0.1.9: leave worker at OS default */
 }
 
 void video_start(int w, int h, int x, int y, int cw, int ch)

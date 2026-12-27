@@ -26,10 +26,15 @@ void video_push(const u8 *p, u32 n, u32 ts, int config);
 int video_room(void);                                  /* how many more video_push takes now */
 void video_stop(void);
 void video_drawn(void);                                /* the picture that video_take gave has been drawn: for the log */
+/* Packed-path reason for the HUD, ordered as in main.qml. */
+enum { PACKED, NO_ROWS, NO_SPARES, BAD_LAYOUT, LOAN_BUSY, TOO_SLOW, DRIVER_ERROR, WARMING, TRIAL_TIMEOUT };
+void upload_clock_init(void);
+void upload_clock_begin(void);
+int upload_clock_end(void);
 typedef struct {
   const u8 *y, *uv;
   int w, h, pitch, fresh, direct;
-  u32 age, copy;
+  u32 age, copy, path;
 } video_frame;
 /* Render thread only. A direct frame borrows an OMX output. Call
  * video_uploaded after both client-memory reads, including failure paths. */

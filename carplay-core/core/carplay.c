@@ -16,6 +16,11 @@
 
 volatile int carplay_link, carplay_size, carplay_live, carplay_x, carplay_y, carplay_w, carplay_h;
 static volatile int wanted, full, new_size, presses, ending;      /* from the page. ending 1: the app is being closed, 2: all is put back */
+/* A manual request is consumed by one disconnected poll. Keep it separate
+ * from the normal startup request, which can span the first connection. */
+enum { RESTORE_FAILED = -1, RESTORE_IDLE, RESTORE_QUEUED, RESTORE_CHECK, RESTORE_READY };
+static int restore_status;
+int carplay_restore_status(void) { return __atomic_load_n(&restore_status, __ATOMIC_ACQUIRE); }
 
 /* ---- DiPO.exe's memory. It is always loaded at 0x10000 ---- */
 enum { CODE = 0x1E000, CODE_BYTES = 0x1A000 };         /* the functions that were read */
@@ -234,12 +239,19 @@ static int set_told(int ours)
   return poke(is.told + 0x18, to, 16) && poke_word(is.told + 0x10, to[5]);
 }
 
-static int sizes(void)                                 /* does what the page has asked for; gives carplay_size, or -1: out of reach */
+static int sizes(int manual, int *confirmed)           /* gives carplay_size, or -1: out of reach */
 {
   u32 v[6], t[4];
   int wish = new_size, alone = is.session <= 1 || !is.told;      /* no iPhone, or none has been told a size yet, though the first may be connecting */
   if (!is.settings || !peek(is.settings, v, sizeof v)) return 0;
-  int has = size_in(v, 6), next = is.told && peek(is.told + 0x18, t, sizeof t) ? size_in(t, 4) : has;      /* this iPhone, the next one */
+  int cached = is.told && peek(is.told + 0x18, t, sizeof t);
+  int has = size_in(v, 6), next = cached ? size_in(t, 4) : has;
+  /* Only the values read before this poll's normal adjustments can confirm
+   * a previous request. Before the first connection no cache exists. */
+  if (!is.told || cached) {
+    *confirmed = has == 1 && next == 1;
+    if (manual) wish = 1;
+  }
   if (has < 0 || next < 0) {
     if (!wish) return 0;
     LOGE("[car] not the size that was expected, left alone: %ux%u, %ux%u mm, %x, %u a second; next %d", v[0], v[1], v[2], v[3], v[4], v[5], next);
@@ -263,24 +275,45 @@ static const volatile u32 *guarded;                    /* once the guard runs: h
 static int look(void)                                  /* 0: DiPO.exe is not there any more */
 {
   static u32 told[4] = { 99, 99, 99, 99 };
-  u32 client;
+  int phase = carplay_restore_status();
+  u32 client, saved = 0, session = 0;
   u8 stream = 0;
-  if (!peek(CLIENT, &client, 4)) return 0;
-  is.settings = client ? word(client + 0x3C) : 0; is.told = client ? word(client + 0x2C) : 0;
+  if (!peek(CLIENT, &client, 4)) {
+    __atomic_store_n(&restore_status, RESTORE_IDLE, __ATOMIC_RELEASE);
+    return 0;
+  }
+  is.settings = client ? word(client + 0x3C) : 0;
+  int known_cache = client && peek(client + 0x2C, &saved, sizeof saved);
+  is.told = known_cache ? saved : 0;
   if (is.settings) is.settings += 0x60;
   is.screen = word(SCREEN); is.input = word(INPUT);
-  is.session = word(SESSION); is.status = word(STATUS); is.owner = is.screen ? word(is.screen + 0x1C) : 0;
-  peek(STREAM, &stream, 1); is.stream = stream;
+  int known_session = peek(SESSION, &session, sizeof session);
+  is.session = known_session ? session : 0; is.status = word(STATUS); is.owner = is.screen ? word(is.screen + 0x1C) : 0;
+  int known_stream = peek(STREAM, &stream, 1); is.stream = stream;
   if (guarded && !is.stream && (player_gets == ALL || !*guarded)) player_gets = FIRST;
   if (told[0] != is.session || told[1] != is.status || told[2] != is.owner || told[3] != is.stream)
     LOG("[car] iPhone %u, on the screen %u, owner %u, stream %u", told[0] = is.session, told[1] = is.status, told[2] = is.owner, told[3] = is.stream);
   int phone = is.session == 3 || is.session == 4;
   static int refused;                                  /* then the page says that it is out of reach */
-  int size = refused ? 0 : sizes();
+  /* The UI can lag a connection. Session 2 is already negotiating even
+   * though the page still sees LINK_READY. Never defer a tap across it. */
+  int idle = !ending && !rival && carplay_link == LINK_READY && carplay_live <= LIVE_NO &&
+             known_cache && known_session && is.session <= 1 && known_stream && !is.stream;
+  int confirmed = 0;
+  int size = refused ? 0 : sizes(idle && phase == RESTORE_QUEUED, &confirmed);
   if (size < 0) refused = 1;
   if (refused) size = new_size = 0;
   carplay_size = size;
   carplay_link = refused ? LINK_CLOSED : phone ? LINK_PHONE : LINK_READY;
+  if (phase != RESTORE_IDLE) {
+    int result = phase;
+    if ((known_session && is.session > 1) || refused || ending || carplay_live > LIVE_NO) result = RESTORE_IDLE;
+    else if (!idle || size != 2) result = RESTORE_FAILED;
+    else if (phase == RESTORE_QUEUED) result = RESTORE_CHECK;
+    else if (phase == RESTORE_CHECK || phase == RESTORE_READY) result = confirmed ? RESTORE_READY : RESTORE_FAILED;
+    if (result != phase)
+      __atomic_compare_exchange_n(&restore_status, &phase, result, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+  }
   return 1;
 }
 
@@ -721,7 +754,13 @@ static DWORD fingers(void *unused)
 }
 
 void carplay_start(void) { first_size(); thread_start("carplay", worker, 0, 128 * 1024, 249); thread_start("fingers", fingers, 0, 0, 249); }
-void carplay_resize(void) { new_size = 1; }
+void carplay_resize(void)
+{
+  if (ending || carplay_link != LINK_READY || carplay_live > LIVE_NO) return;
+  int previous = carplay_restore_status();
+  if (previous != RESTORE_QUEUED && previous != RESTORE_CHECK)
+    __atomic_compare_exchange_n(&restore_status, &previous, RESTORE_QUEUED, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
 void carplay_show(int on) { if (on && carplay_live < 0) carplay_live = LIVE_NO; wanted = on; }
 void carplay_on(int place) { full = place; }
 void carplay_press(void) { presses++; }

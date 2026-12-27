@@ -44,6 +44,7 @@ extern volatile int carplay_x, carplay_y, carplay_w, carplay_h;      /* the pict
 /* ---- CarPlay ---- */
 void carplay_start(void);
 void carplay_resize(void);                             /* the large size from the next connection on. carplay_start does it too, unless the last start ended badly */
+int carplay_restore_status(void);                     /* 0 idle, 1 queued, 2 checking, 3 ready, -1 unconfirmed */
 void carplay_show(int on);                             /* 1: shown whenever your app is on the screen, until 0 or until it fails */
 void carplay_end(void);
 
@@ -63,6 +64,7 @@ void screen_swapped(void);                             /* drawing thread, direct
 typedef struct {
   unsigned swaps, waits, wait, upload, submit, swap;
   unsigned age, copies, copy, y, uv, pairs, direct;
+  unsigned path, cpu_ms, cpu_wall, cpu_samples;
 } screen_timing;
 void screen_read_timing(screen_timing *out);           /* GUI sample, totals in elapsed milliseconds */
 /* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
@@ -71,6 +73,8 @@ unsigned carplay_inputs(void);                         /* H.264 records with pic
 unsigned carplay_queue_stalls(void);                   /* read passes stopped by the decoder queue with unread data */
 unsigned video_decoded(void);                          /* nonempty decoder outputs, before dropping older frames */
 unsigned video_buffered(void);                         /* frames published for display, packed or direct */
+unsigned video_skipped(void);                          /* superseded before publication */
+unsigned video_replaced(void);                         /* published but not taken */
 unsigned screen_fresh_draws(void);                     /* new frames submitted to GL */
 unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */
 void screen_fps_corner(int on);                        /* reserve the 288 x 48 top right corner for the QML counter in full view */

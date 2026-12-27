@@ -37,13 +37,13 @@ static int state;                                      /* 0 not set up, 1 ready,
 typedef struct { unsigned id; int part, hole; } shader_program;
 typedef struct { unsigned id[2]; int w, h; } planes;
 static shader_program plain, masked;
-static planes textures[3];                            /* one Y/UV pair per in-flight frame */
-static int current, pairs = 2, mask_failed, unpack_rows;
+static planes textures[2];                            /* 0.1.9 double buffering */
+static int current, single, mask_failed, unpack_rows;
 static const char *(*extension_string)(unsigned);
 static struct {
   u32 warm, packed_cost, packed_gl, direct_n, direct_cost;
-  u32 samples, cost, baseline;
-  int no_direct, pair_tested;
+  u32 samples;
+  int no_direct;
 } trial;
 typedef struct { u32 y, uv; int allocated; } transfer;
 static void (*delete_textures)(int, const unsigned *);
@@ -67,7 +67,8 @@ int screen_start(void)
 #define X(ret, name, args) if (!(gl##name = GetProcAddressW(dll, L"gl" L## #name))) { LOGE("[screen] no gl%s", #name); return 0; }
   GL(X)
 #undef X
-  delete_textures = GetProcAddressW(dll, L"glDeleteTextures"); /* optional, also used to retire a trial pair */
+  delete_textures = GetProcAddressW(dll, L"glDeleteTextures"); /* optional, on allocation failure only */
+  upload_clock_init();
   extension_string = GetProcAddressW(dll, L"glGetString");
   return 1;
 }
@@ -210,9 +211,9 @@ static void release_pair(int index)
   memset(p, 0, sizeof *p);
 }
 
-static void stop_direct(void)
+static void stop_direct(int why)
 {
-  trial.no_direct = 1;
+  trial.no_direct = why;
   video_direct(0);
 }
 
@@ -234,34 +235,27 @@ static int repack(video_frame *f)
 
 static int bind_picture(video_frame *f, transfer *cost)
 {
-  int next = f->fresh && textures[current].w ? (current + 1) % pairs : current;
+  int next = f->fresh && !single && textures[current].w ? 1 - current : current;
   for (;;) {
     if (upload(&textures[next], f, cost)) break;
     if (f->direct) {
-      stop_direct();
+      stop_direct(DRIVER_ERROR);
       LOG("[transfer] direct upload rejected, retrying packed");
       if (!repack(f)) return 0;
       continue;
     }
-    if (!f->fresh || pairs == 1) return 0;
-    if (next == 0 && !textures[1].id[0] && !textures[2].id[0]) return 0;
-    /* Reclaim optional storage even when the primary resize failed. */
-    int retain = next == 2 ? 2 : 1;
-    for (int i = retain; i < 3; ++i) release_pair(i);
-    trial.pair_tested = 1;
-    pairs = retain;
-    if (pairs == 1) LOG("[screen] single texture pair fallback");
-    else LOG("[screen] third texture pair unavailable");
+    if (!f->fresh || single || (next == 0 && !textures[1].id[0])) return 0;
+    single = 1;
+    release_pair(1);
+    LOG("[screen] single texture pair fallback");
     next = 0;
   }
   current = next;
-  /* Keep the last complete textures for idle repaints until replaced. */
-  if (pairs < 3 && current != 2 && textures[2].id[0]) release_pair(2);
   return 1;
 }
 
 /* Compare client-side transfer costs. Never stall GL to time GPU completion.
- * Ignore allocation frames. Two pairs win a tie. No continuing reallocation. */
+ * Ignore allocation frames. Bound a partially successful direct trial too. */
 static void tune_transfer(const video_frame *f, u32 ms)
 {
   if (f->w != FULL_W || f->h != FULL_H) return;
@@ -271,32 +265,23 @@ static void tune_transfer(const video_frame *f, u32 ms)
     if (++trial.warm == 16 && !trial.no_direct) video_direct(unpack_rows ? 2 : 1);
     return;
   }
-  if (f->direct && !trial.no_direct && trial.direct_n < 16) {
+  if (trial.no_direct || trial.direct_n >= 16) return;
+  if (trial.direct_n && ++trial.samples >= 64) {
+    stop_direct(TRIAL_TIMEOUT);
+    LOG("[transfer] insufficient direct samples, staying packed");
+    return;
+  }
+  if (f->direct) {
     trial.direct_cost += ms;
     if (++trial.direct_n == 16) {
       /* Worker copies can overlap rendering. Do not move that work onto
        * an already overloaded render thread just to lower aggregate time. */
       if (trial.direct_cost > trial.packed_cost + 16 || trial.direct_cost > 16 * 48 ||
-          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16)) stop_direct();
+          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16)) stop_direct(TOO_SLOW);
       LOG("[transfer] 16 frames packed=%u packed_gl=%u direct=%u enabled=%d",
           trial.packed_cost, trial.packed_gl, trial.direct_cost, !trial.no_direct);
-      trial.samples = trial.cost = 0;
     }
-    return;
   }
-  if (trial.pair_tested || pairs == 1 || !delete_textures) return;
-  trial.cost += ms;
-  if (++trial.samples < 24) return;
-  if (pairs == 2 && trial.cost >= 24 * 8) {
-    trial.baseline = trial.cost;
-    pairs = 3;
-    LOG("[transfer] testing third pair, baseline=%u ms for 24 transfers", trial.baseline);
-  } else if (pairs == 3) {
-    if (trial.cost + 24 > trial.baseline) pairs = 2;
-    trial.pair_tested = 1;
-    LOG("[transfer] 24 transfers double=%u triple=%u selected=%d", trial.baseline, trial.cost, pairs);
-  }
-  trial.samples = trial.cost = 0;
 }
 
 /* Draw and swap are direct callbacks from the same render loop. The
@@ -307,7 +292,8 @@ unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMI
 void screen_fps_corner(int on) { __atomic_store_n(&fps_corner, !!on, __ATOMIC_RELAXED); }
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
-  int waited, direct;
+  int waited, direct, cpu;
+  u32 path;
 } pending;
 static struct {
   u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, submit, swap;
@@ -339,6 +325,12 @@ void screen_swapped(void)
   times.y += pending.y;
   times.uv += pending.uv;
   times.pairs = pending.pairs;
+  times.path = pending.path;
+  if (pending.cpu >= 0) {
+    ++times.cpu_samples;
+    times.cpu_ms += (unsigned)pending.cpu;
+    times.cpu_wall += pending.upload;
+  }
   if (pending.direct) ++times.direct;
   else { ++times.copies; times.copy += pending.copy; }
   lock_out(&timing_lock);
@@ -367,7 +359,7 @@ void screen_swapped(void)
   LOG("[pace] span=%u fresh=%u gaps=%u late=%u idle=%u wait=%u upload=%u submit=%u swap=%u max=%u pairs=%u",
       span, pace.fresh, pace.gaps, pace.late, pace.idle, average(pace.wait, pace.waits),
       average(pace.upload, pace.fresh), average(pace.submit, pace.fresh), average(pace.swap, pace.fresh),
-      pace.max, (unsigned)pairs);
+      pace.max, single ? 1u : 2u);
   memset(&pace, 0, sizeof pace);
   pace.start = pace.last = now;
 }
@@ -428,9 +420,16 @@ void screen_draw(void)
       if (old_rows) glPixelStorei(SKIP_ROWS, 0);
       if (old_pixels) glPixelStorei(SKIP_PIXELS, 0);
     }
+    /* Probe one in four fresh uploads. Compare CPU and elapsed time over
+     * exactly the same samples, keeping the ordinary UP counter unchanged. */
+    static u32 probe;
+    int sampled = fresh && !(probe++ & 3);
+    if (sampled) upload_clock_begin();
     u32 begin = GetTickCount();
     int ok = bind_picture(&f, &cost);
     upload_ms = GetTickCount() - begin;
+    pending.cpu = sampled ? upload_clock_end() : -1;
+    if (ok && fresh && !cost.allocated) tune_transfer(&f, upload_ms);
     if (borrowed) { video_uploaded(); borrowed = 0; }
     if (unpack_rows && fresh) {
       glPixelStorei(ROW_LENGTH, old_row);
@@ -441,7 +440,6 @@ void screen_draw(void)
       LOGE("[screen] texture allocation failed");
       goto restore;
     }
-    if (fresh && !cost.allocated) tune_transfer(&f, upload_ms);
     const float part[2] = { 1.0f, rows > 0 && rows < ch ? (float)rows / (float)ch : 1.0f };
     glUniform2fv(program->part, 1, part);
     if (program == &masked) {
@@ -459,9 +457,10 @@ void screen_draw(void)
       __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
       video_drawn();
       pending.age = f.age; pending.copy = f.copy; pending.direct = f.direct;
+      pending.path = trial.no_direct ? (u32)trial.no_direct : f.path;
       pending.y = cost.y; pending.uv = cost.uv;
       pending.pairs = 0;
-      for (int i = 0; i < 3; ++i)
+      for (int i = 0; i < 2; ++i)
         if (textures[i].w == cw && textures[i].h == ch) ++pending.pairs;
       pending.ready = 1;
     }

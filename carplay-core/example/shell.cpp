@@ -196,7 +196,11 @@ public:
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
     LOG("[view] command %d, %d", what, v);
-    if (what == 1) carplay_resize();
+    if (what == 1 && v == 1) {
+      carplay_resize();                                /* worker checks the disconnected state again */
+      lastRestore = carplay_restore_status();
+      set("restoreStatus", lastRestore);
+    }
     else if (what == 2) carplay_show(v);
     else if (what == 3) carplay_press();
   }
@@ -327,7 +331,21 @@ private:
     for (int i = 0; i < 5; ++i)
       updateProperty(transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
     updateProperty("directFrames", elapsed ? (int)s.direct : 0, lastDirect);
+    updateProperty("transferReason", elapsed && s.swaps ? (int)s.path : 0, lastReason);
+    const unsigned skipped = video_skipped(), replaced = video_replaced();
+    static const char *const loadNames[5] = { "skippedRate", "replacedRate", "beatMaxMs", "cpuMs", "wallMs" };
+    const int load[5] = {
+      elapsed ? (int)(((skipped - lastSkipped) * 1000u + elapsed / 2) / elapsed) : -1,
+      elapsed ? (int)(((replaced - lastReplaced) * 1000u + elapsed / 2) / elapsed) : -1,
+      maxBeatGap ? (int)maxBeatGap : -1, meanMs(s.cpu_ms, s.cpu_samples), meanMs(s.cpu_wall, s.cpu_samples)
+    };
+    for (int i = 0; i < 5; ++i)
+      updateProperty(loadNames[i], elapsed ? load[i] : -1, lastLoad[i]);
+    lastSkipped = skipped;
+    lastReplaced = replaced;
     if (elapsed) {
+      LOGD("[load] skip=%d replaced=%d beatmax=%d cpu=%d wall=%d samples=%u reason=%u",
+           load[0], load[1], load[2], load[3], load[4], s.cpu_samples, s.path);
       LOGD("[transfer] age=%d copy=%d y=%d uv=%d pairs=%d direct=%u packed=%u",
            path[0], path[1], path[2], path[3], path[4], s.direct, s.copies);
       LOGD("[pipeline] span=%u in=%d dec=%d buf=%d ui=%d gl=%d fps=%d stalls=%u timer=%u",
@@ -368,6 +386,7 @@ private:
     updateProperty("car", carplay_link, lastCar);
     updateProperty("size", carplay_size, lastSize);
     updateProperty("live", carplay_live, lastLive);
+    updateProperty("restoreStatus", carplay_restore_status(), lastRestore);
   }
 
   void watch()
@@ -400,8 +419,10 @@ private:
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
   int lastMs[5] = { -1, -1, -1, -1, -1 };
   int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1;
+  unsigned lastSkipped = 0, lastReplaced = 0;
+  int lastLoad[5] = { -2, -2, -2, -2, -2 }, lastReason = -1;
   int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
-  int lastCar = -99, lastSize = -99, lastLive = -99;
+  int lastCar = -99, lastSize = -99, lastLive = -99, lastRestore = -99;
   int beat;                                            /* the timer of onBeat */
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
   unsigned beats, seen;

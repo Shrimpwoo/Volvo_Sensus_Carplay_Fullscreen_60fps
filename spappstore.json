@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.10",
-      "versionCode": 11,
-      "summary": "Full resolution. Adaptive NV12 uploads and copy timings. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.11",
+      "versionCode": 12,
+      "summary": "Full resolution. Restore Full Screen before connecting the iPhone. Adaptive frame copies and load diagnostics. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.10.zip",
-      "size": 72744,
-      "sha256": "1b4123fbf4fc7011df2a14b38b60464e7d853e7fb948e101933b9ffa14a12a9a",
+      "url": "packages/0x000000DB-0.1.11.zip",
+      "size": 74440,
+      "sha256": "a6b3512f53e236094500b6ab5859dd5bdd0476adc4eb1f28949bb6779ff0eb3f",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.10",
+          "versionCode": 11,
+          "url": "packages/0x000000DB-0.1.10.zip",
+          "size": 72744,
+          "sha256": "1b4123fbf4fc7011df2a14b38b60464e7d853e7fb948e101933b9ffa14a12a9a",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.9",
           "versionCode": 10,

@@ -18,9 +18,9 @@ from concurrent.futures import ThreadPoolExecutor
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
-DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror")
-PAIR_TRIAL = ("pairfast", "pairsame", "pairfail")
-STORIES.extend((*DIRECT, "extprefix", *PAIR_TRIAL))
+DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
+CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
+STORIES.extend((*DIRECT, "extprefix", *CLOCKS, "pacechange", "restorecancel", "restoreread"))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -271,7 +271,8 @@ class Textures:
     extension_ptr = extension_queries = 0
     reading, planes = None, set()
     direct_draws, upload_sources = [], {}
-    slow_uploads, trial_started = 0, None
+    cpu_ticks, cpu_reads = 0, 0
+    decoded_at, ages = {}, []
     retry_failed = False
 
     @classmethod
@@ -321,18 +322,13 @@ class Textures:
             assert (arg(2), arg(3)) == (0, 0) and cls.images[tex][:2] == size, (tex, size)
         # A whole nonuniform row includes the 44 bytes after the last 64-byte block.
         row, owner = cls.check_plane(data, size[1])
-        if allocate and STORY == "pairfail" and tex >= 15 and cls.failed is None:
-            cls.error, cls.failed = 0x0505, (len(cls.fresh), row)
-            return
         if allocate and STORY == "texturefallback" and tex >= 13 and cls.failed is None:
             cls.error, cls.failed = 0x0505, (len(cls.fresh), row)   # GL_OUT_OF_MEMORY, once
             return
-        if not allocate and STORY in PAIR_TRIAL:
-            # Deliberately spend virtual time in the GL calls, not in the
-            # preceding read or the swap. The trial accelerates both planes.
-            quick = STORY == "pairfast" and cls.trial_started is not None
-            now += ((2, 1) if quick else (8, 4))[cls.active]
-            if cls.trial_started is None and cls.uploaded: cls.slow_uploads += 1
+        if not allocate and STORY in CLOCKS:
+            now += (8, 4)[cls.active]
+            if STORY == "cputime": cls.cpu_ticks += (40000, 20000)[cls.active]
+            if STORY == "badclock": cls.cpu_ticks += 200000
         if STORY == "directslow" and owner is not None:
             now += 5
         if not allocate and STORY in ("directerror", "retryerror") and owner is not None and cls.reading is None:
@@ -366,6 +362,7 @@ class Textures:
                 cls.direct_draws.append(len(cls.fresh))
             cls.fresh.append((pair, y[2]))
             cls.fresh_at.append(now)
+            if STORY in ("render8", "pacechange"): cls.ages.append(now - cls.decoded_at[y[2][0]])
             cls.uploaded.clear()
         else:
             assert cls.last_pair == pair, "redraw switched textures without uploading"
@@ -490,7 +487,18 @@ def on_call(_uc, at, _size, _):
         priorities.append(arg(1)); r = 1
     elif n == "AddVectoredExceptionHandler": r = 1
     elif n == "LoadLibraryW": r = handle(wstr(arg(0)))
-    elif n == "GetProcAddressW": r = stub(wstr(arg(1)))
+    elif n == "GetProcAddressW":
+        symbol = wstr(arg(1))
+        r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
+    elif n == "GetCurrentThread":
+        assert current is gui
+        r = 1234
+    elif n == "GetThreadTimes":
+        assert current is gui and arg(0) == 1234
+        Textures.cpu_reads += 1
+        w32(arg(3), 0, 0)
+        w32(arg(4), Textures.cpu_ticks, 0)
+        r = int(STORY != "failedclock")
     elif n == "??_FIPI_ExternalInterface@@QAAXXZ": uc.mem_write(arg(0), b"\1" * 0x600); Car.interface = arg(0)
     elif n == "?GetInstance@IPI_ExternalInterface@@KAPAV1@XZ": r = Car.interface
     elif n == "CreateToolhelp32Snapshot": r = handle([list(enumerate(running)), 0])
@@ -600,9 +608,7 @@ def on_call(_uc, at, _size, _):
     elif n == "glGetVertexAttribiv": w32(arg(2), 0)
     elif n in ("glCreateShader", "glCreateProgram"): r = 5
     elif n == "glGenTextures":
-        if STORY in PAIR_TRIAL and Textures.next_id >= 15:
-            assert Textures.trial_started is None and Textures.slow_uploads >= 12, Textures.slow_uploads
-            Textures.trial_started = len(Textures.fresh)
+        assert Textures.next_id < 15, "unexpected third texture pair"
         w32(arg(1), *range(Textures.next_id, Textures.next_id + arg(0)))
         Textures.next_id += arg(0)
     elif n == "glActiveTexture": Textures.active = arg(0) - 0x84C0
@@ -849,6 +855,10 @@ def decode(d_):
             for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
             uc.mem_write(u32(out + 8) + p[14] * p[15], b"\xC0" * 8)
         for at in (0, p[14] * p[15]): uc.mem_write(u32(out + 8) + at + p[14] * 3, bytes((7 * i + d_.made) % 251 for i in range(p[14])))      # a row of its own in each picture
+        Textures.decoded_at[d_.made % 251] = now
+        # nAllocLen is absent on some headers. Use the known allocation size
+        # only for packed copies. Never expose these buffers to direct upload.
+        if STORY == "unreported" or (STORY == "shorttrial" and d_.made >= 24): w32(out + 12, 0)
         w32(out + 0x10, p[14] * p[15] * 3 // 2); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
         pending.append((u32(d_.cb + 8), (d_.comp, 0, out))); out_at = now
 
@@ -1052,9 +1062,9 @@ def show():
     check("frame pacing and copy measurements reach the USB log",
           re.search(r"\[pace\] span=50\d\d fresh=30[01] gaps=30[01] late=0 idle=0 .* pairs=2", t)
           and re.search(r"\[copy\] n=200 .* skipped=0 replaced=0", t), t[-600:])
-    check("decoder and picture worker request priorities 246 and 250",
-          re.search(r"\[thread\] decoder: .*priority 246", t) and re.search(r"\[thread\] pictures: .*priority 250", t)
-          and 246 in priorities and 250 in priorities, priorities)
+    check("0.1.9 priorities, normal picture thread",
+          re.search(r"\[thread\] decoder: .*priority 246", t) and re.search(r"\[thread\] pictures: .*priority 251", t)
+          and 246 in priorities and 250 not in priorities, priorities)
     if HAS_FPS:
         check("pipeline rates, timings and transfer samples reach the USB log",
               "[pipeline]" in t and "[timing]" in t and t.count("[transfer]") > 1)
@@ -1131,14 +1141,20 @@ def render8():
     advance(3000)
     copies = PictureSignal.delivered - delivered  # immediate dispatch, one signal for each published copy
     frames = len(Textures.fresh) - first
-    check("an 8 fps compositor makes progress with fewer than 48 copies per second",
-          23 <= frames <= 25 and frames <= copies < 3 * 48, (frames, copies))
+    p95 = sorted(Textures.ages[first:])[int(.95 * (frames - 1))]
+    print("render8 steady: frames=%d copies=%d p95_age_ms=%.1f" % (frames, copies, p95))
+    check("8 fps compositor preserves fresh frames with at most 25 copies/s",
+          23 <= frames <= 25 and frames <= copies <= 3 * 25 and p95 < 35, (frames, copies, p95))
     check_slow_render(8)
     if HAS_FPS:
         check("wait covers the oldest pending request, simulated GL and swap take zero time",
               60 <= props.get("waitMs", -1) <= 130 and
               all(props.get(key) == 0 for key in ("uploadMs", "submitMs", "swapMs")), props)
-    if HAS_FPS: check("the reported buffer rate reflects the reduced copying", 7 <= props["bufferFps"] < 48, props)
+    if HAS_FPS:
+        check("skip and replacement counters account for unpublished and untaken frames",
+              7 <= props["bufferFps"] <= 26 and abs(props["skippedRate"] + props["bufferFps"] - 60) <= 2
+              and abs(props["replacedRate"] + 8 - props["bufferFps"]) <= 2, props)
+        check("unsupported CPU accounting shows no estimate", now_is("cpuMs", "wallMs") == (-1, -1), props)
     # Stop partway through a render interval with a newer decoded frame waiting.
     advance(Textures.next_render - now + 47)
     Car.paused = True; advance(200)
@@ -1215,6 +1231,7 @@ def extprefix():
     check_textures(856)
     if HAS_FPS:
         check("no direct transfers with only prefix matches", now_is("pairCount", "directFrames") == (2, 0), props)
+        check("padded stride without row-length support reports ROW", props.get("transferReason") == 1, props)
 
 
 def direct():
@@ -1265,6 +1282,7 @@ def directerror():
           (len(Textures.fresh), Textures.allocations))
     if HAS_FPS:
         check("failed direct uploads are excluded from the counter", now_is("pairCount", "directFrames") == (2, 0), props)
+        check("failed transfers report ERR", props.get("transferReason") == 6, props)
     Car.paused = True; advance(200)
     check_last_picture()
     check("failed upload leaves no outstanding decoder buffer", not Decoder.client, Decoder.client)
@@ -1276,6 +1294,7 @@ def directslow():
           len(Textures.direct_draws) == 16 and len(Textures.fresh) > 160
           and "enabled=0" in the_log(), Textures.direct_draws)
     if HAS_FPS: check("slow path retires from the HUD", now_is("copyMs", "directFrames") == (0, 0), props)
+    if HAS_FPS: check("slow trial reports PERF", props.get("transferReason") == 5, props)
     Car.paused = True; advance(200)
     check_last_picture()
 
@@ -1284,6 +1303,7 @@ def tightpool():
     connected(); live(); advance(2700)
     check("one spare OMX output is not enough to borrow a buffer",
           Textures.extension_queries == 1 and not Textures.direct_draws and len(Textures.fresh) > 140)
+    if HAS_FPS: check("limited headroom reports BUF", props.get("transferReason") == 2, props)
     Car.paused = True; advance(200)
     check_last_picture()
 
@@ -1298,34 +1318,88 @@ def retryerror():
     check_last_picture()
 
 
-def pair_trial(wanted):
-    connected(); live(); advance(4000)
-    pairs = [pair for pair, _ in Textures.fresh]
-    third = (15, 16)
-    check("a third pair was tested only after sustained slow uploads",
-          Textures.trial_started is not None and Textures.slow_uploads >= 12 and len(pairs) > 140, Textures.trial_started)
-    if STORY == "pairfail":
-        failure = Textures.failed
-        check("failed third allocation retries the same frame on the existing pairs",
-              failure is not None and len(pairs) > failure[0] and Textures.fresh[failure[0]][1] == failure[1]
-              and third not in pairs and not Textures.error)
-    else:
-        check("the trial actually drew from three pairs", third in pairs, pairs[:30])
-    expected = {(11, 12), (13, 14)} | ({third} if wanted == 3 else set())
-    check("the final rotation uses exactly %d pairs" % wanted,
-          len(pairs) >= 30 and all(set(pairs[i:i+wanted]) == expected for i in range(len(pairs)-30, len(pairs)-wanted+1)),
-          pairs[-12:])
-    if HAS_FPS:
-        check("Y and UV times and active pair count reflect the selected path",
-              now_is("yMs", "uvMs", "uploadMs", "pairCount", "directFrames") ==
-              ((2, 1, 3, 3, 0) if wanted == 3 else (8, 4, 12, 2, 0)), props)
+def unreported():
+    connected(); live(); advance(2800)
+    check("fallback when the allocation header is incomplete", not Textures.direct_draws)
+    if HAS_FPS: check("incomplete layout reports FMT", props.get("transferReason") == 3, props)
     Car.paused = True; advance(200)
     check_last_picture()
 
 
-def pairfast(): pair_trial(3)
-def pairsame(): pair_trial(2)
-def pairfail(): pair_trial(2)
+def shorttrial():
+    connected(); live(); advance(3400)
+    check("a partial trial has a bounded lifetime", 0 < len(Textures.direct_draws) < 16)
+    if HAS_FPS: check("the trial timeout reports TIME", props.get("transferReason") == 8, props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def cputime():
+    connected(); live(); advance(5700)
+    check_textures(856)
+    check("the upload thread is sampled sparsely", 1 <= Textures.cpu_reads <= len(Textures.fresh) * .6)
+    check("two pairs even under sustained GL pressure", len(Textures.allocations) == 4)
+    if HAS_FPS:
+        check("wall timing independent of optional clock", now_is("yMs", "uvMs", "uploadMs") == (8, 4, 12), props)
+        check("only valid matched samples reach the HUD",
+              now_is("cpuMs", "wallMs") == ((6, 12) if STORY == "cputime" else (-1, -1)), props)
+    if STORY == "silentclock": check("retire a permanently silent clock", Textures.cpu_reads == 128, Textures.cpu_reads)
+    if STORY == "failedclock": check("stop on a failed query", Textures.cpu_reads == 1)
+
+
+silentclock = badclock = failedclock = cputime
+
+
+def pacechange():
+    connected(); live(); advance(1500)
+    for rate in (8, 17, 28, 5, 60):
+        Textures.rate = rate
+        advance(800)
+        first, delivered = len(Textures.fresh), PictureSignal.delivered
+        advance(2500)
+        frames = len(Textures.fresh) - first
+        copies = PictureSignal.delivered - delivered
+        ages = sorted(Textures.ages[first:])
+        p95 = ages[int(.95 * (len(ages) - 1))]
+        print("slots=%d frames=%d copies=%d p95_age_ms=%.1f" % (rate, frames, copies, p95))
+        check("frame age and pacing at %d slots/s" % rate,
+              abs(frames - rate * 2.5) <= 2 and p95 < 35, (frames, p95))
+        if rate <= 17: check("superseded pictures avoid a CPU copy", copies < 125, copies)
+    Textures.next_render = Textures.rate = 0
+    advance(2400)
+    if HAS_FPS: check_fps("no lasting throttle after overload", 60, 1)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+def restorecancel():
+    put(HOME + "data\\full-try")
+    start(); place(4); advance(1000)
+    press(1, 1); Car.connect(); advance(1200)
+    check("a connection between the tap and the worker cancels the request",
+          picture_size() == Car.UNIT and told() == Car.UNIT[:4] and not Car.written
+          and props.get("restoreStatus") == 0, (props, Car.written))
+    press(1, 1); advance(500)
+    check("connected requests are ignored", not Car.written and props.get("restoreStatus") == 0, props)
+    Car.unplug(); advance(1000)
+    check("no pending request survives unplug", not Car.written and picture_size() == Car.UNIT)
+    press(1, 1); advance(1000)
+    check("a new tap prepares the next connection", picture_size() == Car.OURS and
+          told() == Car.OURS[:4] and props.get("restoreStatus") == 3, props)
+    Car.connect(); advance(1200); live()
+    check("full picture after reconnect", now_is("pictureWidth", "pictureHeight") == (748, 856), props)
+
+
+def restoreread():
+    put(HOME + "data\\full-try")
+    start(); place(4); advance(1000)
+    press(1, 1)
+    check("request proceeds to verification", until(lambda: props.get("restoreStatus") == 2, 800), props)
+    Car.put(Car.CLIENT + 0x160, *Car.UNIT)
+    advance(1000)
+    check("do not report ready on stale readback", props.get("restoreStatus") == -1 and picture_size() == Car.UNIT, props)
+    press(1, 1); advance(1000)
+    check("retry is explicit", props.get("restoreStatus") == 3 and picture_size() == Car.OURS, props)
 
 
 def texturefallback():
@@ -1504,6 +1578,13 @@ def again():
     check("nothing was drawn without anti-aliasing at the last start: it is on, and stays so", props.get("samples") == 8 and os.path.exists(real(HOME + "data\\plain-try")), props)
     check("but only this once", not os.path.exists(real(HOME + "data\\full-try")))
     press(1, 1); advance(600); check("and a tap sets it", picture_size() == Car.OURS)
+    advance(400)
+    check("next poll confirmed the full size", props.get("restoreStatus") == 3, props)
+    writes = len(Car.written)
+    press(1, 1)
+    check("fresh verification even when armed", props.get("restoreStatus") == 1, props)
+    advance(1000)
+    check("confirmation is idempotent", props.get("restoreStatus") == 3 and len(Car.written) == writes, props)
     advance(12000); to = real("\\UH3\\CarPlay-logs"); check("the logs that are kept go to the stick, the older ones too", sorted(os.listdir(to)) == ["view-000%d.log" % i for i in (4, 5, 6)] and open(to + "/view-0005.log").read() == "run 5", os.listdir(to))
 
 

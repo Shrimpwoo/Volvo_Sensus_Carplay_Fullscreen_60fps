@@ -31,6 +31,11 @@ static volatile int asked, wanted;                     /* asked: counts video_st
 static lock lk;
 static HANDLE work, room, state_event, filled_event;
 volatile unsigned video_pictures;
+/* Keep the existing notification/watchdog counter separate. A decoded buffer
+ * may be skipped if a newer one is already available. */
+static u32 outputs, buffered;
+unsigned video_decoded(void) { return __atomic_load_n(&outputs, __ATOMIC_RELAXED); }
+unsigned video_buffered(void) { return __atomic_load_n(&buffered, __ATOMIC_RELAXED); }
 void (*volatile video_came)(void);
 volatile int video_failed;
 
@@ -99,7 +104,16 @@ static int on_omx_event(omx *h, void *app, u32 event, u32 a, u32 b, void *p)
   return 0;
 }
 static int on_emptied(omx *h, void *app, omx_buffer *b) { (void)h; (void)app; lock_in(&lk); in_free[in_put++ % MOST] = b; lock_out(&lk); SetEvent(room); return 0; }
-static int on_filled(omx *h, void *app, omx_buffer *b) { (void)h; (void)app; lock_in(&lk); out_full[out_put++ % 64] = b; lock_out(&lk); SetEvent(filled_event); return 0; }
+static int on_filled(omx *h, void *app, omx_buffer *b)
+{
+  (void)h; (void)app;
+  lock_in(&lk);
+  if (picture_mode && b->filled) __atomic_add_fetch(&outputs, 1u, __ATOMIC_RELAXED);
+  out_full[out_put++ % 64] = b;
+  lock_out(&lk);
+  SetEvent(filled_event);
+  return 0;
+}
 static void *const callbacks[3] = { (void *)on_omx_event, (void *)on_emptied, (void *)on_filled };
 
 static int go_to(u32 state, const char *name)
@@ -390,6 +404,7 @@ static void keep(const omx_buffer *b)
   if (copied > 15) stats.slow++;
   if (newest >= 0 && is_fresh) stats.replaced++;
   pic_w = (int)w; pic_h = (int)h; newest = to; is_fresh = 1; pic_came[to] = came_at(b);
+  __atomic_add_fetch(&buffered, 1u, __ATOMIC_RELAXED);
   lock_out(&lk);
   video_pictures++;
   if (video_came) video_came();

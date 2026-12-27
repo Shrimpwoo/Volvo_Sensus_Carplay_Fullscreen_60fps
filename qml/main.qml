@@ -24,6 +24,12 @@ Item {
     property int pictureWidth: 0                  // dimensions of the iPhone's picture while it is on the screen
     property int pictureHeight: 0
     property int videoFps: -2                    // -2: no swap signal, -1: waiting for the first sample
+    property int inputFps: -1
+    property int decodeFps: -1
+    property int bufferFps: -1
+    property int requestFps: -1
+    property int drawFps: -1
+    property int queueBlocked: 0
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -117,15 +123,37 @@ Item {
             objectName: "fpsBadge"
             visible: box.covered && plane.videoFps >= -1
             anchors.top: parent.top; anchors.right: parent.right
-            width: 56; height: 36
+            width: 288; height: 48
             color: "#0c1411"
-            Text {
-                objectName: "fpsDigits"
-                anchors.centerIn: parent
-                text: plane.videoFps < 0 ? "--" : String(plane.videoFps)
-                color: "#39ff75"
-                font.pixelSize: plane.videoFps >= 100 ? 22 : 27
-                font.bold: true
+            Repeater {
+                model: 6
+                delegate: Item {
+                    id: cell
+                    x: index * 48; width: 48; height: 48
+                    property int rate: index === 0 ? plane.inputFps : index === 1 ? plane.decodeFps
+                                      : index === 2 ? plane.bufferFps : index === 3 ? plane.requestFps
+                                      : index === 4 ? plane.drawFps : plane.videoFps
+                    property bool blocked: index === 0 && plane.queueBlocked !== 0
+                    Rectangle {
+                        visible: index === 5; anchors.fill: parent; color: "#123320"
+                    }
+                    Text {
+                        objectName: "fpsLabel" + index
+                        anchors.horizontalCenter: parent.horizontalCenter; y: 1
+                        text: cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
+                        color: cell.blocked ? "#ffbe55" : index === 5 ? "#91efb3" : "#b6c9c3"
+                        font.pixelSize: 13; font.bold: true
+                    }
+                    Text {
+                        objectName: index === 5 ? "fpsDigits" : "stage" + index
+                        anchors.horizontalCenter: parent.horizontalCenter; anchors.verticalCenter: parent.verticalCenter
+                        anchors.verticalCenterOffset: 8
+                        text: cell.rate < 0 ? "--" : String(cell.rate)
+                        color: index === 5 ? "#39ff75" : "#ffffff"
+                        font.pixelSize: cell.rate >= 100 ? 18 : 23
+                        font.bold: true
+                    }
+                }
             }
         }
         MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }

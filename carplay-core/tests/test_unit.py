@@ -16,7 +16,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
-STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal"))
+STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -32,8 +32,10 @@ PKG = os.path.abspath(os.environ.get("APP_PKG") or os.path.join(ROOT, "build", "
 UNIT = os.path.join(os.path.dirname(PKG), "test", STORY)
 MANIFEST = open(os.path.join(PKG, "ManifestFile.ini"), "rb").read().decode("utf-16")
 EXE, APP_ID = re.search(r'ViewProcessName\s*= "([^"]+)"', MANIFEST).group(1), re.search(r"PackageID\s*= (0x\w+)", MANIFEST).group(1)
+FPS_KEYS = ("inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps")
 with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
-    HAS_FPS = bool(re.search(r"^\s*property\s+int\s+videoFps\b", page.read(), re.M))
+    FPS_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+Fps)\b", page.read(), re.M))
+HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
 R = [UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3]
@@ -409,7 +411,7 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?fromLocalFile"): w32(arg(0), u32(arg(1))); r = arg(0)
     elif n.startswith("?setSource"):
         props["source"] = wstr(u32(arg(1)))
-        if HAS_FPS: props["videoFps"] = -2
+        for key in FPS_PROPS: props[key] = -2 if key == "videoFps" else -1
     elif n == "??0QVariant@@QAA@H@Z": w32(arg(0), arg(1)); r = arg(0)
     elif n == "??0QVariant@@QAA@ABVQString@@@Z": w32(arg(0), u32(arg(1))); r = arg(0)
     # the unit's network framework
@@ -417,8 +419,8 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?setProperty"):
         key, value = cstr(arg(1)), i32(arg(2))
         props[key] = value
-        if key == "videoFps": fps_writes.append((now, value))
-        r = key != "videoFps" or HAS_FPS   # setProperty returns false for dynamic properties
+        if key in FPS_KEYS: fps_writes.append((now, key, value))
+        r = key not in FPS_KEYS or key in FPS_PROPS   # setProperty returns false for dynamic properties
     elif n.startswith("?rootObject"): r = 0x7000F000
     elif n.startswith("?connect@"):
         signal = cstr(arg(2))[1:]
@@ -576,9 +578,14 @@ class Car:
             if c.paused: soon_done.append((now + 20, picture)); return   # static display, still connected
             n = sent[0]; sent[0] += 1
             units = (settings(*c.size) if not n else []) + [(b"\x21" if n else b"\x25") + bytes([1 + (len(c.sent) * 7 + i) % 255 for i in range(200)]) * (n % 7 * 9 + 1 if n else 150) + b"\7" * (n % 4)]
-            wait = c.write(struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
+            records = []
+            if STORY == "input28" and n and n % 4 == 0:
+                # Seven extra SPS/PPS-only records per second must not inflate the input counter.
+                records.extend((struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in settings(*c.size))))
+            wait = c.write(*records, struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
             if not wait: c.sent.append(b"".join(b"\0\0\0\1" + u for u in units))
-            soon_done.append((now + (wait or 1000 / (c.get(c.TOLD + 0x10) or 60)), picture))
+            rate = 28 if STORY == "input28" else (c.get(c.TOLD + 0x10) or 60)
+            soon_done.append((now + (wait or 1000 / rate), picture))
         soon_done.append((now + 200, picture))
 
     def stop():
@@ -717,12 +724,15 @@ def advance(ms):
         if updates and now >= Textures.next_render:
             updates = 0
             emit("afterRendering()")
-            if "frameSwapped()" in links: emit("frameSwapped()")
+            if "frameSwapped()" in links and (STORY != "missingswaps" or len(Textures.fresh) % 2 == 0):
+                emit("frameSwapped()")
             if STORY == "renderthrottle": Textures.next_render = now + 33
+            if STORY == "render28": Textures.next_render = now + 1000 / 28
         if ran and any(t.wake <= now or (t.on and t.on()) for t in threads) or born or pending: continue
         if now >= end: return
         soon = [end] + [t.wake for t in threads if t.wake > now] + [t[1] for t in timers.values() if t[1] > now] + [x[0] for x in soon_done]
         soon += [Decoder.ready] * (Decoder.ready > now)
+        if STORY == "render28" and updates and Textures.next_render > now: soon.append(Textures.next_render)
         now = max(now + .01, min(soon))
 
 
@@ -791,17 +801,19 @@ def check_textures(height):
 def check_strip(where, cutout):
     vertices = drawn.get("vertices", ())
     if cutout:
-        x, y = 1 - 2 * 56 / 748, 1 - 2 * 36 / 856
+        x, y = 1 - 2 * 288 / 748, 1 - 2 * 48 / 856
         expected = (-1, 1, x, 1, -1, -1, x, y, 1, -1, 1, y)
     else:
         expected = (-1, -1, 1, -1, -1, 1, 1, 1)
-    check(where + (" leaves exactly 56x36 pixels at top right" if cutout else " keeps the complete video quad"),
+    check(where + (" leaves exactly 288x48 pixels at top right" if cutout else " keeps the complete video quad"),
           len(vertices) == len(expected) and all(abs(a - b) < 1e-6 for a, b in zip(vertices, expected)), vertices)
 
 
 def check_fps(what, expected, tolerance=0):
-    actual = props.get("videoFps", -1)
-    check(what, abs(actual - expected) <= tolerance, (actual, expected, fps_writes[-6:]))
+    if isinstance(expected, int): expected = (expected,) * len(FPS_KEYS)
+    actual = tuple(props.get(key, -1) for key in FPS_KEYS)
+    assert len(expected) == len(FPS_KEYS)
+    check(what, all(abs(a - b) <= tolerance for a, b in zip(actual, expected)), (FPS_KEYS, actual, expected, fps_writes[-6:]))
 
 
 def show():
@@ -865,7 +877,8 @@ def renderthrottle():
               for span, n, gaps, late, idle in pace), pace)
     if HAS_FPS and pace:
         span, fresh = map(int, pace[-1][:2])
-        check_fps("the counter follows the throttled GUI at about 30 fps", round(fresh * 1000 / span), 1)
+        displayed = round(fresh * 1000 / span)
+        check_fps("only drawing and swaps slow down with the compositor", (60, 60, 60, 60, displayed, displayed), 1)
     check("the decoder keeps up even when the GUI is throttled",
           re.search(r"\[speed\] a second: (59|60) came, (59|60) decoded, (2[6-9]|30) drawn", log), log[-600:])
     counts = re.findall(r"\[copy\] n=(\d+) .* skipped=(\d+) replaced=(\d+)", log)
@@ -873,9 +886,42 @@ def renderthrottle():
           counts and all(int(n) >= 360 and skip == "0" and abs(int(n)-int(lost)-200) < 3 for n, skip, lost in counts), counts)
 
 
+def input28():
+    connected(); live(); advance(3500)
+    check("the phone sends fewer pictures than requested and includes separate settings",
+          Car.get(Car.TOLD + 0x10) == 60 and 90 <= len(Textures.fresh) <= 105 and the_log().count("the stream's settings") >= 20)
+    if HAS_FPS: check_fps("28 fps input propagates through all six stages, excluding setup records", 28, 1)
+
+
+def render28():
+    connected(); live(); advance(3500)
+    check("rendering at 28 fps coalesces updates from a 60 fps source",
+          len(Decoder.given) >= 200 and 90 <= len(Textures.fresh) <= 105, (len(Decoder.given), len(Textures.fresh)))
+    if HAS_FPS: check_fps("60 fps through update requests, 28 fps at GL and swap", (60, 60, 60, 60, 28, 28), 1)
+
+
+def missingswaps():
+    connected(); live(); advance(3500)
+    check("all fresh pictures reach GL despite intermittent swap callbacks", len(Textures.fresh) >= 200)
+    if HAS_FPS: check_fps("a missing swap callback reduces only the last counter", (60, 60, 60, 60, 60, 30), 1)
+
+
+def queuepressure():
+    connected(); live(); advance(1400)
+    Decoder.delay = 42
+    advance(2200)
+    if HAS_FPS:
+        check("a full decoder queue flags reduced input as backpressure", props.get("queueBlocked") == 1, props)
+    Decoder.delay = 0
+    advance(3000)
+    if HAS_FPS:
+        check("backpressure clears after the queue drains", props.get("queueBlocked") == 0, props)
+        check_fps("all stages recover after queue pressure", 60, 1)
+
+
 def fpsidle():
     connected(); live(); advance(400)
-    check("the packaged CarPlay Full page declares its FPS property", EXE != "CarPlayFull.exe" or HAS_FPS)
+    check("CarPlay Full declares all six FPS properties", EXE != "CarPlayFull.exe" or set(FPS_KEYS) <= FPS_PROPS, FPS_PROPS)
     check_fps("the first partial second has no FPS estimate", -1)
     advance(1700)
     check_strip("live video", HAS_FPS)
@@ -899,7 +945,7 @@ def noswapsignal():
     connected(); live(); advance(2400)
     check("rendering continues without frameSwapped", "frameSwapped()" not in links and len(Textures.fresh) > 120)
     check_strip("without frameSwapped", False)
-    if HAS_FPS: check_fps("without frameSwapped the FPS value is unavailable", -2)
+    if HAS_FPS: check_fps("without frameSwapped all counters remain hidden", (-1, -1, -1, -1, -1, -2))
     check("no synthetic rate was published", not fps_writes, fps_writes[:6])
 
 

@@ -424,6 +424,12 @@ void set_start_codes(u8 *p, u32 n)
   for (i = 0; i < n; i += 4 + k) { UNIT_BYTES; memcpy(p + i, code, 4); }
 }
 
+/* count.pictures includes settings and resets on a disconnect. Leave all
+ * stream lifecycle code alone and count valid picture records separately. */
+static u32 inputs, queue_stalls;
+unsigned carplay_inputs(void) { return __atomic_load_n(&inputs, __ATOMIC_RELAXED); }
+unsigned carplay_queue_stalls(void) { return __atomic_load_n(&queue_stalls, __ATOMIC_RELAXED); }
+
 static void show_picture(u32 n, u32 now)
 {
   static int odd;
@@ -431,6 +437,7 @@ static void show_picture(u32 n, u32 now)
   set_start_codes(picture, n);
   h264_look(&i, picture, n);
   if (!i.starts || i.bad) { if (odd++ < 5) { char h[80]; LOGE("[ring] %u bytes that are no H.264: %s", n, hex_text(h, sizeof h, picture, n, 16)); } return; }
+  if (i.body != ~0u) __atomic_add_fetch(&inputs, 1u, __ATOMIC_RELAXED);
   count.pictures++; count.bytes += n; came = now;
   if (n > count.most) count.most = n;
   if (i.sps) {
@@ -465,7 +472,8 @@ static void read_ring(u32 now)
     LOG("[ring] the unit's player has taken nothing for two seconds");
     begun = 1;
   }
-  while (video_room() > 1) {
+  int room;
+  while ((room = video_room()) > 1) {
     if (at == RING && end != RING) at = 0;
     if (at == end || at + 4 == end) break;             /* nothing, or only its length */
     u32 n = *(volatile u32 *)(ring->data + at), from = at + 4, part = RING - from;
@@ -479,6 +487,8 @@ static void read_ring(u32 now)
     at = next;
     if (n != 8) show_picture(n, now);
   }
+  if (room <= 1 && (end - at + RING) % RING > 4)
+    __atomic_add_fetch(&queue_stalls, 1u, __ATOMIC_RELAXED);
   was_behind = (ring->put - at + RING) % RING;
   if (ring->used > RING / 2 && now - got_moved > 1000 && was_behind < RING / 4 && !WaitForSingleObject(ring_lock, 20)) {
     ring->got = ring->put; ring->used = 0;             /* the unit's player does not read: the writer would wait for it, half a second for each picture */

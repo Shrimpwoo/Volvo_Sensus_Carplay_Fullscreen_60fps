@@ -149,6 +149,7 @@ public:
     __atomic_store_n(&coming, 0, __ATOMIC_SEQ_CST);
     if (shown && allowed && seen != video_pictures) {
       seen = video_pictures;
+      ++pictureRequests;
       screen_requested();
       view->quickWindow()->update();
     }
@@ -187,7 +188,8 @@ public:
   {
     loaded = true;
     /* Opt in only on a page with the badge and a working swap callback. */
-    hasCounter = swapConnected && root() && root()->setProperty("videoFps", QVariant(-1));
+    hasCounter = swapConnected && root() && root()->setProperty("inputFps", QVariant(-1))
+                 && root()->setProperty("videoFps", QVariant(-1));
     /* Video is signal-driven. Only poll at the old rate if the link failed. */
     beat = startTimer(video_came ? 20 : 10, Qt::CoarseTimer);
     if (!sysui) {                                      /* no way to ask the unit: just show it */
@@ -272,25 +274,32 @@ private:
     if (value != saved && root()) { set(name, value); saved = value; }
   }
 
-  /* Sample on the existing GUI timer. No video or QML redraw is requested to
-   * measure a frame. Use elapsed milliseconds even if a timer tick was late. */
-  void startSample()
+  /* Read all stages first, then update QML. These are rates over one common
+   * interval, not identities of individual frames. GUI requests can coalesce. */
+  void readSample(unsigned now, unsigned elapsed)
   {
-    sampleTime = GetTickCount();
-    sampleFrames = screen_fresh_swaps();
-    updateProperty("videoFps", -1, lastFps);
+    static const char *const names[6] = { "inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps" };
+    const unsigned totals[6] = { carplay_inputs(), video_decoded(), video_buffered(), pictureRequests,
+                                 screen_fresh_draws(), screen_fresh_swaps() };
+    unsigned stalls = carplay_queue_stalls();
+    sampleTime = now;
+    for (int i = 0; i < 6; ++i) {
+      unsigned delta = totals[i] - sampleFrames[i];
+      sampleFrames[i] = totals[i];
+      int rate = elapsed ? (int)((delta * 1000u + elapsed / 2) / elapsed) : -1;
+      updateProperty(names[i], rate, lastFps[i]);
+    }
+    updateProperty("queueBlocked", elapsed && stalls != sampleStalls, lastBlocked);
+    sampleStalls = stalls;
   }
+
+  void startSample() { readSample(GetTickCount(), 0); }
 
   void sampleFps()
   {
     unsigned now = GetTickCount(), elapsed = now - sampleTime;
     if (elapsed < 1000) return;
-    if (elapsed > 2500) { startSample(); return; }  // resume after a long stall
-    unsigned total = screen_fresh_swaps();
-    unsigned fps = ((total - sampleFrames) * 1000u + elapsed / 2) / elapsed;
-    sampleTime = now;
-    sampleFrames = total;
-    updateProperty("videoFps", (int)fps, lastFps);
+    readSample(now, elapsed > 2500 ? 0 : elapsed);     // resume after a long stall
   }
 
   void onBeat()
@@ -335,8 +344,8 @@ private:
   unsigned frames, blank;
   bool firstReported = false;
   bool hasCounter = false, counting = false;
-  unsigned sampleTime = 0, sampleFrames = 0;
-  int lastFps = -1;
+  unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
+  int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = 0;
   int lastCar = -99, lastSize = -99, lastLive = -99;
   int beat;                                            /* the timer of onBeat */
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */

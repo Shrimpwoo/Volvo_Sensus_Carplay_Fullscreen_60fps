@@ -158,6 +158,7 @@ static int bind_picture(int w, int h, const u8 *y, const u8 *uv, int fresh)
 /* Draw and swap are direct callbacks from the same render loop. Only
  * independent atomic counters and flags cross to/from the GUI thread. */
 static u32 requested, fresh_swaps, fps_corner;
+unsigned screen_fresh_draws(void) { return __atomic_load_n(&screen_drawn, __ATOMIC_RELAXED); }
 unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMIC_RELAXED); }
 void screen_fps_corner(int on) { __atomic_store_n(&fps_corner, !!on, __ATOMIC_RELAXED); }
 static struct { u32 ready, end, wait, upload, submit; int waited; } pending;
@@ -213,8 +214,8 @@ void screen_swapped(void)
 /* afterRendering paints over QML. Leave exactly the opaque QML badge uncovered,
  * without adding a full-screen fragment test, another draw call or a rescale.
  * UVs are derived from position in the vertex shader, including the two bends. */
-#define CUT_X (1.0f - 2.0f * 56 / FULL_W)
-#define CUT_Y (1.0f - 2.0f * 36 / FULL_H)
+#define CUT_X (1.0f - 2.0f * 288 / FULL_W)
+#define CUT_Y (1.0f - 2.0f * 48 / FULL_H)
 static const float with_counter[] = { -1, 1, CUT_X, 1, -1, -1, CUT_X, CUT_Y, 1, -1, 1, CUT_Y };
 
 void screen_draw(void)
@@ -274,7 +275,11 @@ void screen_draw(void)
                   && __atomic_load_n(&fps_corner, __ATOMIC_RELAXED);
     glVertexAttribPointer(0, 2, FLOAT, 0, 0, counter ? with_counter : corners);
     glDrawArrays(TRIANGLE_STRIP, 0, counter ? 6 : 4);
-    if (fresh) { screen_drawn++; video_drawn(); pending.ready = 1; }
+    if (fresh) {
+      __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
+      video_drawn();
+      pending.ready = 1;
+    }
     if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, view[2], view[3], glGetError());
   }
 

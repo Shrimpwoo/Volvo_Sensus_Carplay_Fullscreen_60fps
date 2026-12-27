@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.7",
-      "versionCode": 8,
-      "summary": "Green FPS counter in full view (748 x 856). Counts new video frames at Qt buffer swap. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.8",
+      "versionCode": 9,
+      "summary": "Diagnostic only. Compare IN, DEC, BUF, UI, GL and FPS in full view. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.7.zip",
-      "size": 67624,
-      "sha256": "84759ea58b706c33f8e75825a465e8dc335f9c635dcd745be71b63c665e3a5c2",
+      "url": "packages/0x000000DB-0.1.8.zip",
+      "size": 68549,
+      "sha256": "d6df403627899e1cf1a03585aa9c5affff3b60a26a81bf5f6486adca600f2173",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.7",
+          "versionCode": 8,
+          "url": "packages/0x000000DB-0.1.7.zip",
+          "size": 67624,
+          "sha256": "84759ea58b706c33f8e75825a465e8dc335f9c635dcd745be71b63c665e3a5c2",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.6",
           "versionCode": 7,

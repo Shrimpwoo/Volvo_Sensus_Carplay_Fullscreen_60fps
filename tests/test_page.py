@@ -133,16 +133,36 @@ check("no swap signal leaves the counter hidden", not badge.isVisible())
 tell(videoFps=-1)
 check("warm-up is not an FPS reading", badge.isVisible() and digits.property("text") == "--")
 check("opaque badge fills the exact opening in the GL strip",
-      badge.mapToScene(QPoint(0, 0)) == QPoint(702, 56) and badge.width() == 56 and badge.height() == 36
+      badge.mapToScene(QPoint(0, 0)) == QPoint(470, 56) and badge.width() == 288 and badge.height() == 48
       and badge.property("color").alpha() == 255)
+labels = [part("fpsLabel%d" % i) for i in range(6)]
+numbers = [part("stage%d" % i) for i in range(5)] + [digits]
+check("stage labels are ordered", [label.property("text") for label in labels] == ["IN", "DEC", "BUF", "UI", "GL", "FPS"])
+check("no synthetic values before sampling", all(n.property("text") == "--" for n in numbers))
+tell(inputFps=60, decodeFps=59, bufferFps=58, requestFps=50, drawFps=28, videoFps=27)
+check("each digit is bound to its own channel", [n.property("text") for n in numbers] == ["60","59","58","50","28","27"])
+look("pipeline")
+if SHOTS:
+    # An illustrative slow renderer. Capture the actual badge without the
+    # blank space where the native GLES video would be on the car.
+    tell(inputFps=60, decodeFps=60, bufferFps=60, requestFps=60, drawFps=28, videoFps=28)
+    preview = badge.grabToImage()
+    for _ in range(50):
+        if not preview.image().isNull(): break
+        QTest.qWait(20)
+    check("badge preview saved", preview.saveToFile(os.path.join(SHOTS, "diagnostic-example.png")))
+tell(queueBlocked=1)
+check("queue pressure is flagged", labels[0].property("text") == "IN!" and labels[0].property("color").name() == "#ffbe55")
+tell(queueBlocked=0)
+check("queue pressure can clear", labels[0].property("text") == "IN")
 for fps in (0, 9, 30, 120, 60):
-    tell(videoFps=fps)
-    check("counter fits: %d" % fps, digits.isVisible() and digits.property("text") == str(fps)
-          and badge.boundingRect().contains(digits.mapRectToItem(badge, digits.boundingRect())))
+    tell(inputFps=fps, decodeFps=fps, bufferFps=fps, requestFps=fps, drawFps=fps, videoFps=fps)
+    check("counter fits: %d" % fps, all(n.isVisible() and n.property("text") == str(fps)
+          and n.parentItem().boundingRect().contains(n.mapRectToItem(n.parentItem(), n.boundingRect())) for n in numbers))
 look("fps-60")
 image = view.grabWindow()
 check("green digits are drawn in the top right", not image.isNull() and sum(
-    image.pixelColor(x, y).name() == "#39ff75" for x in range(702, 758) for y in range(56, 92)) > 40)
+    image.pixelColor(x, y).name() == "#39ff75" for x in range(710, 758) for y in range(56, 104)) > 40)
 tap("fpsBadge"); did("the counter passes taps through to CarPlay", (3, 1))
 tell(pictureWidth=736); check_background("narrow picture")
 check("no badge on a narrow picture", not badge.isVisible())

@@ -60,8 +60,15 @@ int screen_start(void);                                /* 0: OpenGL ES cannot be
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 void screen_requested(void);                           /* GUI thread, before scheduling a video redraw */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
+/* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
+ * The input is read from the head unit's ring, not measured on the phone. */
+unsigned carplay_inputs(void);                         /* H.264 records with picture data, excluding configuration-only records */
+unsigned carplay_queue_stalls(void);                   /* read passes stopped by the decoder queue with unread data */
+unsigned video_decoded(void);                          /* nonempty decoder outputs, before dropping older frames */
+unsigned video_buffered(void);                         /* frames copied into a display buffer */
+unsigned screen_fresh_draws(void);                     /* new frames submitted to GL */
 unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */
-void screen_fps_corner(int on);                        /* reserve the 56 x 36 top right corner for the QML counter in full view */
+void screen_fps_corner(int on);                        /* reserve the 288 x 48 top right corner for the QML counter in full view */
 void screen_hole(int x, int y, int r);                 /* a round place left out of the picture, for a button of yours; r 0: none */
 extern void (*volatile video_came)(void);              /* called for each decoded picture, on the decoder's thread: only pass a signal on */
 extern volatile unsigned video_pictures, screen_drawn; /* how many have been decoded, and drawn */

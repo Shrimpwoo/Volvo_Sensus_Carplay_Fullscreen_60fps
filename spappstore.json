@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "Sensus CarPlay - S90 trial",
+  "discoverable": false,
+  "maintainer": "Shrimpwoo",
+  "apps": [
+    {
+      "id": "0x000000DB",
+      "name": "CarPlay Full",
+      "version": "0.1.6",
+      "versionCode": 7,
+      "summary": "Experimental full-screen CarPlay. 60 fps target, not verified on a vehicle. IHU 3.2 only. Do not use with Lysview.",
+      "author": "nis057489 + contributors",
+      "url": "packages/0x000000DB-0.1.6.zip",
+      "size": 66859,
+      "sha256": "81124dba19063f382748540e285aa4292b81e4070837ca135d092fed5b4fef12",
+      "ihu": [
+        "3.2"
+      ],
+      "icon": "images/0x000000DB.png"
+    }
+  ]
+}

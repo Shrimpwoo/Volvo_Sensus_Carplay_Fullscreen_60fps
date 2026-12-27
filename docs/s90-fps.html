@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>S90 · CarPlay Full 0.1.6 프레임 진단</title>
+<style>
+  :root {color-scheme:light dark; --bg:light-dark(#f4f6f8,#12191f); --paper:light-dark(#fff,#1a242c);
+    --fg:light-dark(#102d41,#e5eff8); --muted:light-dark(#4c6475,#afc3d1); --line:light-dark(#d8e1e7,#374854);
+    --blue:light-dark(#165da6,#87bffe); --teal:light-dark(#08786d,#6edace); --orange:light-dark(#ac5012,#ffb279)}
+  * {box-sizing:border-box}
+  body {background:var(--bg);color:var(--fg);font:15px/1.7 "Malgun Gothic",system-ui,sans-serif;margin:0;word-break:keep-all;overflow-wrap:anywhere}
+  main {max-width:980px;padding:clamp(16px,4vw,40px);margin:auto}
+  h1,h2,h3,p,ol {margin:0}
+  h1 {font-size:clamp(26px,4.5vw,40px);line-height:1.28;letter-spacing:-.045em;margin:8px 0 12px}
+  h2 {font-size:21px;letter-spacing:-.03em;margin-bottom:10px}
+  h3 {font-size:16px;margin:16px 0 4px}
+  a {color:var(--blue);text-underline-offset:3px}
+  .eyebrow {font-size:13px;font-weight:bold;letter-spacing:.08em;color:var(--teal)}
+  .note,small {color:var(--muted);font-size:13px}
+  .lead {font-size:16px;max-width:53em}
+  section {background:var(--paper);border:1px solid var(--line);border-radius:16px;padding:clamp(15px,3vw,26px);margin-top:22px}
+  details {border-top:1px solid var(--line);margin-top:16px;padding-top:14px}
+  summary {font-weight:bold;cursor:pointer}
+  details p,details ol,section p+p {margin-top:8px}
+  ol {padding-left:1.45em}
+  li+li {margin-top:6px}
+  code {font: .94em Consolas,monospace}
+  .load {display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin:16px 0 8px}
+  input {min-width:0;max-width:100%;font:inherit}
+  input::file-selector-button {background:var(--blue);color:var(--paper);font:inherit;font-weight:bold;border:none;padding:9px 16px;border-radius:8px;cursor:pointer;margin-right:12px}
+  [role=alert] {color:var(--orange)}
+  .scroll {overflow-x:auto;margin:12px 0;font-variant-numeric:tabular-nums}
+  table {border-collapse:collapse;width:100%;font-size:14px;text-align:left}
+  th,td {padding:9px 8px;border-bottom:1px solid var(--line)}
+  th {font-weight:600;color:var(--muted)}
+  .data {white-space:nowrap;text-align:right}
+  .data td:first-child,.data th:first-child,.data td:last-child,.data th:last-child {text-align:left}
+  .data td:nth-child(3),.data td:nth-child(4),.data td:nth-child(5) {min-width:76px;width:13%;font-weight:bold;background:linear-gradient(to right,color-mix(in srgb,currentColor 14%, transparent) var(--v),transparent var(--v)) no-repeat 0 50%/100% 65%}
+  .data :is(th,td):nth-child(3) {color:var(--blue)}
+  .data :is(th,td):nth-child(4) {color:var(--teal)}
+  .data :is(th,td):nth-child(5) {color:var(--orange)}
+  .data tr:hover {background:var(--bg)}
+  .timing {white-space:nowrap;text-align:right}
+  .timing :is(th,td):first-child {text-align:left}
+  .timing td:nth-child(2) {font-weight:bold;color:var(--teal)}
+  #fallback {color:var(--orange);font-weight:bold}
+  .rule td:first-child {white-space:nowrap;font-variant-numeric:tabular-nums;font-weight:bold}
+  footer {font-size:13px;color:var(--muted);margin:18px 0 10px}
+  #summary {margin:12px 0 6px;font-weight:bold}
+  @media(max-width:540px) {.rule th,.rule td {padding:8px 4px}.rule td:first-child {font-size:12px}body {font-size:14px}}
+</style>
+<main>
+  <header>
+    <p class="eyebrow">VOLVO S90 · IHU 3.2 · CARPLAY FULL 0.1.6 시험판</p>
+    <h1>스크롤이 끊기는 구간 찾기</h1>
+    <p class="lead">전체화면에서 앱은 최대 60fps를 요청합니다. 연속 스크롤 구간에서 입력과 그리기 속도를 비교한 뒤, 새 영상으로 버퍼를 교환하는 간격이 일정한지 확인하세요.</p>
+  </header>
+  <section>
+    <h2>차량 로그 확인</h2>
+    <p>USB의 <code>CarPlay-logs</code> 폴더에서 시험한 시각에 해당하는 <code>view-####.log</code> 파일을 하나 선택하세요. 분석은 이 PC에서만 이루어집니다.</p>
+    <div class="load"><input id="file" type="file" accept=".log,.txt" aria-label="차량 로그 선택"></div>
+    <div id="error" role="alert"></div>
+    <div id="result" hidden>
+      <p id="summary" aria-live="polite"></p>
+      <p id="meta" class="note"></p>
+      <p id="fallback" hidden></p>
+      <div id="speed">
+      <div class="scroll">
+        <table class="data" aria-label="구간별 초당 처리량과 디코더 대기열">
+          <thead><tr><th>종료 시각</th><th>화면</th><th>입력</th><th>디코딩</th><th>그리기</th><th>빈칸 / 24</th><th>터치</th><th>먼저 확인할 곳</th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <p class="note">시각은 헤드유닛이 켜진 뒤 경과한 초입니다. 막대의 오른쪽 끝은 60fps입니다. 화면은 구간 끝의 상태이며, 터치는 직전 약 5초의 손가락 기록 수입니다. 터치 기록만으로 연속 스크롤 여부를 판단할 수 없습니다.</p>
+      </div>
+      <div id="pacing" hidden>
+        <h3>새 프레임의 버퍼 교환 간격</h3>
+        <p id="paceHint"></p>
+        <div class="scroll">
+          <table class="timing" aria-label="새 영상의 버퍼 교환 속도, 간격과 평균 처리 시간">
+            <thead><tr><th>종료 시각</th><th>교환 fps</th><th>장수 / 구간(초)</th><th>지연 / 간격 수</th><th>최장</th><th>긴 공백</th><th>Qt 대기</th><th>업로드</th><th>그 외</th><th>교환 대기</th><th>세트</th></tr></thead>
+            <tbody id="paceRows"></tbody>
+          </table>
+        </div>
+        <p class="note">교환 fps는 새 영상이 그려진 뒤 Qt의 <code>frameSwapped</code> 신호가 온 횟수를 구간 길이로 나눈 값입니다. 패널에서 보이는 실제 프레임 수는 별도로 확인해야 합니다.</p>
+        <p class="note">간격은 0~100ms, 그중 지연은 25ms 이상입니다. 100ms가 넘는 긴 공백은 간격 수와 최장 시간에서 제외하며, 5초를 넘기면 집계를 새로 시작합니다. 최장 간격과 각 단계의 평균 시간은 밀리초(ms) 단위입니다.</p>
+        <details><summary>처리 시간 읽는 법</summary>
+          <p>Qt 대기는 첫 갱신 요청부터 렌더링 콜백 진입까지, 업로드는 두 텍스처의 바인딩과 업로드 호출 시간입니다. 그 외는 나머지 그리기 작업, 교환 대기는 그리기 함수가 끝난 뒤 버퍼 교환 신호까지의 시간입니다.</p>
+          <p>평균은 정수로 반올림합니다. Qt 대기 0은 대응하는 요청을 기록하지 못했을 때도 나올 수 있습니다. 각 호출 시간에 GPU의 실제 연산 시간이 모두 포함되지는 않습니다. 세트는 사용 중인 Y·UV 텍스처 쌍의 수입니다.</p>
+        </details>
+      </div>
+      <div id="copying" hidden>
+        <h3>디코딩 뒤 복사와 생략</h3>
+        <p id="copyHint"></p>
+        <div class="scroll">
+          <table class="timing" aria-label="화면 그리기 200장마다 기록한 복사와 생략">
+            <thead><tr><th>종료 시각</th><th>복사한 장수</th><th>평균 ms</th><th>최대 ms</th><th>15ms 초과</th><th>복사 전 생략</th><th>복사 후 교체</th></tr></thead>
+            <tbody id="copyRows"></tbody>
+          </table>
+        </div>
+        <p class="note">약 200장을 그릴 때마다 복사 자체에 걸린 시간과 생략 횟수를 집계합니다. 더 최신 영상이 있으면 복사 전에 생략하거나, 이미 복사했지만 아직 그리지 않은 영상을 교체합니다. 표마다 집계 시점이 달라 같은 행끼리 직접 대응하지 않습니다.</p>
+      </div>
+      <details id="extra"><summary>복사 시간과 지연 기록</summary>
+        <p class="note">각 기록의 집계 기간이 다릅니다. 지연은 공유 버퍼를 읽은 시점부터 재며, 실제 패널 표시까지의 시간은 포함하지 않습니다.</p>
+        <ol id="events"></ol>
+      </details>
+      <details><summary>구간 분류 기준</summary>
+        <p class="note">진단을 돕는 경험적 기준입니다. 화면 전환과 대기 구간을 제외하고, 최소 여유가 2칸 이하면 대기열을 우선 확인합니다. 이후 각 단계에서 5fps 이상 감소하면 해당 구간을 표시합니다. 세 수가 모두 55 이상이면 표시 간격을, 그 밖에는 입력이나 정지 구간이 섞였는지 확인합니다. 한 구간만으로 결론을 내리지 마세요.</p>
+      </details>
+    </div>
+    <details open id="steps">
+      <summary>현재 설치된 앱에서 로그 수집하기</summary>
+      <ol>
+        <li>업데이트 파일이 없는 FAT32 USB의 최상위에 <code>CarPlay-logs</code> 폴더를 만듭니다. 기존 버전의 <code>[speed]</code> 기록도 분석할 수 있습니다.</li>
+        <li>주차한 상태에서 아이폰을 분리하고 헤드유닛을 재시작합니다. CarPlay Full을 먼저 연 뒤 아이폰을 유선으로 연결합니다.</li>
+        <li>전체화면이 안정된 뒤 음악 목록을 약 20초간 계속 스크롤합니다. 10초 쉬고 지도를 약 20초간 연속 이동합니다. 각 구간의 시작 시각을 적어 둡니다.</li>
+        <li>앱을 켜 둔 채 USB를 연결하고 20초 이상 기다려 복사 완료를 확인합니다. 앱은 약 10초마다 USB를 확인합니다. 앱이 다시 시작되면 직전 실행 로그도 확인하세요.</li>
+      </ol>
+    </details>
+  </section>
+  <section>
+    <h2>어디에서 프레임이 줄었을까?</h2>
+    <p>아래 수치는 판독 예시입니다. 연속 스크롤 중 비슷한 값이 여러 번 나오는 구간을 찾으세요. 손을 뗀 뒤 관성으로 움직일 때만 부드러워진다면 터치 전달 주기도 함께 점검하세요.</p>
+    <div class="scroll">
+      <table class="rule">
+        <thead><tr><th>입력 → 디코딩 → 그리기</th><th>판단과 다음 조치</th></tr></thead>
+        <tbody>
+          <tr><td>30 → 30 → 30</td><td>대기열에 여유가 있다면 앱에 들어온 영상부터 초당 약 30장입니다. 아이폰을 분리하고 헤드유닛을 재시작한 후, CarPlay Full을 열지 않은 상태에서 같은 아이폰과 케이블로 순정 CarPlay의 같은 장면과 비교합니다.</td></tr>
+          <tr><td>60 → 35 → 34</td><td>빈칸이 거의 없거나 디코더 오류가 반복되면 입력 대기열과 하드웨어 디코더를 점검합니다. 큐만 늘리면 지연이 커질 수 있습니다.</td></tr>
+          <tr><td>60 → 59 → 30</td><td>디코딩 뒤에 새 프레임이 사라집니다. 복사 시간, 생략과 교체 횟수, Qt 갱신과 버퍼 교환 간격을 차례로 확인합니다.</td></tr>
+          <tr><td>60 → 59 → 59</td><td>평균은 목표에 가깝습니다. 120 또는 240fps 촬영으로 연속 스크롤에서 화면이 바뀌는 간격을 확인합니다. 일정한 60fps라면 240fps 영상에서 대략 네 장마다 화면이 바뀝니다.</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note"><code>[speed]</code>는 약 5초간의 정수 평균입니다. 입력에는 H.264 설정 데이터가 섞일 수 있습니다. 디코딩에는 복사 전에 건너뛴 프레임도 포함됩니다. 그리기는 새 텍스처의 GL 그리기 명령을 보낸 수입니다. 대기열은 해당 구간에서 관측한 최소 여유 칸 수입니다.</p>
+  </section>
+  <section>
+    <h2>0.1.6 시험판에서 바뀐 부분</h2>
+    <h3>1. 해상도와 입력 확인</h3>
+    <p><code>core/carplay.c</code>의 <code>our_size</code>는 748 × 856과 60을 지정합니다. <code>[ring] the phone sends</code>로 실제 해상도를 확인합니다. 748 × 480이면 앱을 먼저 열고 재연결합니다. 748 × 856이 확인돼도 실제 프레임 수는 별도로 확인해야 합니다.</p>
+    <h3>2. 영상 복사와 그리기</h3>
+    <p>748바이트 행을 64바이트씩 복사할 때 남는 44바이트를 ARM VFP 명령으로 처리합니다. Y·UV 텍스처 두 세트를 번갈아 사용하며, 추가 세트를 할당하지 못하면 한 세트로 돌아갑니다. 영상이 전체 영역을 덮을 때는 QML 배경 그리기를 줄이고, 원형으로 화면 일부를 비울 필요가 없을 때는 간단한 셰이더를 사용합니다.</p>
+    <h3>3. 프레임 간격 측정</h3>
+    <p>기존 Qt 신호로 새 프레임을 알리며 최신 영상부터 표시합니다. <code>[copy]</code>에서 복사 시간을, <code>[pace]</code>에서 화면 갱신과 버퍼 교환 간격을 확인할 수 있습니다. 차량용 Qt의 렌더 루프는 강제로 변경하지 않았으며, 디코더 버퍼를 GPU에서 직접 읽는 Zero-Copy도 적용하지 않았습니다.</p>
+    <details>
+      <summary>근거와 한계</summary>
+      <p>개발자는 최적화 전 한 차량에서 초당 30~53장 입력과 약 30장 그리기를 기록했습니다. 0.1.4와 0.1.5의 영상 경로는 같습니다. PC 모의 테스트는 Qt 갱신 직후 그리기와 버퍼 교환이 이뤄진 것으로 처리하므로 실차 성능을 검증하지 못합니다.</p>
+      <p><a href="../carplay-core/docs/how-it-works.md">개발자 측정 기록</a> · <a href="../carplay-core/core/video.c">영상 복사</a> · <a href="../carplay-core/core/screen.c">그리기</a> · <a href="../carplay-core/example/shell.cpp">Qt 갱신</a> · <a href="../qml/main.qml">화면 구성</a></p>
+    </details>
+  </section>
+  <footer>이 보고서는 차량에 연결하거나 설정을 변경하지 않습니다. 비공식 패키지 설치에는 헤드유닛 손상 위험이 있습니다. 코드 변경은 별도 시험 환경에서 검증하세요.</footer>
+</main>
+<script>
+"use strict";
+const el = id => document.getElementById(id);
+function classify(row) {
+  if (row.changed || (row.mode !== null && row.mode !== 4)) return "화면 전환·타일 제외";
+  if (row.free <= 2) return "디코더 대기열 확인";
+  if (row.came - row.dec >= 5) return "디코더 입력·출력";
+  if (row.dec - row.draw >= 5) return "복사·그리기";
+  if (Math.min(row.came, row.dec, row.draw) >= 55) return "실제 표시 간격";
+  return "입력·정지 구간 확인";
+}
+function parseLog(raw) {
+  const rows = [], events = [], sizes = new Set(), pace = [], copies = [], fallback = [];
+  let aa, version, linked, mode = null, lastChange = -Infinity, touches = [], errors = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const stamp = line.match(/^\s*(\d+\.\d+)\s/);
+    const t = stamp ? Number(stamp[1]) : null;
+    const label = t === null ? "시각 미상" : t.toFixed(1) + "초";
+    let m;
+    if ((m = line.match(/\[view\] CarPlay Full ([0-9.]+)/))) version = m[1];
+    if ((m = line.match(/\[view\] anti-aliasing: (on|off)/))) aa = m[1];
+    if ((m = line.match(/\[view\] connect a new picture: (ok|FAILED)/))) linked = m[1];
+    if ((m = line.match(/\[view\] layout .*state=(\d+)/))) {
+      mode = +m[1];
+      if (t !== null) lastChange = t;
+    }
+    if (/\[car\] (?:end \(|the menu now says|once more:|CarPlay is to be shown)/.test(line)) {
+      if (t !== null) lastChange = t;
+      touches = [];
+    }
+    if ((m = line.match(/\[ring\] the phone sends (\d+)x(\d+)/))) {
+      sizes.add(m[1] + " × " + m[2]);
+      if (t !== null) lastChange = t;
+    }
+    if (t !== null && /\[touch\] finger \d+ from /.test(line)) touches.push(t);
+    if (/ERROR \[(video|screen|ring)\]/.test(line)) errors++;
+    if (line.includes("[screen] single texture pair fallback")) fallback.push(label);
+    if ((m = line.match(/\[pace\] span=(\d+) fresh=(\d+) gaps=(\d+) late=(\d+) idle=(\d+) wait=(\d+) upload=(\d+) submit=(\d+) swap=(\d+) max=(\d+) pairs=(\d+)/))) {
+      const [span,fresh,gaps,late,idle,wait,upload,submit,swap,max,pairs] = m.slice(1).map(Number);
+      pace.push({label,span,fresh,gaps,late,idle,wait,upload,submit,swap,max,pairs});
+    }
+    if ((m = line.match(/\[copy\] n=(\d+) avg=(\d+) max=(\d+) slow=(\d+) skipped=(\d+) replaced=(\d+)/))) {
+      const [n,avg,max,slow,skipped,replaced] = m.slice(1).map(Number);
+      copies.push({label,n,avg,max,slow,skipped,replaced});
+    }
+    if ((m = line.match(/\[speed\] a second:\s*(\d+) came, (\d+) decoded, (\d+) drawn; the decoder's queue had at least (-?\d+) places free/))) {
+      if (t !== null) touches = touches.filter(v => t-v <= 5.01 && v <= t);
+      rows.push({label, mode, changed:t !== null && t-lastChange < 5, came:+m[1], dec:+m[2],
+                 draw:+m[3], free:+m[4], touches:t === null ? "—" : touches.length});
+      touches = [];
+    }
+    if ((m = line.match(/\[delay\] a picture is decoded (\d+) ms after it came \(at most (\d+)\), and drawn after (\d+) ms \(at most (\d+)\); (\d+) were left out/))) {
+      events.push(label + " · 입력부터 디코딩까지 평균 " + m[1] + "ms, 그리기까지 평균 " + m[3] +
+        "ms (최대 " + m[4] + "ms). 출력 대기 중 복사 생략 " + m[5] + "장.");
+    } else if ((m = line.match(/\[video\] taking a picture over: (\d+) ms on average, (\d+) at most, (\d+) of 300 over 15 ms/))) {
+      events.push(label + " · 복사와 알림에 평균 " + m[1] + "ms, 최대 " + m[2] + "ms. 300장 중 " + m[3] + "장이 15ms 초과.");
+    } else if ((m = line.match(/\[video\] taking (\d+) pictures over: (\d+) ms the unit's way, (\d+) ms in large pieces/)) && +m[1]) {
+      events.push(label + " · 첫 복사 비교에서 장당 기본 " + (+m[2]/+m[1]).toFixed(1) + "ms, 큰 단위 " +
+        (+m[3]/+m[1]).toFixed(1) + "ms. 방식별 " + m[1] + "장 기준.");
+    } else if ((m = line.match(/\[screen\] of 600 pictures (\d+) took more than 25 ms/))) {
+      events.push(label + " · OpenGL 명령 제출이 25ms를 넘긴 횟수는 600회 중 " + m[1] + "회입니다.");
+    }
+  }
+  return {rows, events, sizes:[...sizes], aa, version, linked, errors, pace, copies, fallback};
+}
+function renderTable(id, source, columns) {
+  const fragment = document.createDocumentFragment();
+  for (const item of source) {
+    const tr = document.createElement("tr");
+    for (const value of columns(item)) {
+      const td = document.createElement("td");
+      td.textContent = value;
+      tr.append(td);
+    }
+    fragment.append(tr);
+  }
+  el(id).replaceChildren(fragment);
+}
+function showTimings({pace,copies,fallback}) {
+  el("fallback").hidden = !fallback.length;
+  el("fallback").textContent = fallback.length ? fallback[0] + "에 텍스처 한 세트로 전환했습니다. 이 실행의 업로드 시간을 두 세트 사용 시와 비교하세요." : "";
+  el("pacing").hidden = !pace.length;
+  el("copying").hidden = !copies.length;
+  renderTable("paceRows", pace, r => [
+    r.label,r.span ? (r.fresh*1000/r.span).toFixed(1) : "—",r.fresh+" / "+(r.span/1000).toFixed(3),
+    r.late+" / "+r.gaps,r.gaps ? r.max : "—",r.idle,r.wait,r.upload,r.submit,r.swap,r.pairs
+  ]);
+  const gaps = pace.reduce((n,r)=>n+r.gaps,0);
+  const late = pace.reduce((n,r)=>n+r.late,0);
+  el("paceHint").textContent = !gaps ? "비교 가능한 연속 프레임 간격이 없습니다." :
+    "전체 측정 간격 " + gaps + "건 중 " + late + "건(" + (100*late/gaps).toFixed(1) + "%)이 25ms 이상입니다. " +
+    (late ? "연속 스크롤 중 지연이 반복되면 Qt 대기와 GPU 업로드 시간을 비교하세요." : "끊김이 느껴진다면 긴 공백과 실제 화면을 함께 확인하세요.");
+  renderTable("copyRows", copies, r => [r.label,r.n,r.avg,r.max,r.slow,r.skipped,r.replaced]);
+  const hints = [];
+  if (copies.some(r=>r.slow)) hints.push("15ms를 넘긴 복사와 복사 전 생략이 같은 구간에서 반복되는지 확인하세요.");
+  if (copies.some(r=>r.replaced)) hints.push("복사 후 교체가 반복되면 해당 시각의 Qt 대기와 버퍼 교환 속도를 살펴보세요.");
+  el("copyHint").textContent = hints.join(" ") || "60fps의 프레임 간격은 약 16.7ms입니다. 복사 시간 외에 Qt와 GPU 처리 시간도 확인하세요.";
+}
+function showLog(log) {
+  el("rows").replaceChildren();
+  el("events").replaceChildren();
+  if (!log.rows.length && !log.pace.length && !log.copies.length && !log.fallback.length) {
+    el("error").textContent = "[speed] 기록이 없습니다. CarPlay Full을 전체화면으로 10초 이상 사용한 실행 로그를 선택하세요.";
+    return;
+  }
+  el("speed").hidden = !log.rows.length;
+  showTimings(log);
+  el("summary").textContent = [log.version ? "CarPlay Full " + log.version : "분석 결과", "처리량 " + log.rows.length + "구간",
+    "버퍼 교환 " + log.pace.length + "구간", "복사 " + log.copies.length + "구간"].join(" · ");
+  el("meta").textContent = ["수신 해상도 " + (log.sizes.join(", ") || "미기록"),
+    "안티앨리어싱 " + ({off:"꺼짐",on:"켜짐 (8배 요청)"}[log.aa] || "미기록"),
+    "새 프레임 신호 " + ({ok:"연결됨", FAILED:"연결 실패 (타이머 대체)"}[log.linked] || "미기록"),
+    "영상 관련 오류 기록 " + log.errors + "건"].join("  ·  ");
+  const fragment = document.createDocumentFragment();
+  for (const row of log.rows) {
+    const tr = document.createElement("tr");
+    const mode = row.changed ? "전환" : ({4:"전체",3:"타일",2:"닫힘"}[row.mode] || "미상");
+    [row.label,mode,row.came,row.dec,row.draw,row.free,row.touches,classify(row)].forEach((v,i)=>{
+      const td = document.createElement("td");
+      td.textContent = v;
+      if (i>=2 && i<=4) td.style.setProperty("--v",Math.min(v/60*100,100)+"%");
+      tr.append(td);
+    });
+    fragment.append(tr);
+  }
+  el("rows").append(fragment);
+  for (const entry of log.events) {
+    const li = document.createElement("li");
+    li.textContent = entry;
+    el("events").append(li);
+  }
+  el("extra").hidden = !log.events.length;
+  el("extra").open = false;
+  el("steps").open = false;
+  el("result").hidden = false;
+}
+let current = 0;
+el("file").addEventListener("change", async event => {
+  const file = event.target.files[0], token = ++current;
+  el("result").hidden = true;
+  el("error").textContent = "";
+  el("steps").open = true;
+  if (!file) return;
+  if (file.size > 16*1024*1024) {
+    el("error").textContent = "16MB를 초과합니다. 앱에서 생성한 개별 로그를 선택하세요.";
+    return;
+  }
+  try {
+    const data = await file.text();
+    if (token === current) showLog(parseLog(data));
+  } catch {
+    if (token === current) el("error").textContent = "파일을 읽을 수 없습니다. PC에 복사한 뒤 다시 선택하세요.";
+  }
+});
+</script>
+</html>

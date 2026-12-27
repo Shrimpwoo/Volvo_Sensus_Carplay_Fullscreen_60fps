@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.11",
-      "versionCode": 12,
-      "summary": "Full resolution. Restore Full Screen before connecting the iPhone. Adaptive frame copies and load diagnostics. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.12",
+      "versionCode": 13,
+      "summary": "Offline FPS test and QR export for PC analysis. Full resolution and Restore Full Screen. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.11.zip",
-      "size": 74440,
-      "sha256": "a6b3512f53e236094500b6ab5859dd5bdd0476adc4eb1f28949bb6779ff0eb3f",
+      "url": "packages/0x000000DB-0.1.12.zip",
+      "size": 89353,
+      "sha256": "2c0ae1be617bff40fbd607f27557498b281821d01ca0b9b70bbd8b13c59b4ae3",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.11",
+          "versionCode": 12,
+          "url": "packages/0x000000DB-0.1.11.zip",
+          "size": 74440,
+          "sha256": "a6b3512f53e236094500b6ab5859dd5bdd0476adc4eb1f28949bb6779ff0eb3f",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.10",
           "versionCode": 11,

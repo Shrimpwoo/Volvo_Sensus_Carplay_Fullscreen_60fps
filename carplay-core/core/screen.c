@@ -4,6 +4,7 @@
  * functions are looked up in the library that the unit's Qt itself uses. None that takes a float is called: the
  * unit's libraries want those in other registers than this compiler puts them. From SensusAuto. */
 #include "internal.h"
+#include "fps_test.h"
 
 enum {
   TRIANGLE_STRIP = 5, UNSIGNED_BYTE = 0x1401, FLOAT = 0x1406, LUMINANCE = 0x1909, LUMINANCE_ALPHA = 0x190A, TEXTURE_2D = 0x0DE1, LINEAR = 0x2601, CLAMP = 0x812F,
@@ -307,6 +308,47 @@ void screen_requested(void)
 
 static u32 average(u32 total, u32 count) { return count ? (total + count / 2) / count : 0; }
 
+/* Only fresh swaps enter the histogram. Never sort, allocate or do I/O here. */
+static struct {
+  int enabled, seen;
+  u32 last, count, bins[2502]; /* 2501 is the overflow bin */
+} gaps;
+
+static void fps_swap_tick(u32 now)
+{
+  if (!gaps.enabled) return;
+  if (gaps.seen) {
+    u32 delta = now - gaps.last;
+    ++gaps.bins[delta > 2500 ? 2501 : delta];
+    ++gaps.count;
+  }
+  gaps.seen = 1;
+  gaps.last = now;
+}
+
+void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
+{
+  /* One GUI owner. Inspect the bins only while the render callback is gated. */
+  lock_in(&timing_lock);
+  if (start) {
+    memset(&gaps, 0, sizeof gaps);
+    gaps.enabled = 1;
+    lock_out(&timing_lock);
+    return;
+  }
+  gaps.enabled = 0;
+  lock_out(&timing_lock);
+  *count = gaps.count;
+  *p95 = *p99 = -1;
+  if (!gaps.count) return;
+  u32 sum = 0;
+  for (int i = 0; i <= 2501; ++i) {
+    sum += gaps.bins[i];
+    if (*p95 < 0 && sum * 100 >= gaps.count * 95) *p95 = i;
+    if (sum * 100 >= gaps.count * 99) { *p99 = i; break; }
+  }
+}
+
 void screen_swapped(void)
 {
   if (!pending.ready) return;
@@ -317,6 +359,7 @@ void screen_swapped(void)
   /* Host elapsed time only. Never force completion of asynchronous GL work. */
   lock_in(&timing_lock);
   times.swaps++;
+  fps_swap_tick(now);
   if (pending.waited) { times.waits++; times.wait += pending.wait; }
   times.upload += pending.upload;
   times.submit += pending.submit;

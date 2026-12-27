@@ -1,0 +1,350 @@
+"""Render a decoded CarPlay performance recording as one offline Korean HTML report."""
+from html import escape
+import json
+from string import Template
+
+
+_FIELDS = (
+    "end_ms span_ms in dec buf ui gl fps queue wait upload submit swap age copy y uv "
+    "pairs direct packed reason skip replaced beatmax cpu wall samples stalls timer "
+    "peak signals waits swaps"
+).split()
+_DASH = "—"
+
+
+def _duration(rows):
+    return sum(r["span_ms"] for r in rows)
+
+
+def _seconds(ms):
+    return f"{ms / 1000:.3f}".rstrip("0").rstrip(".") + "초"
+
+
+def _mean(rows, key):
+    # Use unrounded fresh swap counts for FPS. Other fields are interval
+    # averages, and a missing measurement only affects its own denominator.
+    source = "swaps" if key == "fps" else key
+    known = [r for r in rows if r[source] >= 0]
+    ms = _duration(known)
+    if not ms:
+        return _DASH
+    if key == "fps":
+        return f'{sum(r["swaps"] for r in known) * 1000 / ms:.1f}'
+    return f'{sum(r[key] * r["span_ms"] for r in known) / ms:.1f}'
+
+
+def _percent(ms, total):
+    return f"{100 * ms / total:.1f}%" if total else _DASH
+
+
+def _compare(groups):
+    columns = ("in", "dec", "buf", "ui", "gl", "fps", "queue", "wait", "upload", "submit", "swap", "copy")
+    cells = []
+    for label, subset in groups:
+        values = [_seconds(_duration(subset))] + [_mean(subset, key) for key in columns]
+        cells.append(f'<tr><th scope="row">{label}</th>' + "".join(f"<td>{v}</td>" for v in values) + "</tr>")
+    return "".join(cells)
+
+
+def render(meta, rows):
+    """Return a standalone HTML document. Times are ms and unknown fields are -1."""
+    data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
+    valid = [r for r in data if r["fps"] >= 0 and r["span_ms"] > 0]
+    low = [r for r in valid if r["fps"] < 20]
+    high = [r for r in valid if r["fps"] >= 30]
+    ms = _duration(valid)
+    gap_ms = sum(r["span_ms"] for r in data if r["fps"] < 0 and r["span_ms"] > 0)
+    upload = [r for r in valid if r["upload"] >= 0]
+    short = _duration([r for r in upload if r["upload"] < 20])
+    long = _duration([r for r in upload if r["upload"] >= 30])
+    intervals = max(0, int(meta.get("intervals", 0)))
+    elapsed = max(0, int(meta.get("elapsed_ms", 0)))
+
+    def percentile(key):
+        value = int(meta.get(key, -1))
+        if not intervals or value < 0:
+            return _DASH
+        return "&gt;2500" if value >= 2501 else str(value)
+
+    notes = []
+    if meta.get("partial"):
+        notes.append("일부만 기록된 세션입니다.")
+    if gap_ms:
+        notes.append(f"측정 공백 {_seconds(gap_ms)}는 평균과 시간 비율에서 제외했습니다.")
+    if not valid:
+        notes.append("유효한 프레임 표본이 없습니다. 측정 공백은 0 FPS로 계산하지 않습니다.")
+    elif any(r["swaps"] < 0 for r in valid):
+        notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
+
+    return _PAGE.substitute(
+        version=escape(str(meta.get("version", _DASH))), session=escape(str(meta.get("id", _DASH))),
+        requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
+        hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
+        note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
+        average=_mean(valid, "fps"), duration=_seconds(ms), count=len(valid),
+        low_share=_percent(_duration(low), ms), low_time=_seconds(_duration(low)),
+        high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),
+        p95=percentile("p95_ms"), p99=percentile("p99_ms"), intervals=f"{intervals:,}",
+        short=_percent(short, _duration(upload)), long=_percent(long, _duration(upload)),
+        comparison=_compare([("전체", valid), ("20 FPS 미만", low), ("30 FPS 이상", high)]),
+        hidden="" if data else "hidden",
+        # Only whitelisted integer fields are embedded. No original QR payload,
+        # file path or arbitrary text from the input is evaluated as script.
+        records=json.dumps(data, separators=(",", ":")), elapsed_ms=elapsed,
+    )
+
+
+_PAGE = Template(r"""<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>CarPlay 성능 기록 · $session</title>
+<style>
+:root{color-scheme:light;--ink:#132e40;--quiet:#536a79;--rule:#d7e1e7;--panel:#fff;--bg:#f2f6f8;--green:#007567;--blue:#235dba;--amber:#994715;--tint:#eaf5f2;--warn:#fff2df;--shade:#e4eaee}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#e3eff9;--quiet:#adbfcc;--rule:#364959;--panel:#162631;--bg:#0d1921;--green:#74e1c7;--blue:#90beff;--amber:#ffb47a;--tint:#153b38;--warn:#452e1f;--shade:#30434f}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;font:15px/1.6 system-ui,"Malgun Gothic",sans-serif;color:var(--ink);background:var(--bg);word-break:keep-all;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+main{max-width:1120px;margin:auto;padding:clamp(12px,3.5vw,40px)}
+header,.row,.legend,.controls{display:flex;align-items:center;justify-content:space-between;gap:8px 16px;flex-wrap:wrap}
+header{margin:4px 0 20px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(26px,4vw,38px);letter-spacing:-.045em;line-height:1.35;margin:4px 0}
+h2{font-size:20px;letter-spacing:-.03em}
+h3,summary{font-size:15px;font-weight:650}
+.brand{font-size:12px;color:var(--green);font-weight:750;letter-spacing:.09em}
+.muted,small,footer{font-size:13px;color:var(--quiet)}
+section{padding:clamp(14px,2.6vw,26px);border:1px solid var(--rule);border-radius:15px;margin-bottom:16px;background:var(--panel)}
+button,select,input{color:inherit;font:inherit;accent-color:var(--green);cursor:pointer}
+button,select{border-radius:8px;background:var(--panel);border:1px solid var(--rule);padding:7px 12px}
+button:hover,select:hover{background:var(--tint)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:3px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:16px}
+.big{font-weight:680;font-size:clamp(22px,3vw,34px);line-height:1.25;letter-spacing:-.03em;margin:6px 0 3px}
+.metrics>div:first-child .big{color:var(--green)}
+.metrics>div:last-child .big{font-size:clamp(20px,2.65vw,30px)}
+.metrics small{display:block}
+.notice{margin-top:14px;background:var(--warn);padding:9px 12px;border-radius:8px;color:var(--amber)}
+.foot{margin-top:12px;font-size:13px;color:var(--quiet)}
+.chart{margin-top:16px}
+.legend{justify-content:flex-start;gap:7px 15px;font-size:13px}
+.legend span{display:flex;align-items:center;gap:5px}
+.legend span:before{content:"";width:19px;border-top:3px solid var(--green)}
+.legend .alt:before{border-top:2px dashed var(--blue)}
+.legend .gap:before{border:0;background:repeating-linear-gradient(120deg,var(--shade) 0 3px,transparent 3px 5px);height:13px}
+.plot{margin:12px 0 0 38px;height:115px;position:relative;cursor:crosshair;touch-action:pan-y;background:linear-gradient(to bottom,var(--rule) 1px,transparent 1px) 0 0/100% 50%;border-bottom:1px solid var(--rule)}
+svg{display:block;width:100%;height:100%;overflow:visible}
+.trace{stroke:var(--green);stroke-width:2.4;vector-effect:non-scaling-stroke;fill:none;stroke-linejoin:round}
+.trace.alt{stroke:var(--blue);stroke-width:1.8;stroke-dasharray:6 3}
+.axis{font-size:11px;color:var(--quiet);display:flex;justify-content:space-between;margin:5px 0 0 38px}
+.yaxis{position:absolute;inset:-8px auto -8px -38px;width:32px;text-align:right;margin:0;flex-direction:column;line-height:16px}
+.cursor{position:absolute;inset:0 auto 0 0;pointer-events:none;background:color-mix(in srgb,var(--green) 10%,transparent);border-inline:1px solid var(--green)}
+.controls{margin-top:16px;gap:10px;border-top:1px solid var(--rule);padding-top:14px}
+.controls input{flex:1;min-width:65px;margin:0;min-height:30px}
+.controls button{padding:5px 10px}
+button:disabled{opacity:.4;cursor:default}
+#sample{font-weight:bold}
+.focus{margin-top:8px}
+.group{padding:10px 0;border-bottom:1px solid var(--rule);display:grid;grid-template-columns:135px 1fr;align-items:center;gap:6px}
+.group small{display:block}
+.values{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:3px;text-align:center}
+.values div{background:var(--bg);border-radius:6px;padding:5px 1px}
+.values div:last-child{color:var(--green);background:var(--tint)}
+.values b{display:block;font-size:20px;line-height:1.28}
+.values span{font-size:12px;line-height:1.2;font-weight:600}
+.values .blocked{color:var(--amber);background:var(--warn)}
+#extras{margin-top:10px}
+.scroll{overflow:auto;margin-top:12px}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:14px;white-space:nowrap}
+td,th{padding:9px 7px;border-bottom:1px solid var(--rule)}
+th:first-child{text-align:left;position:sticky;left:0;background:var(--panel)}
+thead{font-size:12px;color:var(--quiet)}
+td:nth-child(8){color:var(--green);font-weight:bold;background:var(--tint)}
+summary{cursor:pointer}
+details p{margin-top:8px;font-size:14px}
+footer{text-align:center;margin:12px}
+@media(max-width:790px){.metrics{grid-template-columns:1fr 1fr}.group{grid-template-columns:1fr}.group small{display:inline;margin-left:5px}}
+@media(max-width:550px){.values{grid-template-columns:repeat(3,minmax(0,1fr))}.values b{font-size:18px}.metrics{gap:14px 8px}.metrics>div{font-size:13px}.plot{height:104px}button{min-height:42px}.controls{gap:5px}.controls label{width:100%}body{font-size:14px}}
+@media print{
+ @page{size:A4 portrait;margin:12mm}
+ :root{color-scheme:light;--ink:#102231;--quiet:#425966;--rule:#b7c9d3;--green:#00665a;--blue:#1b56a6;--panel:#fff;--bg:#fff;--tint:#edf6f6;--warn:#fff;--amber:#833400;--shade:#ccc}
+ body{font-size:10pt;print-color-adjust:exact}main{padding:0}header{margin:0 0 10px}h1{font-size:21pt}h2{font-size:13pt}
+ section{break-inside:avoid;padding:10px;margin:0 0 10px;border-radius:5px}
+ .metrics{grid-template-columns:repeat(4,1fr);gap:6px}.big,.metrics>div:last-child .big{font-size:16pt}
+ button,.controls,section:last-of-type,.cursor,.focus,.interactive{display:none}
+ .plot{height:85px}.chart,.foot,.scroll,.notice{margin-top:6px}
+ .scroll{overflow:visible}table{font-size:8.5pt}thead{font-size:8pt}td,th{padding:3px 2px}
+ .foot,footer,.muted,small{font-size:9pt;line-height:1.4}
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div>
+  <div class="brand">CARPLAY FULL · $version &nbsp; / &nbsp; $session</div>
+  <h1>CarPlay 성능 기록</h1>
+  <p class="muted">$status · 요청 $requested초 · 경과 $elapsed · 계측 화면 $hud</p>
+ </div>
+ <button type="button" id="print">요약 인쇄</button>
+</header>
+<section aria-label="세션 요약">
+ <div class="metrics">
+  <div>평균 FPS<div class="big">$average</div><small>유효 $duration · $count개 구간</small></div>
+  <div>20 FPS 미만<div class="big">$low_share</div><small>유효 시간 중 $low_time</small></div>
+  <div>30 FPS 이상<div class="big">$high_share</div><small>유효 시간 중 $high_time</small></div>
+  <div>교환 간격 P95 / P99<div class="big">$p95 / $p99</div><small>단위 ms · 간격 $intervals개</small></div>
+ </div>
+ $note
+ <p class="foot">평균 FPS는 새 영상이 포함된 Qt 버퍼 교환 횟수를 유효 시간으로 나눈 값입니다. P95와 P99는 이런 교환 사이의 간격을 짧은 순으로 나열했을 때 95%, 99% 지점에 있는 근삿값입니다. 패널의 물리적 주사율은 별도입니다.</p>
+</section>
+<section id="series" $hidden>
+ <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
+ <div class="row"><h2>시간에 따른 변화</h2><span class="muted interactive">그래프를 누르거나 아래 슬라이더를 움직이세요.</span></div>
+ <div id="plots"></div>
+ <div class="controls">
+  <label for="scrub">구간 선택</label>
+  <button type="button" id="prev" aria-label="이전 구간">이전</button>
+  <input id="scrub" type="range" min="0" step="1" value="0">
+  <button type="button" id="next" aria-label="다음 구간">다음</button>
+ </div>
+ <div class="focus">
+  <div class="row"><output id="sample" for="scrub" aria-live="polite"></output><small>— 표시는 측정값 없음</small></div>
+  <p id="gap" class="notice" hidden>이 구간은 유효한 측정값이 없습니다. 그래프에서 사선으로 표시합니다.</p>
+  <div id="detail"><div id="groups"></div><p id="extras" class="muted"></p><p id="path" class="foot"></p></div>
+ </div>
+</section>
+<section>
+ <h2>낮은 FPS와 높은 FPS 구간 비교</h2>
+ <p class="muted">차량의 계측 화면(HUD)과 같은 FPS 값으로 구간을 나눴습니다. IN부터 FPS까지는 초당 횟수이며 Q부터 CP까지는 밀리초(ms)입니다.</p>
+ <div class="scroll">
+ <table aria-label="FPS 구간별 영상 처리량과 단계별 평균 시간">
+  <thead><tr><th>구간</th><th>시간</th><th>IN</th><th>DEC</th><th>BUF</th><th>UI</th><th>GL</th><th>FPS</th><th>Q</th><th>WAIT</th><th>UP</th><th>DRAW</th><th>SWP</th><th>CP</th></tr></thead>
+  <tbody>$comparison</tbody>
+ </table>
+ </div>
+ <p class="foot">업로드 시간이 기록된 구간 중 UP이 20ms 미만인 시간은 $short, 30ms 이상인 시간은 $long입니다. FPS 외의 평균은 값이 있는 구간의 길이로 가중했습니다. 20~29 FPS는 전체 행에만 포함됩니다.</p>
+ <p class="foot">정지 화면에서는 새 영상이 줄어 FPS도 낮아질 수 있습니다. 같은 장면을 연속 스크롤한 구간끼리 비교하세요. 한 구간의 수치만으로 끊김의 원인을 확정할 수 없습니다.</p>
+</section>
+<section>
+ <details><summary>계측 용어와 해석</summary>
+  <p><b>IN · DEC · BUF</b>는 차례로 앱이 읽은 H.264 영상, 디코더가 반환한 영상, 그리기 스레드에 제공한 영상의 초당 수입니다. <b>IN!</b>은 디코더 대기열 여유가 부족해 입력을 잠시 멈춘 경우입니다. IN은 아이폰의 실제 송신률과 다를 수 있습니다.</p>
+  <p><b>UI · GL · FPS</b>는 앱이 Qt에 요청한 갱신, 새 영상을 그리도록 제출한 횟수, 새 영상의 버퍼 교환 신호를 초당 횟수로 환산한 값입니다. 각 구간의 HUD는 정수로 반올림하므로 구간별 표시의 평균과 실제 횟수로 구한 전체 FPS가 다를 수 있습니다.</p>
+  <p><b>Q</b>는 알림이 GUI에 도착할 때까지, <b>WAIT</b>는 첫 갱신 요청부터 그리기 시작까지의 시간입니다. <b>UP</b>은 텍스처 준비와 업로드, <b>DRAW</b>는 나머지 그리기 작업, <b>SWP</b>는 그리기 종료부터 교환 신호까지입니다. 측정이 겹치거나 서로 다른 프레임을 사용하므로 이 시간을 더하면 안 됩니다.</p>
+  <p><b>AGE</b>는 디코딩 후 복사 시작 또는 직접 업로드할 영상을 가져올 때까지, <b>CP</b>는 실제 출력에 사용한 복사본의 평균 복사 시간입니다. <b>Y · UV</b>는 밝기와 색상 텍스처의 업로드 시간입니다. 전송 상태 아래 숫자는 준비된 텍스처 쌍 수입니다.</p>
+  <p><b>SKIP · REPL</b>은 복사 전 생략과 그리기 전 교체 횟수입니다. <b>BEAT</b>는 Qt 보조 타이머의 최대 간격, <b>CPU · WALL</b>은 같은 업로드 표본의 렌더 스레드 실행 시간과 실제 경과 시간입니다. GPU 사용률은 포함되지 않습니다.</p>
+  <p>0은 실제 횟수가 없거나 시간이 반올림된 결과입니다. 유효 표본이 없으면 — 로 표시합니다. 긴 공백을 가로질러 값을 보간하지 않습니다.</p>
+ </details>
+</section>
+<footer>이 보고서는 QR로 가져온 기록을 브라우저에서만 표시합니다. 외부 전송은 없습니다.</footer>
+</main>
+<script>
+"use strict";
+const rows=$records;
+const byId=id=>document.getElementById(id);
+byId("print").onclick=()=>window.print();
+if (rows.length) {
+  const end=Math.max(1,$elapsed_ms,rows[rows.length-1].end_ms);
+  const start=r=>Math.max(0,r.end_ms-r.span_ms);
+  const valid=r=>r.fps>=0 && r.span_ms>0;
+  const has=(r,k)=>valid(r) && r[k]>=0;
+  const fmt=n=>n>=0?String(n):"—";
+  const sec=ms=>Number((ms/1000).toFixed(3))+"초";
+  const scrub=byId("scrub");
+  scrub.max=rows.length-1;
+  scrub.disabled=rows.length===1;
+  const paths=["PAIR","ROW","BUF","FMT","BUSY","PERF","ERR","WARM","TIME"];
+  const meanings=[
+    "전송 상태 수집 대기", "패딩이 있는 영상을 직접 읽을 행 간격 기능이 없음",
+    "디코더 버퍼 여유 부족 또는 확인 불가", "버퍼 형식이나 배치가 직접 전송 조건과 다름",
+    "앞선 직접 업로드 버퍼를 사용 중이거나 반환 대기 중", "직접 업로드가 느려 일반 복사로 복귀",
+    "직접 업로드 오류로 일반 복사 재시도", "일반 복사 기준 측정 중", "시험 시간 내 표본이 부족해 일반 복사로 복귀"
+  ];
+  const groups=[
+    ["프레임 처리량","초당 횟수",["IN","DEC","BUF","UI","GL","FPS"],["in","dec","buf","ui","gl","fps"]],
+    ["단계별 시간","ms · FPS",["Q","WAIT","UP","DRAW","SWP","FPS"],["queue","wait","upload","submit","swap","fps"]],
+    ["복사와 업로드","ms · 쌍 · FPS",["AGE","CP","Y","UV","상태","FPS"],["age","copy","y","uv","pairs","fps"]],
+    ["처리 부하","초당 횟수 · ms · FPS",["SKIP","REPL","BEAT","CPU","WALL","FPS"],["skip","replaced","beatmax","cpu","wall","fps"]]
+  ];
+  // The axis uses elapsed time. Draw horizontal segments over each actual
+  // interval and only join adjacent values when both are present.
+  function trace(key,top) {
+    let d="",previous=-1;
+    for (const r of rows) {
+      if (!has(r,key)) {previous=-1;continue}
+      const x=1000*start(r)/end, y=100-r[key]*100/top;
+      d+=(previous===start(r)?"V":"M"+x+" ")+y+"H"+1000*r.end_ms/end;
+      previous=r.end_ms;
+    }
+    return d;
+  }
+  function chart(name,a,b,minimum) {
+    const top=rows.reduce((m,r)=>valid(r)?Math.max(m,r[a],r[b]):m,minimum);
+    const limit=Math.ceil(top/10)*10;
+    const box=document.createElement("div");
+    box.className="chart";
+    const bands=rows.filter(r=>!valid(r)).map(r=>'<rect x="'+1000*start(r)/end+'" width="'+1000*Math.max(0,r.span_ms)/end+'" height="100" fill="url(#stripe-'+a+')"/>').join("");
+    const ticks=[0,.25,.5,.75,1].map(f=>"<span>"+sec(Math.round(end*f))+"</span>").join("");
+    const label=a==="upload"?"UP":a.toUpperCase();
+    box.innerHTML='<div class="legend"><b>'+name+'</b><span>'+label+'</span><span class="alt">'+b.toUpperCase()+'</span>'+
+      (bands?'<span class="gap">측정 공백</span>':'')+'</div>'+
+      '<div class="plot"><div class="axis yaxis"><span>'+limit+'</span><span>'+limit/2+'</span><span>0</span></div>'+
+      '<svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="'+name+' '+a+' 및 '+b+' 추이">'+
+      '<defs><pattern id="stripe-'+a+'" width="10" height="10" patternUnits="userSpaceOnUse"><path d="M0 10L10 0" stroke="var(--shade)" stroke-width="4"/></pattern></defs>'+
+      bands+'<path class="trace" d="'+trace(a,limit)+'"/><path class="trace alt" d="'+trace(b,limit)+'"/></svg>'+
+      '<div class="cursor"></div></div><div class="axis">'+ticks+'</div>';
+    byId("plots").append(box);
+    const plot=box.querySelector(".plot");
+    function seek(e) {
+      const bounds=plot.getBoundingClientRect();
+      const ms=(e.clientX-bounds.left)*end/bounds.width;
+      const i=rows.findIndex(r=>r.end_ms>ms);
+      select(i<0?rows.length-1:i);
+    }
+    plot.onpointerdown=e=>{plot.setPointerCapture(e.pointerId);seek(e)};
+    plot.onpointermove=e=>{if(plot.hasPointerCapture(e.pointerId)) seek(e)};
+  }
+  chart("프레임 처리량 · 초당","fps","in",60);
+  chart("업로드와 그리기 대기 · ms","upload","wait",30);
+  function select(i) {
+    i=Math.max(0,Math.min(rows.length-1,i));
+    const r=rows[i];
+    scrub.value=i;
+    byId("prev").disabled=i===0;
+    byId("next").disabled=i===rows.length-1;
+    const time=sec(start(r))+" – "+sec(r.end_ms)+" · "+(i+1)+" / "+rows.length+" 구간";
+    byId("sample").textContent=time;
+    scrub.setAttribute("aria-valuetext",time+(valid(r)?" · "+r.fps+" FPS":" · 측정 공백"));
+    document.querySelectorAll(".cursor").forEach(c=>{
+      c.style.left=(100*start(r)/end)+"%";
+      c.style.width=(100*Math.max(0,r.span_ms)/end)+"%";
+    });
+    byId("gap").hidden=valid(r);
+    byId("detail").hidden=!valid(r);
+    if(!valid(r))return;
+    const mode=r.direct>0?"DIR":paths[r.reason]||"—";
+    byId("groups").innerHTML=groups.map(([title,unit,names,keys])=>{
+      const cells=keys.map((key,j)=>{
+        const blocked=key==="in"&&r.stalls>0;
+        const name=blocked?"IN!":key==="pairs"?mode:names[j];
+        return '<div class="'+(blocked?"blocked":"")+'"><span>'+name+'</span><b>'+fmt(r[key])+'</b></div>';
+      }).join("");
+      return '<div class="group"><h3>'+title+'<small>'+unit+'</small></h3><div class="values">'+cells+'</div></div>';
+    }).join("");
+    const extra=[
+      ["알림","signals"],["최대 Q(ms)","peak"],["WAIT 표본","waits"],["새 영상 교환","swaps"],
+      ["대기열 정체","stalls"],["타이머 보조","timer"],["직접 업로드","direct"],["복사본","packed"],["CPU 표본","samples"]
+    ];
+    byId("extras").textContent=extra.map(([label,key])=>label+" "+fmt(r[key])).join("  ·  ");
+    byId("path").textContent=mode+" · "+(r.direct>0?"이 구간에 디코더 버퍼에서 직접 업로드한 프레임이 있습니다.":meanings[r.reason]||"전송 상태 미기록");
+  }
+  scrub.oninput=()=>select(+scrub.value);
+  byId("prev").onclick=()=>select(+scrub.value-1);
+  byId("next").onclick=()=>select(+scrub.value+1);
+  select(Math.max(0,rows.findIndex(valid)));
+}
+</script>
+</body>
+</html>""")

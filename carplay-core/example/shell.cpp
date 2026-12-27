@@ -6,6 +6,7 @@
  * Built with ihu/toolchain.py and no Qt headers, so the object that receives Qt signals has its
  * meta-object written out by hand below (what moc would generate for a class with a signal and seven slots). */
 #include "view.h"
+#include "fps_test.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
@@ -190,6 +191,30 @@ public:
     if (sysui) sysui->requestFullScreenView();
   }
 
+  void publishTest()
+  {
+    const fps_view *v = fps_status();
+    set("testDuration", v->duration);
+    set("testRemaining", v->remaining);
+    set("testHidden", v->hidden);
+    set("resultMs", v->elapsed);
+    set("resultSamples", v->samples);
+    set("resultAvg10", v->avg10);
+    set("resultMin", v->low);
+    set("resultMax", v->high);
+    set("resultP95", v->p95);
+    set("resultP99", v->p99);
+    set("resultLowMs", v->low_ms);
+    set("resultHighMs", v->high_ms);
+    set("resultGaps", v->gaps);
+    set("resultPartial", v->partial);
+    set("resultPages", v->pages);
+    set("testError", v->error);
+    set("qrReady", v->ready);
+    set("testState", v->state);
+    screen_fps_corner(counting && !v->hidden);
+  }
+
   /* command(int what, int value) of main.qml */
   void onCommand(void **a)
   {
@@ -203,6 +228,10 @@ public:
     }
     else if (what == 2) carplay_show(v);
     else if (what == 3) carplay_press();
+    else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
+      fps_command(what, v, hasCounter && (carplay_size == 1 || carplay_size == 2));
+      publishTest();
+    }
   }
 
   /* the QML is there: show the window if the unit already gave the app its place */
@@ -213,6 +242,8 @@ public:
     /* Opt in only on a page with the badge and a working swap callback. */
     hasCounter = swapConnected && root() && root()->setProperty("inputFps", QVariant(-1))
                  && root()->setProperty("videoFps", QVariant(-1));
+    fps_init();
+    publishTest();
     /* The existing GUI timer also covers delayed queued notifications. */
     beat = startTimer(video_came ? 20 : 10, Qt::CoarseTimer);
     if (!sysui) {                                      /* no way to ask the unit: just show it */
@@ -267,9 +298,15 @@ public:
     bool counter = hasCounter && full && there && last.x == FULL_X && last.y == FULL_Y
                    && last.width == FULL_W && last.height == FULL_H && carplay_w == FULL_W && carplay_h == FULL_H;
     if (counter != counting) {
+      if (!counter && fps_status()->state == FPS_ACTIVE) {
+        unsigned now = GetTickCount(), dt = now - sampleTime;
+        if (dt >= 250) readSample(now, dt <= 2500 ? dt : 0, dt);
+        fps_finish();
+      }
       counting = counter;
-      screen_fps_corner(counter);
       startSample();
+      if (counting) fps_begin();
+      publishTest();
     }
     view->quickWindow()->update();
   }
@@ -304,7 +341,7 @@ private:
 
   /* Read all stages first, then update QML. These are rates over one common
    * interval, not identities of individual frames. GUI requests can coalesce. */
-  void readSample(unsigned now, unsigned elapsed)
+  void readSample(unsigned now, unsigned elapsed, unsigned window = 0)
   {
     static const char *const names[6] = { "inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps" };
     const unsigned totals[6] = { carplay_inputs(), video_decoded(), video_buffered(), pictureRequests,
@@ -343,6 +380,21 @@ private:
       updateProperty(loadNames[i], elapsed ? load[i] : -1, lastLoad[i]);
     lastSkipped = skipped;
     lastReplaced = replaced;
+    if (window && fps_status()->state == FPS_ACTIVE) {
+      /* One whitelisted numeric snapshot, using exactly the HUD's counters.
+       * Long UI pauses get a duration-only gap rather than zero FPS. */
+      int values[32] = {
+        (int)(window > 3600000 ? 3600000 : window),
+        lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5],
+        ms[0], ms[1], ms[2], ms[3], ms[4],
+        path[0], path[1], path[2], path[3], path[4], (int)s.direct, (int)s.copies, (int)s.path,
+        load[0], load[1], load[2], load[3], load[4], (int)s.cpu_samples,
+        (int)(stalls - sampleStalls), (int)rescued, (int)queueMax, (int)queueCount, (int)s.waits, (int)s.swaps
+      };
+      fps_capture(values);
+      if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
+      else publishTest();
+    }
     if (elapsed) {
       LOGD("[load] skip=%d replaced=%d beatmax=%d cpu=%d wall=%d samples=%u reason=%u",
            load[0], load[1], load[2], load[3], load[4], s.cpu_samples, s.path);
@@ -364,7 +416,7 @@ private:
   {
     unsigned now = GetTickCount(), elapsed = now - sampleTime;
     if (elapsed < 1000) return;
-    readSample(now, elapsed > 2500 ? 0 : elapsed);     // resume after a long stall
+    readSample(now, elapsed > 2500 ? 0 : elapsed, elapsed);
   }
 
   void onBeat()
@@ -382,6 +434,7 @@ private:
     }
     requestLatest(true);
     if (beats++ % (video_came ? 10u : 20u)) return;
+    if (fps_poll()) publishTest();
     if (counting) sampleFps();
     updateProperty("car", carplay_link, lastCar);
     updateProperty("size", carplay_size, lastSize);

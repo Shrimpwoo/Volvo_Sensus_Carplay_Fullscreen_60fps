@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
+STORIES.extend(("recording", "recordpartial", "recordrecover", "recorderror"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, "extprefix", *CLOCKS, "pacechange", "restorecancel", "restoreread"))
@@ -443,6 +444,11 @@ def on_call(_uc, at, _size, _):
     # files
     elif n == "CreateFileW":
         name, w, how = wstr(arg(0)), arg(1) & 0x40000000, arg(4)
+        if w and "\\data\\fps-" in name:
+            assert current is not gui and not held
+            if STORY == "recorderror":
+                uc.reg_write(R[0], 0xFFFFFFFF)
+                return
         p = changes(name) if w else real(name)
         try:
             r = handle(open(p, "rb" if not w else "r+b" if how == 3 or how == 4 and os.path.exists(p) else "w+b"))
@@ -1400,6 +1406,93 @@ def restoreread():
     check("do not report ready on stale readback", props.get("restoreStatus") == -1 and picture_size() == Car.UNIT, props)
     press(1, 1); advance(1000)
     check("retry is explicit", props.get("restoreStatus") == 3 and picture_size() == Car.OURS, props)
+
+
+def export_qr():
+    out = os.path.join(UNIT, "pages")
+    os.makedirs(out, exist_ok=True)
+    total = props["resultPages"]
+    check("a bounded nonempty result is available", 1 <= total <= 44, props)
+    for page in range(1, total + 1):
+        press(5, page)
+        check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
+        check("worker returned requested page", until(lambda: props["qrReady"] == page, 2500), props)
+        png = open(real(HOME + "data\\fps-qr.png"), "rb").read()
+        check("PNG page %d has exact dimensions" % page,
+              png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">II", png, 16) == (558, 558))
+        with open(os.path.join(out, "%02d.png" % page), "wb") as f: f.write(png)
+    press(5, 1)
+    check("first QR can be requested again", until(lambda: props["qrReady"] == 1, 2500)
+          and open(real(HOME + "data\\fps-qr.png"), "rb").read() == open(os.path.join(out, "01.png"), "rb").read())
+
+
+def arm(seconds):
+    start(); place(4); advance(900)
+    press(4, 17); check("ignore unsupported duration", props["testState"] == 0)
+    press(4, -60); press(4, 0)
+    check("cancel before connection", now_is("testState", "testHidden") == (0, 0))
+    press(4, seconds)
+    check("armed but idle", now_is("testState", "testDuration") == (1, abs(seconds)), props)
+    advance(1300); Car.connect(); advance(1200); live(); advance(300)
+    check("only full live video starts recording",
+          now_is("testState", "testHidden") == (2, int(seconds < 0)), props)
+    check_strip("recording", seconds > 0)
+    press(4, 0); press(5, 1)
+    check("connected commands do not affect capture", props["testState"] == 2)
+
+
+def recording():
+    arm(-30)
+    for rate in (8, 28, 12, 60, 17, 8, 25, 18, 60, 15, 30, 10):
+        Textures.rate = rate
+        advance(1950)
+    check("no fps file during capture", not any(n.startswith("fps-") for n in os.listdir(real(HOME + "data"))))
+    check("completed automatically", until(lambda: props["testState"] == 0, 9500), props)
+    check("complete duration and summary",
+          30000 <= props["resultMs"] <= 31500 and 24 <= props["resultSamples"] <= 31 and
+          0 < props["resultP95"] <= props["resultP99"] and props["resultMin"] < props["resultMax"] and
+          props["resultHighMs"] > 0 and props["resultLowMs"] > 0 and
+          now_is("resultPartial", "resultGaps", "testError", "testHidden") == (0, 0, 0, 0), props)
+    advance(400)
+    check_strip("regular HUD returns", True)
+    press(5, 1); check("no QR generation while connected", props["testState"] == 0)
+    Car.unplug(); advance(1600)
+    check("saved under data", os.path.isfile(real(HOME + "data\\fps-1.bin")))
+    check("multiple QR pages", props["resultPages"] >= 2, props)
+    export_qr()
+
+
+def recordpartial():
+    arm(120)
+    advance(2200)
+    for timer in timers.values():
+        if timer[0] == 20: timer[1] = now + 3300
+    advance(6000)
+    Car.unplug(); advance(1500)
+    check("early unplug saves partial result with a gap",
+          now_is("testState", "resultPartial", "resultGaps", "testError") == (0, 1, 1, 0), props)
+    export_qr()
+
+
+def recordrecover():
+    import zlib
+    block = bytearray(32 + 121 * 32 * 4)
+    struct.pack_into("<8I", block, 0, 0x32315043, 1, 60, 0, 1, 29, 35, 36)
+    struct.pack_into("<I", block, 32, 1000)
+    for col in (6, 18, 31): struct.pack_into("<I", block, 32 + col * 4, 30)
+    put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
+    put(HOME + "data\\fps-0.bin", block + bytes(4))
+    start(); place(4); advance(1000)
+    check("previous valid result survives a damaged slot",
+          now_is("resultSamples", "resultAvg10", "resultP99", "resultPartial") == (1, 300, 36, 1), props)
+    export_qr()
+
+
+def recorderror():
+    arm(30); advance(2300); Car.unplug(); advance(1500)
+    check("report a failed save and keep RAM result", props["testError"] == 1 and props["resultSamples"] > 0, props)
+    press(5, 1); advance(1200)
+    check("do not present a stale QR on I/O failure", now_is("qrReady", "testError", "testState") == (0, 2, 0), props)
 
 
 def texturefallback():

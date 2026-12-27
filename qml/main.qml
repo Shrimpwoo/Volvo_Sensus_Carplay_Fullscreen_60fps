@@ -53,6 +53,27 @@ Item {
     property int beatMaxMs: -1
     property int cpuMs: -1
     property int wallMs: -1
+    // Test state and the latest completed result belong to the shell.
+    property int testState: 0                   // idle, armed, recording, saving, preparing QR, loading
+    property int testDuration: 0
+    property int testRemaining: 0
+    property int testHidden: 0
+    property int resultMs: 0
+    property int resultSamples: 0
+    property int resultAvg10: -1
+    property int resultMin: -1
+    property int resultMax: -1
+    property int resultP95: -1
+    property int resultP99: -1
+    property int resultLowMs: 0
+    property int resultHighMs: 0
+    property int resultGaps: 0
+    property int resultPages: 0
+    property int resultPartial: 0
+    property int qrReady: 0
+    property int testError: 0
+    onQrReadyChanged: if (qrReady === 0) tests.cleared = true
+    onCanRestoreChanged: if (!canRestore) tests.close()
     signal fullScreenAsked()
     signal command(int what, int value)           // 1: the full size, from the iPhone's next connection on; 2: show CarPlay, 0 ends it; 3: a finger comes down on it
     property bool large: size === 1 || size === 2 // what is wanted
@@ -64,6 +85,7 @@ Item {
     property bool fresh: true                     // not in full view since the app was opened
     property bool opening: false                  // just opened: goes to full view as soon as an iPhone is there
     onLayoutStateChanged: {
+        if (layoutState !== 4) tests.close()
         if (layoutState === 2) { fresh = true; opening = false }
         else if (layoutState === 3) { if (fresh && !opening) { opening = true; patience.restart(); if (car === 2) goFull.restart() } }
         else if (layoutState === 4) { fresh = false; opening = false }
@@ -90,6 +112,7 @@ Item {
             if (canRestore && checkingSize) return "Checking full screen…"
             if (canRestore && restoreStatus === 3 && size === 2) return "Full screen ready. Connect the iPhone."
             if (canRestore && restoreStatus < 0) return "Full screen not confirmed. Try again."
+            if (canRestore && testState === 1) return testDuration + " s test armed. Connect the iPhone."
             return "Connect the iPhone."
         }
         if (live === -1) return "The car's CarPlay picture was not found."
@@ -113,14 +136,16 @@ Item {
                                && width === 748 && height === 856
                                && plane.pictureWidth === width && plane.pictureHeight === height
         color: covered ? "transparent" : T.surface
+        property int freeHeight: height + y - plane.freeY
+        property int keyHeight: freeHeight < 375 ? 60 : 84
 
         Column {
-            visible: !plane.showing
+            visible: !plane.showing && !tests.visible
             anchors.centerIn: parent; anchors.verticalCenterOffset: (plane.freeY - plane.safeY) / 2
             width: parent.width - 72
-            spacing: diagnostics.visible ? 12 : 32
+            spacing: plane.canRestore ? 10 : 32
             Image {
-                visible: !diagnostics.visible || plane.safeY + plane.safeHeight - plane.freeY >= 430
+                visible: !plane.canRestore || box.freeHeight >= 490
                 anchors.horizontalCenter: parent.horizontalCenter; width: 64; height: 64
                 source: "phone.png"; opacity: plane.car === 2 ? 1 : 0.5
             }
@@ -141,7 +166,7 @@ Item {
                 visible: plane.canRestore
                 enabled: !plane.checkingSize
                 opacity: enabled ? 1 : 0.55
-                width: parent.width; height: 90
+                width: parent.width; height: box.keyHeight
                 label: "Restore Full Screen"
                 onTapped: {
                     if (!plane.canRestore || plane.checkingSize) return
@@ -151,9 +176,8 @@ Item {
             }
             Column {
                 id: diagnostics
-                visible: plane.shown && plane.car === 1 && plane.large && plane.videoFps >= -1
-                         && plane.safeY + plane.safeHeight - plane.freeY >= 300
-                width: parent.width; spacing: 12
+                visible: plane.canRestore && plane.large && plane.videoFps >= -1 && box.freeHeight >= 300
+                width: parent.width; spacing: 8
                 Text {
                     objectName: "selectedView"
                     anchors.horizontalCenter: parent.horizontalCenter
@@ -162,9 +186,223 @@ Item {
                 }
                 Key {
                     objectName: "timingToggle"
-                    width: parent.width; height: 90
+                    width: parent.width; height: box.keyHeight
                     label: ["Show timings (ms)", "Show copy & upload", "Show load", "Show frame rates"][plane.diagnosticMode]
                     onTapped: plane.diagnosticMode = (plane.diagnosticMode + 1) % 4
+                }
+            }
+            Key {
+                objectName: "fpsTest"
+                visible: plane.canRestore && box.freeHeight >= 300
+                width: parent.width; height: box.keyHeight
+                label: "FPS test"
+                onTapped: {
+                    if (!plane.canRestore) return
+                    tests.open = true
+                    if (!plane.full) plane.fullScreenAsked()
+                }
+            }
+        }
+
+        // The phone owns the entire touch area as soon as CarPlay opens.
+        // Leaving the test page never cancels an armed measurement.
+        Item {
+            id: tests
+            objectName: "testPanel"
+            width: 676; height: 820; anchors.centerIn: parent
+            visible: open && plane.canRestore && plane.full && box.width >= width && box.height >= height
+            property bool open: false
+            property int seconds: 60
+            property bool hideCounter: false
+            property int page: 0
+            property bool cleared: false
+            property bool armed: plane.testState === 1
+            property bool measured: plane.resultSamples > 0
+            property bool canArm: plane.testState === 0 && plane.videoFps >= -1 && plane.large && !plane.checkingSize && plane.testError !== 4
+            function close() { open = false; page = 0; cleared = false }
+            function requestPage(number) {
+                if (!visible || plane.testState !== 0 || number < 1 || number > plane.resultPages) return
+                cleared = false
+                page = number
+                cleared = plane.qrReady !== number
+                plane.command(5, number)
+            }
+            function time(ms) { return (ms / 1000).toFixed(1) + " s" }
+            function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
+            Text {
+                anchors.verticalCenter: back.verticalCenter
+                text: tests.page ? "Test results" : "FPS test"
+                color: T.text; font.pixelSize: 44; font.bold: true
+            }
+            Key {
+                id: back
+                objectName: "testBack"
+                anchors.right: parent.right; width: 156; height: 72
+                label: "Back"
+                onTapped: if (tests.page) tests.page = 0; else tests.close()
+            }
+            Item {
+                visible: !tests.page
+                anchors.fill: parent
+                Text {
+                    objectName: "testHint"
+                    y: 86; width: parent.width; wrapMode: Text.WordWrap
+                    color: tests.armed ? "#91efb3" : T.text2; font.pixelSize: 24
+                    text: {
+                        if (tests.armed) return "Ready for " + plane.testDuration + " s. Connect the iPhone to start."
+                        if (plane.testState === 2) return "Recording · " + plane.testRemaining + " s left"
+                        if (plane.testState === 3) return "Saving test results…"
+                        if (plane.testState === 4) return "Preparing QR code…"
+                        if (plane.testState === 5) return "Loading the last test…"
+                        if (plane.videoFps < -1 || plane.testError === 4) return "FPS testing is unavailable on this display."
+                        if (!plane.large || plane.checkingSize) return "Restore full screen before arming the test."
+                        return "Starts on the next full-screen CarPlay connection."
+                    }
+                }
+                Row {
+                    y: 146; spacing: 12
+                    Repeater {
+                        model: 3
+                        Rectangle {
+                            property int duration: [30, 60, 120][index]
+                            property bool chosen: duration === (tests.armed ? plane.testDuration : tests.seconds)
+                            objectName: "testDuration" + duration
+                            width: 217; height: 76; radius: 14
+                            color: pick.pressed ? T.primaryDown : chosen ? "#322959" : "#26262b"
+                            border.width: chosen ? 3 : 0; border.color: "#a998ff"
+                            Text { anchors.centerIn: parent; text: parent.duration + " s"; color: T.text; font.pixelSize: 32 }
+                            MouseArea { id: pick; anchors.fill: parent; enabled: tests.canArm; onClicked: tests.seconds = parent.duration }
+                        }
+                    }
+                }
+                Item {
+                    id: hide
+                    objectName: "testHide"
+                    y: 228; width: parent.width; height: 72
+                    property bool checked: tests.armed ? plane.testHidden !== 0 : tests.hideCounter
+                    Rectangle {
+                        x: 4; anchors.verticalCenter: parent.verticalCenter; width: 36; height: 36; radius: 8
+                        color: hide.checked ? T.primary : "transparent"
+                        border.width: 2; border.color: hide.checked ? T.primary : T.text2
+                        Rectangle { visible: hide.checked; x: 7; y: 19; width: 11; height: 4; rotation: 45; color: T.text }
+                        Rectangle { visible: hide.checked; x: 12; y: 16; width: 18; height: 4; rotation: -45; color: T.text }
+                    }
+                    Text { x: 57; anchors.verticalCenter: parent.verticalCenter; text: "Hide FPS counter during the test"; font.pixelSize: 27; color: T.text }
+                    MouseArea { anchors.fill: parent; enabled: tests.canArm; onClicked: tests.hideCounter = !tests.hideCounter }
+                }
+                Key {
+                    objectName: "testArm"
+                    y: 305; width: parent.width; height: 84
+                    enabled: tests.armed || tests.canArm
+                    opacity: enabled ? 1 : 0.45
+                    label: tests.armed ? "Cancel test" : "Arm " + tests.seconds + " s test"
+                    onTapped: {
+                        if (!tests.visible) return
+                        if (tests.armed) plane.command(4, 0)
+                        else if (tests.canArm) plane.command(4, tests.hideCounter ? -tests.seconds : tests.seconds)
+                    }
+                }
+
+                Rectangle { y: 418; width: parent.width; height: 1; color: "#39393e" }
+                Text {
+                    objectName: "resultTitle"
+                    y: 438; color: T.text; font.pixelSize: 30; font.bold: true
+                    text: plane.resultPartial ? "Last test · Partial" : "Last test"
+                }
+                Text {
+                    objectName: "resultSpan"
+                    anchors.right: parent.right; y: 444; font.pixelSize: 22; color: T.text2
+                    text: tests.measured ? tests.time(plane.resultMs) + " · " + plane.resultSamples + " samples · " + plane.resultGaps + " gaps" : ""
+                }
+                Rectangle {
+                    y: 490; width: parent.width; height: 100; radius: 14; color: "#222227"
+                    Repeater {
+                        model: 3
+                        Item {
+                            x: index * 225; width: 225; height: 100
+                            Text {
+                                y: 9; anchors.horizontalCenter: parent.horizontalCenter
+                                text: ["Average FPS", "Minimum FPS", "Maximum FPS"][index]
+                                font.pixelSize: 21; color: T.text2
+                            }
+                            Text {
+                                objectName: "resultValue" + index
+                                y: 38; anchors.horizontalCenter: parent.horizontalCenter
+                                property int value: index === 0 ? plane.resultAvg10 : index === 1 ? plane.resultMin : plane.resultMax
+                                text: !tests.measured || value < 0 ? "--" : index === 0 ? (value / 10).toFixed(1) : String(value)
+                                color: index === 0 ? "#91efb3" : T.text; font.pixelSize: 40; font.bold: true
+                            }
+                        }
+                    }
+                }
+                Text {
+                    objectName: "resultIntervals"
+                    y: 602; color: T.text; font.pixelSize: 23
+                    text: tests.measured ? "Frame interval     P95  " + tests.interval(plane.resultP95) + "      P99  " + tests.interval(plane.resultP99)
+                                         : "Disconnect after a test to view the results here."
+                }
+                Text {
+                    objectName: "resultTimes"
+                    y: 639; color: T.text; font.pixelSize: 23
+                    text: tests.measured ? "Below 20 FPS   " + tests.time(plane.resultLowMs) + "       30+ FPS   " + tests.time(plane.resultHighMs) : ""
+                }
+                Text {
+                    objectName: "testWarning"
+                    y: 686; color: "#ffbe55"; font.pixelSize: 22
+                    text: ["", "Save failed. Results are in memory only.", "QR code unavailable. Try again.",
+                           "No valid samples were recorded.", "FPS testing is unavailable."][plane.testError] || ""
+                }
+                Key {
+                    objectName: "testQr"
+                    y: 736; width: parent.width; height: 84
+                    enabled: plane.resultPages > 0 && plane.testState === 0
+                    opacity: enabled ? 1 : 0.45
+                    label: "Show QR code"
+                    onTapped: tests.requestPage(1)
+                }
+            }
+            Item {
+                visible: tests.page > 0
+                anchors.fill: parent
+                Image {
+                    id: code
+                    objectName: "qrImage"
+                    x: 59; y: 105; width: 558; height: 558
+                    smooth: false; cache: false
+                    // The same PNG is replaced for every page. Clear the old
+                    // source until this request is acknowledged by the shell.
+                    source: visible && tests.cleared && plane.testState === 0 && plane.qrReady === tests.page
+                            && plane.testError !== 2 ? "../../data/fps-qr.png" : ""
+                }
+                Text {
+                    objectName: "qrStatus"
+                    anchors.centerIn: code; visible: code.status !== Image.Ready
+                    text: (plane.testError === 2 && plane.testState !== 4) || code.status === Image.Error
+                          ? "QR unavailable. Go back and try again." : "Preparing QR code…"
+                    color: T.text2; font.pixelSize: 28
+                }
+                Text {
+                    y: 685; anchors.horizontalCenter: parent.horizontalCenter; color: T.text2; font.pixelSize: 24
+                    text: plane.resultPages > 1 ? "Scan all pages in order." : "Scan with your phone."
+                }
+                Key {
+                    objectName: "qrPrev"
+                    y: 736; width: 196; height: 84
+                    enabled: plane.testState === 0 && tests.page > 1
+                    opacity: enabled ? 1 : 0.45
+                    label: "Prev"; onTapped: tests.requestPage(tests.page - 1)
+                }
+                Text {
+                    objectName: "qrPage"
+                    y: 757; anchors.horizontalCenter: parent.horizontalCenter; color: T.text; font.pixelSize: 30
+                    text: "Page " + tests.page + " of " + plane.resultPages
+                }
+                Key {
+                    objectName: "qrNext"
+                    anchors.right: parent.right; y: 736; width: 196; height: 84
+                    enabled: plane.testState === 0 && tests.page < plane.resultPages
+                    opacity: enabled ? 1 : 0.45
+                    label: "Next"; onTapped: tests.requestPage(tests.page + 1)
                 }
             }
         }
@@ -181,7 +419,7 @@ Item {
         // stays on top so that even a tap on the digits reaches CarPlay.
         Rectangle {
             objectName: "fpsBadge"
-            visible: box.covered && plane.videoFps >= -1
+            visible: box.covered && plane.videoFps >= -1 && !plane.testHidden
             anchors.top: parent.top; anchors.right: parent.right
             width: 288; height: 48
             color: "#0c1411"

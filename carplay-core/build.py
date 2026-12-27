@@ -81,6 +81,7 @@ def package(app, conf, out):
     licenses = os.path.join(pkg, "licenses")
     os.makedirs(licenses)
     for source, name in ((os.path.join(HERE, "LICENSE"), "GPL-2.0.txt"), (os.path.join(SDK, "LICENSE"), "openihu.txt"), (os.path.join(HERE, "NOTICE.txt"), "carplay-core.txt"),
+                         (os.path.join(CORE, "qrcodegen", "LICENSE.txt"), "qrcodegen.txt"),
                          (os.path.join(app, "NOTICE.txt"), "NOTICE.txt")):
         if os.path.exists(source): shutil.copy(source, os.path.join(licenses, name))
     manifest.write_manifest(conf, os.path.join(pkg, "ManifestFile.ini"))

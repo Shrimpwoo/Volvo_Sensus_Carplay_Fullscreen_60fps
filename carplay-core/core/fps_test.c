@@ -1,0 +1,279 @@
+/* All sampling is on the GUI thread using the existing HUD window.
+ * The worker owns the frozen record, disk I/O, compression and QR generation.
+ * A single outstanding job, released/acquired through job, transfers ownership.
+ * No telemetry is sent over a network. */
+#include "internal.h"
+#include "fps_test.h"
+#include "test_qr.h"
+
+enum { ROWS = 121, FIELDS = 32, CHUNK = 370, MAGIC = 0x32315043u };
+typedef struct {
+  u32 magic, sequence, seconds, hidden, n, intervals;
+  int p95, p99;
+  int row[ROWS][FIELDS];
+  u32 checksum;
+} recording;
+
+static fps_view ui, result;
+static recording session, saved;
+static u32 job, sequence;
+static int requested_page, disk_error;
+static HANDLE trigger;
+static u8 wire[20 + ROWS * (4 + FIELDS * 4)];
+static u32 length, packet_id;
+
+static u32 crc32_data(const void *p, u32 n)
+{
+  const u8 *b = p;
+  u32 value = ~0u;
+  while (n--) {
+    value ^= *b++;
+    for (int j = 0; j < 8; ++j) value = (value >> 1) ^ ((value & 1) ? 0xedb88320u : 0);
+  }
+  return ~value;
+}
+
+static void path_for(wchar_t *path, const wchar_t *name)
+{
+  wsprintfW(path, L"%s%s", core->data, name);
+}
+
+static int write_file(const wchar_t *name, const void *bytes, u32 n)
+{
+  wchar_t path[340];
+  path_for(path, name);
+  HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  if (f == INVALID_HANDLE_VALUE) return 0;
+  DWORD done = 0;
+  int ok = WriteFile(f, bytes, n, &done, 0) && done == n && FlushFileBuffers(f);
+  CloseHandle(f);
+  if (!ok) DeleteFileW(path);
+  return ok;
+}
+
+static int duration_ok(int sec) { return sec == 30 || sec == 60 || sec == 120; }
+static const wchar_t *slot_name(u32 seq) { return seq & 1 ? L"fps-1.bin" : L"fps-0.bin"; }
+
+/* Never overwrite the latest successful save before the replacement is complete. */
+static void read_slot(u32 index)
+{
+  wchar_t path[340];
+  path_for(path, slot_name(index));
+  HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD done = 0;
+  int ok = GetFileSize(f, 0) == sizeof session && ReadFile(f, &session, sizeof session, &done, 0);
+  CloseHandle(f);
+  if (!ok || done != sizeof session || session.magic != MAGIC || !session.n || session.n > ROWS ||
+      !duration_ok(session.seconds) || session.hidden > 1 || (session.sequence & 1) != index ||
+      session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
+      session.checksum != crc32_data(&session, sizeof session - 4)) return;
+  for (u32 i = 0; i < session.n; ++i) {
+    int *v = session.row[i];
+    if (v[0] < 1 || v[0] > 3600000 || v[31] > 1000 || (v[0] > 2500) != (v[6] == -1)) return;
+    for (int j = 1; j < FIELDS; ++j)
+      if (v[j] < -1 || v[j] > 1000000) return;
+  }
+  saved = session;
+  sequence = saved.sequence;
+}
+
+static void put16(u32 n) { wire[length++] = (u8)n; wire[length++] = (u8)(n >> 8); }
+static void put32(u32 n) { put16(n); put16(n >> 16); }
+
+/* CP12 v1. Each row stores a 32-bit change mask followed by signed deltas
+ * (zig-zag unsigned LEB128). Every field fits in four bytes even at its cap.
+ * Missing values are -1. All durations here are relative milliseconds. */
+static void describe(void)
+{
+  memset(&result, 0, sizeof result);
+  length = 0;
+  if (!saved.n) return;
+  result.samples = saved.n;
+  result.p95 = saved.p95;
+  result.p99 = saved.p99;
+  result.low = -1;
+  result.high = -1;
+  u32 ms = 0, swaps = 0;
+  put32(MAGIC);
+  wire[length++] = 1;
+  wire[length++] = 0;
+  wire[length++] = (u8)saved.seconds;
+  wire[length++] = (u8)saved.n;
+  put32(saved.intervals);
+  put16(saved.p95);
+  put16(saved.p99);
+  put32(saved.sequence);
+  int last[FIELDS] = {0};
+  for (u32 i = 0; i < saved.n; ++i) {
+    const int *v = saved.row[i];
+    int span = v[0], fps = v[6];
+    result.elapsed += span;
+    if (fps < 0) ++result.gaps;
+    else {
+      ms += span;
+      swaps += v[31];
+      if (result.low < 0 || fps < result.low) result.low = fps;
+      if (fps > result.high) result.high = fps;
+      if (fps < 20) result.low_ms += span;
+      if (fps >= 30) result.high_ms += span;
+    }
+    u32 mask = 0;
+    for (int j = 0; j < FIELDS; ++j) if (v[j] != last[j]) mask |= 1u << j;
+    put32(mask);
+    for (int j = 0; j < FIELDS; ++j) if (mask & (1u << j)) {
+      int d = v[j] - last[j];
+      last[j] = v[j];
+      u32 z = (u32)(d < 0 ? -2 * d - 1 : 2 * d);
+      while (z >= 128) { wire[length++] = (u8)(z | 128); z >>= 7; }
+      wire[length++] = (u8)z;
+    }
+  }
+  result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
+  result.partial = (u32)result.elapsed < saved.seconds * 1000;
+  wire[5] = (u8)(result.partial | (saved.hidden << 1));
+  result.pages = (length + CHUNK - 1) / CHUNK;
+  packet_id = crc32_data(wire, length);
+}
+
+static int export_page(int page)
+{
+  static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  char text[625];
+  if (page < 1 || page > result.pages) return 0;
+  u32 first = (page - 1) * CHUNK, end = first + CHUNK;
+  if (end > length) end = length;
+  int n = fmt(text, sizeof text, "CP12:%08x:%02d:%02d:", packet_id, page, result.pages);
+  for (int i = 5; i < 13; ++i)
+    if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
+  u32 acc = 0;
+  int bits = 0;
+  for (u32 i = first; i < end; ++i) {
+    acc = (acc << 8) | wire[i];
+    bits += 8;
+    while (bits >= 5) { bits -= 5; text[n++] = alphabet[(acc >> bits) & 31]; }
+  }
+  if (bits) text[n++] = alphabet[(acc << (5 - bits)) & 31];
+  text[n] = 0;
+  const unsigned char *png = 0;
+  int size = test_qr_png(text, &png);
+  return size > 0 && png && write_file(L"fps-qr.png", png, (u32)size);
+}
+
+static DWORD worker(void *unused)
+{
+  (void)unused;
+  touch_stack(12);
+  for (;;) {
+    WaitForSingleObject(trigger, 0xffffffffu);
+    u32 task = __atomic_load_n(&job, __ATOMIC_ACQUIRE);
+    if (task == FPS_LOAD) {
+      read_slot(0);
+      read_slot(1);
+      describe();
+    } else if (task == FPS_SAVE) {
+      session.sequence = sequence + 1;
+      session.checksum = crc32_data(&session, sizeof session - 4);
+      saved = session;
+      disk_error = !write_file(slot_name(session.sequence), &session, sizeof session);
+      if (!disk_error) sequence = session.sequence;
+      describe();
+    } else if (task == FPS_QR) {
+      result.ready = export_page(requested_page) ? requested_page : 0;
+    }
+    __atomic_store_n(&job, 0u, __ATOMIC_RELEASE);
+  }
+  return 0;
+}
+
+static void launch(int state)
+{
+  ui.ready = 0;
+  ui.state = state;
+  __atomic_store_n(&job, (u32)state, __ATOMIC_RELEASE);
+  SetEvent(trigger);
+}
+
+void fps_init(void)
+{
+  trigger = CreateEventW(0, 0, 0, 0);
+  if (!trigger || !thread_start("fps-export", worker, 0, 128 * 1024, 252)) {
+    trigger = 0;
+    ui.error = 4;
+    return;
+  }
+  launch(FPS_LOAD);
+}
+
+const fps_view *fps_status(void) { return &ui; }
+
+int fps_poll(void)
+{
+  if (ui.state < FPS_SAVE || __atomic_load_n(&job, __ATOMIC_ACQUIRE)) return 0;
+  int failed = ui.state == FPS_QR && !result.ready;
+  ui = result;
+  ui.error = failed ? 2 : disk_error;
+  return 1;
+}
+
+void fps_command(int command, int value, int available)
+{
+  if (command == 4 && !value && ui.state == FPS_ARMED) {
+    ui.state = ui.hidden = ui.remaining = ui.duration = 0;
+    return;
+  }
+  if (ui.state != FPS_IDLE) return;
+  ui.ready = 0;
+  if (command == 5 && value > 0 && value <= ui.pages && trigger) {
+    requested_page = value;
+    launch(FPS_QR);
+  } else if (command == 4 && (duration_ok(value) || value == -30 || value == -60 || value == -120)) {
+    if (!available || !trigger) { ui.error = 4; return; }
+    ui.error = disk_error;
+    ui.hidden = value < 0;
+    ui.duration = ui.remaining = ui.hidden ? -value : value;
+    ui.state = FPS_ARMED;
+  }
+}
+
+static int elapsed;
+void fps_begin(void)
+{
+  if (ui.state != FPS_ARMED) return;
+  memset(&session, 0, sizeof session);
+  session.magic = MAGIC;
+  session.seconds = ui.duration;
+  session.hidden = ui.hidden;
+  elapsed = 0;
+  screen_fps_gaps(1, 0, 0, 0);
+  ui.state = FPS_ACTIVE;
+}
+
+void fps_capture(const int values[32])
+{
+  if (ui.state != FPS_ACTIVE || values[0] <= 0 || session.n >= ROWS) return;
+  int *v = session.row[session.n++];
+  v[0] = values[0] > 3600000 ? 3600000 : values[0];
+  for (int i = 1; i < FIELDS; ++i) {
+    int x = values[i];
+    v[i] = v[0] > 2500 || x < 0 ? -1 : x > 1000000 ? 1000000 : x;
+  }
+  if (v[31] > 1000) v[31] = 1000;
+  elapsed += v[0];
+  int remaining = ui.duration * 1000 - elapsed;
+  ui.remaining = remaining > 0 ? (remaining + 999) / 1000 : 0;
+  if (!ui.remaining || session.n == ROWS) fps_finish();
+}
+
+void fps_finish(void)
+{
+  if (ui.state != FPS_ACTIVE) return;
+  screen_fps_gaps(0, &session.intervals, &session.p95, &session.p99);
+  ui.hidden = ui.remaining = 0;
+  if (!session.n) {
+    ui.state = FPS_IDLE;
+    ui.error = 3;
+    return;
+  }
+  launch(FPS_SAVE);
+}

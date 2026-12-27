@@ -12,8 +12,9 @@ import traceback
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_QUICK_BACKEND", "software")
 from PySide6.QtCore import QPoint, Qt, QUrl, qInstallMessageHandler  # noqa: E402
-from PySide6.QtGui import QGuiApplication  # noqa: E402
-from PySide6.QtQuick import QQuickItem, QQuickView  # noqa: E402
+from PySide6.QtGui import QColor, QGuiApplication, QImage  # noqa: E402
+from PySide6.QtQml import QQmlAbstractUrlInterceptor  # noqa: E402
+from PySide6.QtQuick import QQuickImageProvider, QQuickItem, QQuickView  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,6 +28,29 @@ def broken(*what):                                             # else Qt keeps t
 
 
 sys.excepthook = broken
+
+
+class TestImageUrl(QQmlAbstractUrlInterceptor):
+    """Exercise the real relative path without accessing or replacing a user's saved QR."""
+    requested = []
+
+    def intercept(self, url, kind):
+        if url.fileName() == "fps-qr.png":
+            self.requested.append(os.path.normcase(os.path.abspath(url.toLocalFile())))
+            return QUrl("image://testresult/page")
+        return url
+
+
+class TestImage(QQuickImageProvider):
+    """Different pixels for each read of the same URL detect stale image reuse."""
+    reads = 0
+
+    def requestImage(self, name, size, requestedSize):
+        self.reads += 1
+        image = QImage(558, 558, QImage.Format_RGB32)
+        image.fill(QColor("#ffffff"))
+        image.setPixelColor(279, 279, QColor(self.reads, 0, 0))
+        return image
 
 
 def check(what, ok, seen=""):
@@ -43,6 +67,9 @@ view.resize(768, 1024)
 view.setSource(QUrl.fromLocalFile(os.path.join(PKG, "qml", "main.qml")))
 view.show()
 root = view.rootObject()
+image_url, images = TestImageUrl(), TestImage(QQuickImageProvider.Image)
+view.engine().addUrlInterceptor(image_url)
+view.engine().addImageProvider("testresult", images)
 
 
 def part(name, among=None):
@@ -307,7 +334,119 @@ tell(restoreStatus=3); look("full screen restored"); check("restoration keeps th
 did("no automatic follow-up request")
 for car, why in ((-1, "out of reach"), (-2, "another CarPlay program"), (-3, "Another CarPlay app"), (0, "Looking for")):
     tell(car=car); look("car %d" % car); check(why, why in says() and not button() and not restore.isVisible(), (says(), button()))
-place(3); look("tile, Lysview"); 
+place(3); look("tile, Lysview")
+entry, panel = part("fpsTest"), part("testPanel")
+arm, hide = part("testArm"), part("testHide")
+code, qr = part("qrImage"), part("testQr")
+check("the FPS test stays out of an unavailable session", not entry.isVisible() and not panel.isVisible())
+tell(car=1, live=0, size=2, restoreStatus=0, videoFps=-1, freeY=596)
+wait(1600); commands.clear(); full.clear()
+look("short test tile")
+for item in (entry, restore, selected, mode, part("says")):
+    area = item.mapRectToScene(item.boundingRect())
+    check("the short tile keeps " + item.objectName() + " clear of the header",
+          item.isVisible() and area.top() >= 596 and area.bottom() <= 896, area)
+tell(freeY=597)
+check("a smaller tile retains restoration without squeezing in extra controls",
+      not entry.isVisible() and not mode.isVisible() and restore.isVisible())
+place(3); tap("fpsTest")
+asked("the tile requests the full view for test setup", 1)
+check("no setup panel in the tile", not panel.isVisible())
+place(4); look("FPS test")
+check("entry opens the full test screen without starting a test",
+      panel.isVisible() and not entry.isVisible() and arm.property("label") == "Arm 60 s test" and not qr.isEnabled())
+check("an empty result has no synthetic FPS", all(part("resultValue%d" % i).property("text") == "--" for i in range(3)))
+did("opening setup never starts recording")
+tap("testBack")
+check("back restores the existing controls", entry.isVisible() and restore.isVisible() and mode.isVisible())
+tap("fpsTest"); asked("a full screen needs no layout request", 0)
+for seconds in (30, 60, 120):
+    tap("testDuration%d" % seconds)
+    check("selected duration %d s" % seconds, arm.property("label") == "Arm %d s test" % seconds)
+    tap("testArm"); did("arm for %d seconds with HUD visible" % seconds, (4, seconds))
+    tell(testState=1, testDuration=seconds)
+    check("the pending test can be cancelled", arm.property("label") == "Cancel test" and str(seconds) in part("testHint").property("text"))
+    tap("testHide"); check("the armed choice cannot change", not hide.property("checked"))
+    tap("testArm"); did("cancel once while waiting", (4, 0))
+    tell(testState=0)
+tell(size=0); check("restore full size before arming", not arm.isEnabled())
+tell(size=2, videoFps=-2); check("no arm without fresh swap support", not arm.isEnabled())
+tell(videoFps=-1, testError=4); check("unsupported tests cannot be armed", not arm.isEnabled())
+tell(testError=0)
+tap("testHide"); check("the checkbox selects a counter-free test", hide.property("checked"))
+tap("testArm"); did("the hidden HUD is encoded by a negative duration", (4, -120))
+tell(testState=1, testDuration=120, testHidden=1); look("test armed")
+tap("testBack"); check("armed status survives closing setup", "120 s" in says())
+tap("fpsTest"); did("navigation never cancels an armed test")
+tell(car=2); check("connecting closes setup immediately", not panel.isVisible() and not entry.isVisible())
+wait(600); did("normal playback still starts on connection", (2, 1))
+tell(live=2, pictureWidth=748, pictureHeight=856, videoFps=36, testState=2, testRemaining=90)
+check("recording can leave the full video unobstructed", not badge.isVisible() and not panel.isVisible())
+tap("fpsBadge"); did("a hidden counter does not block CarPlay touch", (3, 1))
+tell(testState=3, testHidden=0)
+check("the HUD is restored when recording ends", badge.isVisible() and not panel.isVisible())
+tell(live=0, car=1, pictureWidth=0, pictureHeight=0, videoFps=-1)
+check("disconnecting never opens results automatically", not panel.isVisible() and entry.isVisible())
+tap("fpsTest")
+for state, status in ((3, "Saving"), (5, "Loading"), (2, "90 s")):
+    tell(testState=state)
+    check("busy state " + status, status in part("testHint").property("text") and not arm.isEnabled() and not qr.isEnabled())
+tell(testState=0, resultMs=27500, resultSamples=27, resultAvg10=237, resultMin=8, resultMax=44,
+     resultP95=78, resultP99=-1, resultLowMs=2300, resultHighMs=5100, resultGaps=2, resultPages=3, resultPartial=1)
+look("partial test")
+check("summary distinguishes a partial result and counts invalid windows",
+      "Partial" in part("resultTitle").property("text") and part("resultSpan").property("text") == "27.5 s · 27 samples · 2 gaps")
+check("summary shows actual FPS with tenths on the mean",
+      [part("resultValue%d" % i).property("text") for i in range(3)] == ["23.7", "8", "44"])
+check("unavailable percentiles and threshold durations are distinct",
+      "78 ms" in part("resultIntervals").property("text") and "--" in part("resultIntervals").property("text")
+      and all(value in part("resultTimes").property("text") for value in ("2.3 s", "5.1 s")))
+for error, hint in ((1, "memory"), (2, "QR"), (3, "No valid")):
+    tell(testError=error)
+    check("explains " + hint, hint in part("testWarning").property("text"))
+tell(testError=1, resultMs=120000, resultSamples=120, resultPartial=0, resultP99=135)
+look("saved in memory")
+check("no automatic QR access", qr.isEnabled() and not images.reads and not image_url.requested)
+did("displaying statistics sends no commands")
+
+
+def check_qr(button_name, number):
+    before = images.reads
+    tap(button_name); did("request page %d only on tap" % number, (5, number))
+    check("the old code disappears immediately", code.property("source").isEmpty() and images.reads == before)
+    tell(qrReady=0, testState=4)
+    check("generation never displays a stale code", code.property("source").isEmpty() and not part("qrNext").isEnabled())
+    tell(qrReady=number); check("wait for generation to finish", images.reads == before)
+    tell(testState=0)
+    check("the QR uses the saved result path", image_url.requested and
+          image_url.requested[-1] == os.path.normcase(os.path.abspath(os.path.join(PKG, "..", "data", "fps-qr.png"))), image_url.requested)
+    check("one uncached native-sized image with no smoothing",
+          code.isVisible() and code.width() == code.height() == 558 and not code.property("smooth") and not code.property("cache")
+          and images.reads == before + 1 and not part("qrStatus").isVisible(), images.reads)
+    center = code.mapToScene(QPoint(279, 279)).toPoint()
+    check("the rendered page has fresh pixels", view.grabWindow().pixelColor(center).red() == before + 1)
+    check("bounded navigation for page %d" % number, part("qrPage").property("text") == "Page %d of 3" % number
+          and part("qrPrev").isEnabled() == (number > 1) and part("qrNext").isEnabled() == (number < 3))
+
+
+check_qr("testQr", 1)
+tap("testBack"); check("leaving QR clears the image", code.property("source").isEmpty())
+check_qr("testQr", 1)                          # same page and fixed path, new read required
+check_qr("qrNext", 2); check_qr("qrNext", 3); check_qr("qrPrev", 2)
+tap("qrPrev"); did("one more page requested", (5, 1))
+tell(testState=4, qrReady=0); tell(testState=0, testError=2)
+check("a failed page shows recovery guidance without the previous code",
+      code.property("source").isEmpty() and "try again" in part("qrStatus").property("text"))
+tap("testBack"); tell(testError=0)
+check_qr("testQr", 1)
+tell(car=2)
+check("connection also closes QR and releases its source", not panel.isVisible() and code.property("source").isEmpty())
+tell(live=2, pictureWidth=748, pictureHeight=856); wait(600)
+did("no test actions leak into playback")
+tell(car=1, live=0); tap("fpsTest"); place(3)
+check("home dismisses the menu", not panel.isVisible() and entry.isVisible())
+place(4); check("the menu stays closed when the layout returns", not panel.isVisible())
+view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)
 sys.exit(1 if failed else 0)

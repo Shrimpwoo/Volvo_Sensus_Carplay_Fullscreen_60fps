@@ -1,0 +1,748 @@
+/* egl_path.c - optional, render-thread-only NV12 imports for IHU 3.2.
+ * Adapted from nis057489/Sensus-CarPlay-Core@460f10a4a0f9149c384a7d5e0751bf88496d4f23
+ * core/{shared,display,screen}.c. GPL-2.0, see ../NOTICE.txt and ../LICENSE.
+ *
+ * Only the program address of a pixmap allocated to this app, or a live
+ * loan from this decoder, may back an image. No display layer, register,
+ * kernel memory mapping, or physical address is used here.
+ *
+ * The render thread is the single owner of all GL objects. A submitted loan
+ * survives until a fence reports GPU completion AND its texture and image
+ * have been detached. A timeout never completes a loan. Two extra references
+ * protect the currently displayed picture and its predecessor on repaints.
+ */
+#include "egl_path.h"
+#if S90_SHARED
+
+enum {
+  PIXMAP = 0x30b0, PRESERVED = 0x30d2, NONE = 0x3038, EGL_EXTENSIONS = 0x3055,
+  FENCE = 0x30f9, SIGNALED = 0x30f6, TIMEOUT = 0x30f5, GL_EXTENSIONS = 0x1f03,
+  TEXTURE0 = 0x84c0, TEX = 0x0de1, MAG = 0x2800, MIN = 0x2801, WRAP_S = 0x2802, WRAP_T = 0x2803,
+  NEAREST = 0x2600, CLAMP = 0x812f, VERTEX = 0x8b31, FRAGMENT = 0x8b30, COMPILED = 0x8b81,
+  LINKED = 0x8b82, FRAMEBUFFER = 0x8d40, PREV_FRAMEBUFFER = 0x8ca6, COLOR = 0x8ce0,
+  COMPLETE = 0x8cd5, RGBA = 0x1908, BYTE_TYPE = 0x1401, FLOAT_TYPE = 0x1406, STRIP = 5,
+  ARRAY_BUFFER = 0x8892, ATTRIB_BUFFER = 0x889f, ATTRIB_POINTER = 0x8645,
+  ATTRIB_SIZE = 0x8623, ATTRIB_STRIDE = 0x8624, ATTRIB_TYPE = 0x8625, ATTRIB_NORMALIZED = 0x886a,
+  PACK_ALIGNMENT = 0x0d05, SHARES = 4, LOANS = 3, STRIDE = 768, Y_ROWS = 896,
+  ALL_ROWS = Y_ROWS * 3 / 2, TEST_H = 16
+};
+
+/* Resolve optional functions separately from the 0.1.14 renderer. No float
+ * crosses the CE ABI by value. Keep the module handles for the program life. */
+#define GL_API(X) \
+  X(const char *,GetString,(u32)) X(u32,GetError,(void)) X(void,GetIntegerv,(u32,int *)) \
+  X(void,GetVertexAttribiv,(u32,u32,int *)) X(void,GetVertexAttribPointerv,(u32,u32,void **)) \
+  X(void,VertexAttribPointer,(u32,int,u32,u8,int,const void *)) X(void,BindBuffer,(u32,u32)) \
+  X(void,EnableVertexAttribArray,(u32)) X(void,DrawArrays,(u32,int,int)) X(void,Viewport,(int,int,int,int)) \
+  X(void,GenTextures,(int,u32 *)) X(void,BindTexture,(u32,u32)) X(void,ActiveTexture,(u32)) \
+  X(void,TexParameteri,(u32,u32,int)) X(void,DeleteTextures,(int,const u32 *)) \
+  X(void,TexImage2D,(u32,int,int,int,int,int,u32,u32,const void *)) \
+  X(void,GenFramebuffers,(int,u32 *)) X(void,DeleteFramebuffers,(int,const u32 *)) \
+  X(void,BindFramebuffer,(u32,u32)) X(void,FramebufferTexture2D,(u32,u32,u32,u32,int)) \
+  X(u32,CheckFramebufferStatus,(u32)) X(void,ReadPixels,(int,int,int,int,u32,u32,void *)) \
+  X(void,PixelStorei,(u32,int)) X(void,Flush,(void)) X(void,Finish,(void)) \
+  X(u32,CreateShader,(u32)) X(void,ShaderSource,(u32,int,const char *const *,const int *)) \
+  X(void,CompileShader,(u32)) X(void,GetShaderiv,(u32,u32,int *)) X(void,DeleteShader,(u32)) \
+  X(u32,CreateProgram,(void)) X(void,AttachShader,(u32,u32)) X(void,LinkProgram,(u32)) \
+  X(void,BindAttribLocation,(u32,u32,const char *)) X(void,GetProgramiv,(u32,u32,int *)) \
+  X(void,DeleteProgram,(u32)) X(void,UseProgram,(u32)) X(int,GetUniformLocation,(u32,const char *)) \
+  X(void,Uniform1i,(int,int)) X(void,Uniform2fv,(int,int,const float *))
+#define DECL(ret,name,args) static ret (*gl##name) args;
+GL_API(DECL)
+#undef DECL
+static struct {
+  void *(*display)(void), *(*context)(void), *(*find)(const char *);
+  const char *(*query)(void *, int);
+  void *(*make)(void *, void *, u32, void *, const int *);
+  u32 (*end)(void *,void *);
+  void (*target)(u32,void *);
+  void *(*fence)(void *,u32,const int *);
+  int (*poll)(void *,void *,int,u64);
+  u32 (*discard)(void *,void *);
+  void *(*allocate)(int,int,u32 *), *(*release)(void *);
+  DWORD (*region)(const void *,void *,DWORD);
+} api;
+
+static HANDLE gl_library;
+static int testing;
+static int libraries(void)
+{
+  static int tried;
+  if (tried) return tried > 0;
+  tried = -1;
+  HANDLE gl = LoadLibraryW(L"libGLESv2.dll"), e = LoadLibraryW(L"libEGL.dll");
+  HANDLE ce = LoadLibraryW(L"coredll.dll");
+  if (!gl || !e || !ce) return 0;
+  api.region = GetProcAddressW(ce,L"VirtualQuery");
+  if (!api.region) return 0;
+  gl_library = gl;
+#define RESOLVE(ret,name,args) if (!(gl##name = GetProcAddressW(gl,L"gl" L## #name))) return 0;
+  GL_API(RESOLVE)
+#undef RESOLVE
+  api.display = GetProcAddressW(e, L"eglGetCurrentDisplay");
+  api.context = GetProcAddressW(e, L"eglGetCurrentContext");
+  api.query = GetProcAddressW(e, L"eglQueryString");
+  api.find = GetProcAddressW(e, L"eglGetProcAddress");
+  if (!api.display || !api.context || !api.query || !api.find) return 0;
+  return tried = 1;
+}
+
+static int has(const char *s, const char *extension)
+{
+  size_t n = strlen(extension);
+  while (s && *s) {
+    while (*s == ' ') ++s;
+    const char *begin = s;
+    while (*s && *s != ' ') ++s;
+    if ((size_t)(s - begin) == n && !memcmp(begin, extension, n)) return 1;
+  }
+  return 0;
+}
+
+static int extensions(void *display)
+{
+  const char *gl = glGetString(GL_EXTENSIONS), *e = api.query(display, EGL_EXTENSIONS);
+  if (!has(gl,"GL_OES_EGL_image") || !has(e,"EGL_KHR_fence_sync") ||
+      !(has(e,"EGL_KHR_image") || (has(e,"EGL_KHR_image_base") && has(e,"EGL_KHR_image_pixmap")))) return 0;
+  api.make = api.find("eglCreateImageKHR");
+  api.end = api.find("eglDestroyImageKHR");
+  api.fence = api.find("eglCreateSyncKHR");
+  api.poll = api.find("eglClientWaitSyncKHR");
+  api.discard = api.find("eglDestroySyncKHR");
+  api.target = api.find("glEGLImageTargetTexture2DOES");
+  if (!api.target) api.target = GetProcAddressW(gl_library, L"glEGLImageTargetTexture2DOES");
+  if (!api.make || !api.end || !api.fence || !api.poll || !api.discard || !api.target) return 0;
+  if (!api.allocate) {
+    HANDLE g = LoadLibraryW(L"GraphicsLib.dll");
+    if (!g) return 0;
+    api.allocate = GetProcAddressW(g, L"NGFX_CreatePixmapSurface");
+    api.release = GetProcAddressW(g, L"NGFX_DeletePixmapSurface");
+  }
+  return api.allocate && api.release;
+}
+
+/* screen_draw restores the original array binding, attribute enable flag,
+ * GL program, viewport, texture units and tests after drawing the same HUD
+ * strips for all paths. Save the attribute's pointer and own binding too. */
+static struct { int valid, buffer, size, stride, type, normalized; void *pointer; } attrib;
+void egl_attrib_save(void)
+{
+  testing = 0;
+  attrib.valid = 0;
+  if (!libraries() || !api.context()) return;
+  glGetVertexAttribiv(0,ATTRIB_BUFFER,&attrib.buffer);
+  glGetVertexAttribiv(0,ATTRIB_SIZE,&attrib.size);
+  glGetVertexAttribiv(0,ATTRIB_STRIDE,&attrib.stride);
+  glGetVertexAttribiv(0,ATTRIB_TYPE,&attrib.type);
+  glGetVertexAttribiv(0,ATTRIB_NORMALIZED,&attrib.normalized);
+  glGetVertexAttribPointerv(0,ATTRIB_POINTER,&attrib.pointer);
+  attrib.valid = attrib.size >= 1 && attrib.size <= 4 && attrib.type && attrib.stride >= 0;
+}
+void egl_attrib_restore(void)
+{
+  if (!attrib.valid) return;
+  glBindBuffer(ARRAY_BUFFER,(u32)attrib.buffer);
+  glVertexAttribPointer(0,attrib.size,(u32)attrib.type,(u8)attrib.normalized,attrib.stride,attrib.pointer);
+  attrib.valid = 0;
+}
+
+/* Journal each kind of risky import separately. Only a failed trial or a
+ * second interrupted launch disables it persistently. A prior success never
+ * waives this context's pixel, sync, layout, and performance checks. */
+typedef struct {
+  const wchar_t *attempt, *once, *good, *bad;
+  int checked, active, denied, passed;
+} journal;
+static journal share = { L"s90-egl-share-try", L"s90-egl-share-twice", L"s90-egl-share-good", L"s90-egl-share-bad", 0,0,0,0 };
+static journal direct = { L"s90-egl-direct-try", L"s90-egl-direct-twice", L"s90-egl-direct-good", L"s90-egl-direct-bad", 0,0,0,0 };
+static int pending, can_direct;
+int egl_testing(void) { return testing; }
+int egl_pending(void) { return __atomic_load_n(&pending,__ATOMIC_ACQUIRE); }
+int egl_can_direct(void) { return __atomic_load_n(&can_direct,__ATOMIC_ACQUIRE); }
+static void allow_direct(int yes) { __atomic_store_n(&can_direct,yes,__ATOMIC_RELEASE); }
+
+static int mark(const wchar_t *name, int set)
+{
+  wchar_t path[340];
+  int i = 0;
+  if (!core || !core->data) return 0;
+  for (; core->data[i] && i < 300; ++i) path[i] = core->data[i];
+  if (i == 300) return 0;
+  for (; *name; ++name) path[i++] = *name;
+  path[i] = 0;
+  int exists = GetFileAttributesW(path) != ~0u;
+  if (set < 0 || exists == set) return exists || !set;
+  if (!set) return DeleteFileW(path);
+  HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+  if (file == INVALID_HANDLE_VALUE || !file) return 0;
+  int ok = FlushFileBuffers(file);
+  CloseHandle(file);
+  return ok;
+}
+static int permitted(journal *j)
+{
+  if (j->checked) return !j->denied;
+  j->checked = 1;
+  if (mark(j->attempt,-1)) {
+    int repeated = mark(j->once,-1);
+    if (mark(repeated ? j->bad : j->once,1)) mark(j->attempt,0);
+    LOG("[egl] interrupted route=%d repeated=%d",j == &direct ? EGL_DIRECT : EGL_SHARED,repeated);
+    j->denied = 1;
+  } else {
+    j->denied = mark(j->bad,-1);
+    LOG("[egl] cache route=%d good=%d bad=%d",j == &direct ? EGL_DIRECT : EGL_SHARED, mark(j->good,-1),j->denied);
+  }
+  return !j->denied;
+}
+static int begin(journal *j)
+{
+  if (j->active) return 1;
+  if (permitted(j) && mark(j->attempt,1)) return j->active = 1;
+  j->denied = 1;
+  return 0;
+}
+void egl_result(int route, int good)
+{
+  journal *j = route == EGL_DIRECT ? &direct : &share;
+  if (j->passed == good && !j->active && (good || j->denied)) return;
+  j->passed = good;
+  if (!good) j->denied = 1;
+  if (!good || mark(j->good,1)) {
+    if (good) mark(j->once,0);
+    else { mark(j->good,0); mark(j->bad,1); }
+    if (j->active) mark(j->attempt,0);
+    j->active = 0;
+  }
+  allow_direct(S90_DIRECT && share.passed && !share.denied && permitted(&direct));
+  LOG("[egl] result route=%d good=%d at=%u",route,good,GetTickCount());
+}
+
+/* A 192-wide texel row holds 768 NV12 bytes. Luma is sampled exactly
+ * one-to-one. Reproduce linear UV filtering at pixel centres, clamping
+ * neighbours to the visible image before the packed texture is sampled. */
+static const char vertex_code[] =
+  "attribute highp vec2 p; uniform highp vec2 part; varying highp vec2 v;"
+  "void main() { v = vec2(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5) * part.y); gl_Position = vec4(p, 0.0, 1.0); }";
+#define COLOURS \
+  "  l = (l - 0.0627) * 1.1644; d -= 0.502;" \
+  "  gl_FragColor = vec4(l + 1.596 * d.y, l - 0.3918 * d.x - 0.813 * d.y, l + 2.0172 * d.x, 1.0);" \
+  "}"
+#define SHARE_HEAD "uniform sampler2D y; uniform highp vec2 size; uniform highp vec2 rows; varying highp vec2 v;" \
+  "mediump vec4 four(highp float at, highp float row) { return texture2D(y, vec2((at + 0.5) / 192.0, (row + 0.5) / rows.y)).BYTES; }" \
+  "mediump vec2 pair(highp vec2 p) {" \
+  "  p = clamp(p, vec2(0.0), size * 0.5 - 1.0);" \
+  "  highp float at = floor(p.x * 0.5); mediump vec4 t = four(at, rows.x + p.y);" \
+  "  return p.x - at * 2.0 < 0.5 ? t.xy : t.zw;" \
+  "}"
+#define FROM_ONE \
+  "  highp vec2 spot = floor(v * size); highp float at = floor(spot.x * 0.25), k = spot.x - at * 4.0;" \
+  "  mediump vec4 t = four(at, spot.y); mediump float l = k < 1.5 ? (k < 0.5 ? t.x : t.y) : (k < 2.5 ? t.z : t.w);" \
+  "  highp vec2 p = spot * 0.5 - 0.25, p0 = floor(p); mediump vec2 f = p - p0;" \
+  "  mediump vec2 d = mix(mix(pair(p0), pair(p0 + vec2(1.0, 0.0)), f.x), mix(pair(p0 + vec2(0.0, 1.0)), pair(p0 + vec2(1.0, 1.0)), f.x), f.y);"
+
+#define SHADER(order) "#define BYTES " order "\n" SHARE_HEAD "void main() {" FROM_ONE COLOURS
+static const char *const fragments[] = { SHADER("bgra"), SHADER("rgba") };
+
+typedef struct {
+  void *surface, *image, *sync;
+  u32 texture, address, rows, stream, token, descriptor[8], pixmap[4];
+  int uncertain;
+} slot;
+static struct {
+  void *display, *context;
+  slot shared[SHARES], loan[LOANS], *current, *previous, *bound;
+  u32 program, target, fb, verified, checks, copied, lent;
+  int part, size, rows, ready, disabled, looks, order;
+} g;
+
+static int current(void) { return g.context && api.context() == g.context && api.display() == g.display; }
+static int error(void)
+{
+  u32 e = glGetError();
+  if (!e) return 0;
+  for (int i = 0; i < 8 && glGetError(); ++i) {}
+  LOG("[egl] gl_error=%x",e);
+  return 1;
+}
+static u32 compile(u32 kind, const char *text)
+{
+  int ok = 0;
+  u32 id = glCreateShader(kind);
+  if (!id) return 0;
+  glShaderSource(id,1,&text,0);
+  glCompileShader(id);
+  glGetShaderiv(id,COMPILED,&ok);
+  if (!ok) { glDeleteShader(id); return 0; }
+  return id;
+}
+static int link_program(int order)
+{
+  if (g.program) { glDeleteProgram(g.program); g.program = 0; }
+  u32 vs = compile(VERTEX,vertex_code), fs = compile(FRAGMENT,fragments[order]);
+  int ok = 0;
+  if (vs && fs && (g.program = glCreateProgram())) {
+    glAttachShader(g.program,vs);
+    glAttachShader(g.program,fs);
+    glBindAttribLocation(g.program,0,"p");
+    glLinkProgram(g.program);
+    glGetProgramiv(g.program,LINKED,&ok);
+  }
+  if (vs) glDeleteShader(vs);
+  if (fs) glDeleteShader(fs);
+  if (!ok) return 0;
+  glUseProgram(g.program);
+  int sampler = glGetUniformLocation(g.program,"y");
+  g.part = glGetUniformLocation(g.program,"part");
+  g.size = glGetUniformLocation(g.program,"size");
+  g.rows = glGetUniformLocation(g.program,"rows");
+  if (sampler < 0 || g.part < 0 || g.size < 0 || g.rows < 0) return 0;
+  glUniform1i(sampler,0);
+  g.order = order;
+  return !error();
+}
+static int texture(u32 *name)
+{
+  glGenTextures(1,name);
+  if (!*name) return 0;
+  glBindTexture(TEX,*name);
+  glTexParameteri(TEX,MIN,NEAREST); glTexParameteri(TEX,MAG,NEAREST);
+  glTexParameteri(TEX,WRAP_S,CLAMP); glTexParameteri(TEX,WRAP_T,CLAMP);
+  return !error();
+}
+static int image(slot *s, u32 address, u32 rows)
+{
+  static const int attributes[] = { PRESERVED,1,NONE };
+  if (address < 65536 || (address & 15) || rows < FULL_H || rows > 1024 ||
+      (rows & 1) || address > ~0u - STRIDE * rows * 3/2) return 0;
+  s->address = address; s->rows = rows;
+  s->pixmap[0] = STRIDE / 4; s->pixmap[1] = rows * 3/2;
+  s->pixmap[2] = 2; s->pixmap[3] = address;
+  /* A non-preserved import could destroy a live OMX frame before fallback. */
+  s->image = api.make(g.display,0,PIXMAP,s->pixmap,attributes);
+  if (!s->image || !texture(&s->texture)) return 0;
+  api.target(TEX,s->image);
+  return !error();
+}
+/* Only query the exact virtual address returned for our own surface. CE's
+ * 32-bit MEMORY_BASIC_INFORMATION describes a run of equally protected
+ * pages. Reject an ambiguous or split region before even writing a pattern. */
+static int writable_surface(u32 address)
+{
+  enum { COMMITTED = 0x1000, RW = 4, NOCACHE = 0x200, WRITECOMBINE = 0x400 };
+  struct { u32 base, allocation, initial, bytes, state, protection, type; } m = {0};
+  if (address < 65536 || (address & 15) || address > ~0u - STRIDE*ALL_ROWS) return 0;
+  if (api.region((const void *)address,&m,sizeof m) != sizeof m || m.state != COMMITTED ||
+      (m.protection & ~(NOCACHE | WRITECOMBINE)) != RW || !m.base || m.base > address ||
+      !m.allocation || m.allocation > m.base || m.bytes > ~0u - m.base) return 0;
+  return address + STRIDE*ALL_ROWS <= m.base + m.bytes;
+}
+static int surface(int index)
+{
+  slot *s = &g.shared[index];
+  u32 *d = s->descriptor;
+  s->surface = api.allocate(STRIDE / 4,ALL_ROWS,d);
+  if (!s->surface || d[0] != STRIDE / 4 || d[1] != ALL_ROWS || (d[2] != 0 && d[2] != 2) ||
+      !writable_surface(d[3])) return 0;
+  for (int i = 0; i < index; ++i) {
+    u32 a = g.shared[i].address, b = d[3];
+    if ((a > b ? a-b : b-a) < STRIDE * ALL_ROWS) return 0;
+  }
+  return image(s,d[3],Y_ROWS);
+}
+static int bind(const slot *s, int height, int end)
+{
+  const float part[2] = { 1, (float)height / (float)end };
+  const float size[2] = { FULL_W, (float)end };
+  const float rows[2] = { (float)s->rows, (float)(s->rows * 3/2) };
+  glActiveTexture(TEXTURE0);
+  glUseProgram(g.program);
+  glUniform2fv(g.part,1,part);
+  glUniform2fv(g.size,1,size);
+  glUniform2fv(g.rows,1,rows);
+  glBindTexture(TEX,s->texture);
+  return !error();
+}
+
+/* Fixed scratch memory is shared by all tests on the Qt thread. The last
+ * row of UV is clamped, the first needs its preceding neighbour. */
+static u8 expected_y[TEST_H][FULL_W], expected_uv[TEST_H/2 + 1][FULL_W];
+static u8 got[TEST_H][FULL_W][4];
+static void publish_bytes(const u8 *end)
+{
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  (void)*(volatile const u8 *)(end - 1);
+}
+static void pattern(const slot *s, int end, int n)
+{
+  u8 *y = (u8 *)s->address + (end - TEST_H) * STRIDE;
+  u8 *uv = (u8 *)s->address + (Y_ROWS + (end - TEST_H)/2) * STRIDE;
+  for (int row = 0; row < TEST_H; ++row) {
+    for (int x = 0; x < FULL_W; ++x) expected_y[row][x] = (u8)(16 + (x*13 + row*29 + n*57) % 220);
+    copy_fast(y + row*STRIDE,expected_y[row],FULL_W);
+    memset(y + row*STRIDE + FULL_W,0xff,STRIDE-FULL_W);
+  }
+  for (int row = -(end > TEST_H); row < TEST_H/2; ++row) {
+    for (int x = 0; x < FULL_W; ++x) expected_uv[row+1][x] = (u8)(64 + (x*37 + (row+1)*11 + n*23) % 128);
+    copy_fast(uv + row*STRIDE,expected_uv[row+1],FULL_W);
+    memset(uv + row*STRIDE + FULL_W,0,STRIDE-FULL_W);
+  }
+  if (end == TEST_H) memcpy(expected_uv[0],expected_uv[1],FULL_W);
+  publish_bytes(uv + TEST_H/2*STRIDE);
+}
+static int chroma(int x, int y, int channel)
+{
+  int px = x/2, py = y/2+1, qx = px + ((x&1) ? 1 : -1), qy = py + ((y&1) ? 1 : -1);
+  if (qx < 0 || qx >= FULL_W/2) qx = px;
+  if (qy > TEST_H/2) qy = py;
+  int a = 2*px + channel, b = 2*qx + channel;
+  return 9*expected_uv[py][a] + 3*expected_uv[py][b] + 3*expected_uv[qy][a] + expected_uv[qy][b] - 16*128;
+}
+static int mismatch(int actual, int reference)
+{
+  reference = reference < 0 ? 0 : reference > 255 ? 255 : reference;
+  return actual > reference + 3 || actual < reference - 3;
+}
+/* Only draw after verifying that the nonzero test FBO really is bound.
+ * Keep it around for the direct probe. Saving PACK_ALIGNMENT is important
+ * with tightly packed readback. A failed GL read cannot validate old data. */
+static int offscreen(void)
+{
+  if (!g.target) {
+    if (!texture(&g.target)) return 0;
+    glTexImage2D(TEX,0,RGBA,FULL_W,TEST_H,0,RGBA,BYTE_TYPE,0);
+    glGenFramebuffers(1,&g.fb);
+  }
+  if (!g.fb || error()) return 0;
+  glBindFramebuffer(FRAMEBUFFER,g.fb);
+  int actual = 0;
+  glGetIntegerv(PREV_FRAMEBUFFER,&actual);
+  if ((u32)actual != g.fb || error()) return 0;
+  glFramebufferTexture2D(FRAMEBUFFER,COLOR,TEX,g.target,0);
+  return glCheckFramebufferStatus(FRAMEBUFFER) == COMPLETE && !error();
+}
+static int test(slot *s, int end)
+{
+  static const float corners[] = { -1,-1, 1,-1, -1,1, 1,1 };
+  int previous = 0, pack = 4, match = 0;
+  glGetIntegerv(PREV_FRAMEBUFFER,&previous);
+  glGetIntegerv(PACK_ALIGNMENT,&pack);
+  if (error()) return 0;
+  ++g.checks;
+  if (offscreen() && bind(s,TEST_H,end)) {
+    glPixelStorei(PACK_ALIGNMENT,4);
+    glViewport(0,0,FULL_W,TEST_H);
+    glBindBuffer(ARRAY_BUFFER,0);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0,2,FLOAT_TYPE,0,0,corners);
+    memset(got,0,sizeof got);
+    s->uncertain = 1;
+    glDrawArrays(STRIP,0,4);
+    glReadPixels(0,0,FULL_W,TEST_H,RGBA,BYTE_TYPE,got);
+    if (!error()) {
+      s->uncertain = 0;
+      match = 1;
+      for (int y = 0; y < TEST_H; ++y) for (int x = 0; x < FULL_W; ++x) {
+        const u8 *p = got[TEST_H-1-y][x];
+        int l = (expected_y[y][x] - 16)*298;
+        int u = chroma(x,y,0), v = chroma(x,y,1);
+        if (mismatch(p[0],(l + 409*v/16)/256) || mismatch(p[1],(l - (100*u + 208*v)/16)/256) ||
+            mismatch(p[2],(l + 516*u/16)/256) || p[3] != 255) match = 0;
+      }
+    }
+  }
+  glBindFramebuffer(FRAMEBUFFER,(u32)previous);
+  glPixelStorei(PACK_ALIGNMENT,pack);
+  if (error()) { g.disabled = 1; return 0; }
+  return match;
+}
+
+/* A slot can return to the CPU only when the fence for its LAST draw has
+ * signalled. glFinish is an error path for a missing fence (or failed
+ * readback), never a timeout policy and never in normal playback. */
+static int signalled(slot *s, u64 wait_ns)
+{
+  if (s->uncertain) {
+    if (s->uncertain > 1 || !current()) return 0;
+    glFinish();
+    if (error() || !current()) { s->uncertain = 2; return 0; }
+    s->uncertain = 0;
+  }
+  if (!s->sync) return 1;
+  int status = api.poll(g.display,s->sync,0,wait_ns);
+  if (status == TIMEOUT) return 0;
+  if (status != SIGNALED || !api.discard(g.display,s->sync)) { g.disabled = 1; return 0; }
+  s->sync = 0;
+  return 1;
+}
+
+static int detach(slot *s)
+{
+  if (s->sync || s->uncertain) return 0;
+  if (s->texture) {
+    glDeleteTextures(1,&s->texture);
+    if (error()) return 0;
+    s->texture = 0;
+  }
+  if (s->image) {
+    if (!api.end(g.display,s->image)) return 0;
+    s->image = 0;
+  }
+  if (s->surface) api.release(s->surface);
+#if S90_DIRECT
+  if (s->token) video_gpu_done(s->stream,s->token);
+#endif
+  memset(s,0,sizeof *s);
+  return 1;
+}
+
+void egl_poll(void)
+{
+  if (!g.ready || g.disabled) return;
+  if (!current()) { g.disabled = 1; allow_direct(0); return; }
+  for (int i = 0; i < LOANS; ++i) {
+    slot *s = g.loan + i;
+    if (s->token && s != g.current && s != g.previous && signalled(s,0) && !detach(s)) g.disabled = 1;
+  }
+  for (int i = 0; i < SHARES; ++i) {
+    slot *s = g.shared + i;
+    if (s != g.current && s != g.previous) signalled(s,0);
+  }
+  if (g.disabled) allow_direct(0);
+}
+
+int egl_close(void)
+{
+  if (!egl_pending()) return 1;
+  g.ready = 0;
+  /* Never delete old GL names in a different context, or treat losing
+   * Qt's context as permission to recycle an outstanding decoder loan. */
+  if (!current()) { allow_direct(0); return 0; }
+  error();
+  int drained = 1;
+  for (int i = 0; i < LOANS; ++i) {
+    slot *s = g.loan + i;
+    if (!signalled(s,2000000) || !detach(s)) drained = 0;
+  }
+  for (int i = 0; i < SHARES; ++i) {
+    slot *s = g.shared + i;
+    if (!signalled(s,2000000) || !detach(s)) drained = 0;
+  }
+  if (!drained) return 0;
+  if (g.fb) glDeleteFramebuffers(1,&g.fb);
+  if (g.target) glDeleteTextures(1,&g.target);
+  if (g.program) glDeleteProgram(g.program);
+  if (share.active) { mark(share.attempt,0); share.active = 0; }
+  if (direct.active) { mark(direct.attempt,0); direct.active = 0; }
+  LOG("[egl] close checks=%u shared_copies=%u direct_loans=%u",g.checks,g.copied,g.lent);
+  memset(&g,0,sizeof g);
+  __atomic_store_n(&pending,0,__ATOMIC_RELEASE);
+  return 1;
+}
+
+int egl_prepare(void)
+{
+  if (egl_pending()) return g.ready && !g.disabled && current();
+  if (!permitted(&share) || !libraries() || !attrib.valid) return 0;
+  void *context = api.context(), *display = api.display();
+  if (!context || !display || !extensions(display) || error() || !begin(&share)) return 0;
+  testing = 1;
+  g.context = context; g.display = display;
+  __atomic_store_n(&pending,1,__ATOMIC_RELEASE);
+  glActiveTexture(TEXTURE0);
+  for (int i = 0; i < SHARES; ++i) if (!surface(i)) goto failed;
+  for (int order = 0; order < 2; ++order) {
+    if (!link_program(order)) goto failed;
+    /* Top and bottom, both horizontal edges, all four surfaces, then
+     * overwrite the first. A stale texture or dirty padding cannot pass. */
+    int pass = 1;
+    for (int i = 0; i <= SHARES; ++i) {
+      slot *s = &g.shared[i % SHARES];
+      int end = i ? FULL_H : TEST_H;
+      pattern(s,end,i);
+      if (!test(s,end)) {
+        if (i || s->uncertain || g.disabled) goto failed;
+        pass = 0;
+        break;
+      }
+    }
+    if (pass) {
+      LOG("[egl] verified order=%d tests=%u",order,g.checks);
+      g.ready = 1;
+      return 1;
+    }
+  }
+failed:
+  LOG("[egl] shared initialization rejected checks=%u",g.checks);
+  egl_result(EGL_SHARED,0);
+  egl_close();
+  return 0;
+}
+
+static int source(const video_frame *f)
+{
+  if (!f || !f->fresh || !f->direct || !f->token || !f->stream || f->stream != video_stream_id() ||
+      (f->route != EGL_SHARED && f->route != EGL_DIRECT) || f->w != FULL_W || f->h != FULL_H ||
+      f->pitch < FULL_W || f->pitch > MAX_PITCH || f->pitch % 4 ||
+      f->rows < FULL_H || f->rows > 1024 || (f->rows & 1) ||
+      (u32)f->y < 65536 || ((u32)f->y & 15) || f->extent > f->allocated ||
+      (u32)f->y > ~0u - f->allocated || f->extent < (u32)f->pitch * (f->rows + FULL_H/2) ||
+      f->uv != f->y + f->pitch*f->rows) return 0;
+  /* The app surfaces are distinct from each decoder allocation. Reject
+   * aliasing before writing any part of the destination. */
+  for (int i = 0; i < SHARES; ++i) {
+    u32 at = g.shared[i].address;
+    if ((u32)f->y < at + STRIDE*ALL_ROWS && (u32)f->y + f->allocated > at) return 0;
+  }
+  return 1;
+}
+
+#if S90_DIRECT
+/* Find visible variation, never count a blank image as evidence of import.
+ * Only a 16-row comparison sample is copied, once per decoder generation. */
+static int sample(const video_frame *f)
+{
+  int last = 0, contrast = 40;
+  for (int y = 0; y <= FULL_H - TEST_H; y += TEST_H) {
+    const u8 *line = f->y + (y+3)*STRIDE;
+    int low = 255, high = 0;
+    for (int x = 0; x < FULL_W; x += 5) {
+      if (line[x] < low) low = line[x];
+      if (line[x] > high) high = line[x];
+    }
+    if (high-low > contrast) { contrast = high-low; last = y+TEST_H; }
+  }
+  if (!last) return 0;
+  int first = last - TEST_H;
+  for (int i = 0; i < TEST_H; ++i) copy_fast(expected_y[i],f->y + (first+i)*STRIDE,FULL_W);
+  for (int i = 0; i <= TEST_H/2; ++i) {
+    int row = first/2 + i - 1;
+    copy_fast(expected_uv[i],f->uv + (row < 0 ? 0 : row)*STRIDE,FULL_W);
+  }
+  return last;
+}
+static void take(slot *s, const video_frame *f)
+{
+  s->stream = f->stream;
+  s->token = f->token;
+  video_gpu_hold(f);
+  ++g.lent;
+}
+static int direct_bind(const video_frame *f)
+{
+  if (f->route != EGL_DIRECT || !egl_can_direct() || f->pitch != STRIDE ||
+      f->extent < STRIDE * f->rows * 3/2 || direct.denied || g.looks >= 24) return 0;
+  slot *s = 0;
+  for (int i = 0; i < LOANS; ++i) {
+    slot *b = g.loan+i;
+    if (!b->token && !b->image) s = b;
+    else if (b->address == (u32)f->y) return 0;
+  }
+  if (!s) return 0;
+  int end = 0;
+  if (g.verified != f->stream) {
+    testing = 1;
+    end = sample(f);
+    if (!end) {
+      if (++g.looks == 24) LOG("[egl] direct skipped: no informative sample");
+      return 0;
+    }
+    if (!begin(&direct)) return 0;
+  }
+  glActiveTexture(TEXTURE0);
+  if (image(s,(u32)f->y,f->rows) && (!end || test(s,end)) && bind(s,FULL_H,FULL_H)) {
+    if (end) LOG("[egl] direct verified stream=%u checks=%u",f->stream,g.checks);
+    g.verified = f->stream;
+    g.bound = s;
+    return EGL_DIRECT;
+  }
+  egl_result(EGL_DIRECT,0);
+  error();
+  if (!signalled(s,0) || !detach(s)) {
+    /* Context loss cannot release an outstanding failed import. */
+    take(s,f);
+    g.disabled = 1;
+    return -1;
+  }
+  return 0;
+}
+#endif
+
+static void plane(u8 *dst, const u8 *src, u32 pitch, u32 rows)
+{
+  if (pitch == STRIDE) copy_fast(dst,src,pitch*rows);
+  else for (u32 i = 0; i < rows; ++i) copy_fast(dst + i*STRIDE,src + i*pitch,FULL_W);
+}
+int egl_bind(const video_frame *f, int attempt_direct)
+{
+  g.bound = 0;
+  if (!g.ready || g.disabled || !current() || !source(f) || error()) return 0;
+#if S90_DIRECT
+  if (attempt_direct) {
+    int route = direct_bind(f);
+    if (route) return route;
+    if (g.disabled || !current()) return 0;
+  }
+#else
+  (void)attempt_direct;
+#endif
+  for (int i = 0; i < SHARES; ++i) {
+    slot *s = g.shared + i;
+    if (s == g.current || s == g.previous || s->sync || s->uncertain) continue;
+    u8 *dst = (u8 *)s->address, *uv = dst + STRIDE*Y_ROWS;
+    plane(dst,f->y,(u32)f->pitch,FULL_H);
+    plane(uv,f->uv,(u32)f->pitch,FULL_H/2);
+    publish_bytes(uv + STRIDE*(FULL_H/2-1) + FULL_W);
+    ++g.copied;
+    if (!bind(s,FULL_H,FULL_H)) return 0;
+    s->stream = f->stream;
+    g.bound = s;
+    return EGL_SHARED;
+  }
+  return 0;
+}
+int egl_repaint(void)
+{
+  slot *s = g.current;
+  if (!g.ready || !s || g.disabled || s->stream != video_stream_id() || !current() ||
+      !bind(s,FULL_H,FULL_H)) return 0;
+  g.bound = s;
+  return s->token ? EGL_DIRECT : EGL_SHARED;
+}
+
+int egl_submit(const video_frame *f)
+{
+  slot *s = g.bound;
+  if (!s) return 0;
+  g.bound = 0;
+#if S90_DIRECT
+  if (f && !s->surface) take(s,f);
+#endif
+  /* A repaint supersedes the old fence in the SAME ordered context. The
+   * newest fence always covers both reads. No Qt swap is used as a fence. */
+  s->uncertain = 1;
+  if (current() && !error()) {
+    if (!s->sync || api.discard(g.display,s->sync)) {
+      s->sync = api.fence(g.display,FENCE,0);
+      if (s->sync) {
+        glFlush();
+        if (!error()) s->uncertain = 0;
+      }
+    }
+  }
+  if (s->uncertain) {
+    g.disabled = 1;
+    allow_direct(0);
+    LOG("[egl] submission error; pool quarantined until verified completion");
+    return 0;
+  }
+  if (f) {
+    slot *retired = g.previous;
+    g.previous = g.current;
+    g.current = s;
+    /* Release the third loan here when it really is complete. Waiting
+     * for the next draw would consume the last spare OMX buffer. */
+    if (retired && retired->token && signalled(retired,0) && !detach(retired)) g.disabled = 1;
+  }
+  return 1;
+}
+#endif

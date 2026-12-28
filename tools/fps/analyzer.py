@@ -1,4 +1,4 @@
-"""Offline decoder for CarPlay Full 0.1.12 through 0.1.14 diagnostic QR pages."""
+"""Offline decoder for CarPlay Full 0.1.12 through 0.1.15 diagnostic QR pages."""
 import argparse
 import os
 from pathlib import Path
@@ -25,7 +25,7 @@ def gui(target):
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title(APP + "   ·   CarPlay Full 0.1.14 / 0.1.13 / 0.1.12")
+    root.title(APP + "   ·   CarPlay Full 0.1.12 – 0.1.15")
     root.geometry("780x580")
     root.minsize(720, 565)
     root.configure(bg="#0c141c")
@@ -168,7 +168,7 @@ def gui(target):
 
     body = panel(root)
     body.pack(fill="both", expand=True, padx=30, pady=22)
-    label(body, "CARPLAY FULL   /   0.1.14 · 0.1.13 · 0.1.12                 OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
+    label(body, "CARPLAY FULL   /   0.1.12 – 0.1.15                 OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
     label(body, "Sensus  프레임 분석", 23, bold=True).pack(anchor="w", pady=(4, 6))
     label(body, "차량에서 FPS test → Show QR code를 열고 각 페이지를 한 장씩 촬영하세요.", 11, "#b5c9d6").pack(anchor="w")
     box = panel(body, "#172633", padx=20, pady=16)

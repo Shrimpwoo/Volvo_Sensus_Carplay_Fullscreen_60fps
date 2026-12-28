@@ -1,0 +1,161 @@
+"""Additional OMX parameter tests. Executed in test_unit.py's namespace."""
+
+# Expected vendor status from video_options(), number of decoder reopens.
+REORDER_CASES = {
+    "reorder_enabled": (2, 0), "reorder_native": (1, 0), "reorder_reject": (4, 0),
+    "reorder_ignore": (4, 0), "reorder_missing": (3, 0), "reorder_readback": (5, 1),
+    "reorder_start": (6, 1), "reorder_inverted": (7, 1), "reorder_stall": (8, 1),
+    "reorder_small": (0, 0), "reorder_wrap": (2, 0),
+} if BUILD_REORDER else {"reorder_disabled": (0, 0)}
+STORIES.extend(REORDER_CASES)
+STORIES.append("decoder_callbacks")
+if BUILD_DIRECT:
+    STORIES.append("egl_direct_late_close")
+    EGL_CASES += ("egl_direct_late_close",)
+    WIDE += ("egl_direct_late_close",)
+    NATIVE += ("egl_direct_late_close",)
+order_calls = []
+
+
+def decoder_reorder(n, a):
+    if STORY not in REORDER_CASES:
+        return 0x8000101A  # Existing stories model units without this extension.
+    assert Decoder.state == 1 and not any(Decoder.buffers.values())
+    assert u32(a) == 16 and u32(a + 8) == 1, "must target the output port"
+    assert not Decoder.freed, "do not repeat a failed option on the fallback decoder"
+    order_calls.append(n)
+    if STORY == "reorder_missing":
+        return 0x8000101A
+    if n == "omx.set":
+        assert u32(a + 12) == 0
+        if STORY == "reorder_reject":
+            return 0x80001005
+    else:
+        first = len(order_calls) == 1
+        if not first and STORY == "reorder_readback":
+            return 0x80001001
+        enabled = first and STORY != "reorder_native" or STORY in ("reorder_reject", "reorder_ignore")
+        w32(a + 12, int(enabled))
+    return 0
+
+
+def reorder_case():
+    global decode, now
+    code, opens = REORDER_CASES[STORY]
+    if STORY == "reorder_wrap":
+        now = float((1 << 32) - 4300)
+    original_decode = decode
+
+    def decode_with_fault(d):
+        if STORY == "reorder_stall":
+            d.deaf = not d.freed
+        if STORY == "reorder_inverted" and d.made == 8 and not d.freed:
+            if len(d.inputs) < 2:
+                return
+            d.inputs[0], d.inputs[1] = d.inputs[1], d.inputs[0]
+        original_decode(d)
+
+    decode = decode_with_fault
+    small = STORY == "reorder_small"
+    connected(first_size=not small)
+    live((10, 244, 748, 480) if small else (10, 56, 748, 856))
+    advance(1800)
+    Car.paused = True
+    advance(1700)
+    expected = [] if not code else ["omx.get"] if code in (1, 3) else ["omx.get", "omx.set", "omx.get"]
+    check("P_REORDER query, setting and readback scoped to central NV12", order_calls == expected, order_calls)
+    check("bounded recovery, no reopen on still picture", Decoder.freed == opens, Decoder.freed)
+    check("decoder reports independent reorder status", not code or
+          any("[video] reorder original=" in line and "result=%d" % code in line for line in the_log().splitlines()))
+    check("initial SPS, PPS and first key picture delivered intact", Decoder.given and
+          Decoder.given[0] == Car.sent[0] and all(bytes((0, 0, 0, 1, nal)) in Decoder.given[0]
+                                               for nal in (0x27, 0x28, 0x25)))
+    if STORY != "reorder_stall":
+        check_last_picture()
+    else:
+        check("final picture after recovery survives a pause", 0 < Decoder.made < len(Car.sent)
+              and Textures.fresh[-1][1] == bytes((7 * i + Decoder.made - 1) % 251 for i in range(748)))
+    Car.unplug()
+    advance(1600)
+    check("all OMX buffers returned on unplug", Decoder.freed == opens + 1
+          and not Decoder.client and not any(Decoder.buffers.values()))
+
+
+for _case in REORDER_CASES:
+    globals()[_case] = reorder_case
+
+
+def decoder_callbacks():
+    """A stale app token and duplicate Empty/Fill callbacks do not transfer ownership."""
+    global decode
+    original_decode = decode
+    injected = 0
+
+    def duplicates(d):
+        nonlocal injected
+        first = len(pending)
+        original_decode(d)
+        for callback, args in pending[first:]:
+            h, token, buffer = args
+            pending.append((callback, (h, 0xFFFFFFFF, buffer)))
+            pending.append((callback, (h, token, buffer)))
+            injected += 1
+
+    decode = duplicates
+    connected()
+    live()
+    advance(1700)
+    Car.paused = True
+    advance(200)
+    check("each submitted header consumed exactly once despite duplicate callbacks",
+          injected > 100 and Decoder.given == Car.sent and len(Textures.fresh) <= Decoder.made)
+    check_last_picture()
+    Car.unplug()
+    advance(1500)
+    check("no leaked or double-returned buffers after duplicate callbacks",
+          Decoder.freed == 1 and not any(Decoder.buffers.values()) and not Decoder.client)
+
+
+def egl_direct_late_close():
+    """Hold the last direct reads beyond the 200 ms cleanup grace period."""
+    connected()
+    live()
+    advance(2400)
+    egl_disconnect()
+    Car.connect()
+    advance(1500)
+    if props.get("live") != 2:
+        press(2, 1)
+    advance(3200)
+    Car.paused = True
+    advance(150)
+    borrowed = set(Share.images.values()).intersection(Decoder.client.values())
+    check("a live direct loan when rendering stops", borrowed and any(d for _, d in Share.fresh))
+    release_at = now + 1600
+
+    def delay(sync):
+        address, _ = Share.pending[sync]
+        if address in borrowed:
+            Share.pending[sync] = (address, release_at)
+            Share.busy[address] = release_at
+
+    for sync in Share.pending:
+        delay(sync)
+    original = Share.call
+
+    def delayed_repaints(name):
+        result = original(name)
+        if name == "eglCreateSyncKHR":
+            delay(result)
+        return result
+
+    Share.call = staticmethod(delayed_repaints)
+    Car.unplug()
+    advance(1100)
+    check("cleanup timeout never frees or recycles the held OMX buffers",
+          Decoder.freed == 1 and Share.timeouts and not Share.failed and
+          borrowed.issubset(Decoder.client.values()) and "decoder retained until GPU release" in the_log())
+    advance(2000)
+    check("signalled late fences retire the component without a reconnect",
+          Decoder.freed == 2 and not any(Decoder.buffers.values()) and
+          not (Decoder.client or Share.images or Share.pieces or Share.pending or Share.failed or Share.finishes))

@@ -63,6 +63,10 @@ enum { PLACE_NONE, PLACE_TILE, PLACE_FULL };           /* not on the screen, ope
  * anew. No touches are passed on there: the unit turns the pages of its home screen with the same swipes (docs/how-it-works.md). */
 int carplay_place(int place, int x, int y, int w, int h);
 int screen_start(void);                                /* 0: OpenGL ES cannot be had */
+void screen_lifecycle(int available);
+void screen_release(void);                            /* sceneGraphInvalidated, render thread */
+void screen_end(void);                                /* GUI teardown, never assumes a current context */
+int screen_cleanup_requested(void);
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 int screen_requested(void);                            /* GUI thread, false if a recent draw is pending */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
@@ -71,6 +75,7 @@ typedef struct {
   unsigned age, copies, copy, y, uv, pairs, direct;
   unsigned path, cpu_ms, cpu_wall, cpu_samples;
   unsigned wide_direct, bulk, bulk_copy, direct_upload;
+  unsigned shared, imported;                           /* logs/HUD only. No CP14 extension */
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
   int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;

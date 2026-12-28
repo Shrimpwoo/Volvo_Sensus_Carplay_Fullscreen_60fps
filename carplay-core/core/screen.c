@@ -5,6 +5,7 @@
  * unit's libraries want those in other registers than this compiler puts them. From SensusAuto. */
 #include "internal.h"
 #include "fps_test.h"
+#include "egl_path.h"
 
 enum {
   TRIANGLE_STRIP = 5, UNSIGNED_BYTE = 0x1401, FLOAT = 0x1406, LUMINANCE = 0x1909, LUMINANCE_ALPHA = 0x190A, TEXTURE_2D = 0x0DE1, LINEAR = 0x2601, CLAMP = 0x812F,
@@ -56,25 +57,57 @@ static unsigned decision, reported, before_test, review;
 static int last_trial[13];
 typedef struct { u32 y, uv; int allocated; } transfer;
 static void (*delete_textures)(int, const unsigned *);
+static void (*delete_shader)(unsigned), (*delete_program)(unsigned);
+static void *(*current_context)(void);
+static void *owner;
+static int lifecycle;
+static u32 closing, ended;
+void screen_lifecycle(int available) { lifecycle = available; }
+static int needs_close(void) { return __atomic_load_n(&closing,__ATOMIC_ACQUIRE) != 0; }
+int screen_cleanup_requested(void)
+{
+  /* GUI only. Bound redraw requests, never the duration of GPU ownership. */
+  static unsigned requests, previous;
+  if (!needs_close()) { requests = 0; return 0; }
+  unsigned tick = GetTickCount();
+  u32 delay = requests < 12 ? 16 : requests < 20 ? 250 : 1000;
+  if (requests >= 23 || (requests && tick-previous < delay)) return 0;
+  previous = tick;
+  ++requests;
+  return 1;
+}
 volatile unsigned screen_drawn;
 static lock timing_lock;
 static screen_timing times;
+static u32 measurement, began, last_gl_path;
+#include "screen_trace.h"
 static int probed, interval_seen;
 
 void screen_read_timing(screen_timing *out, int review_window)
 {
   lock_in(&timing_lock);
   *out = times;
+#if S90_TRACE
+  trace_row row = trace;
+  memset(&trace,0,sizeof trace);
+  trace.session = row.session;
+  trace.interval = row.interval + (review_window != 0);
+#endif
   memcpy(out->trial, last_trial, sizeof last_trial);
   out->trial[12] = last_trial[8] && reported == before_test;
   if (!last_trial[8]) out->trial[9] = out->trial[10] = -1;
-  if (review_window && last_trial[8]) __atomic_store_n(&review, reported, __ATOMIC_RELEASE);
+  if (review_window > 0 && last_trial[8]) __atomic_store_n(&review, reported, __ATOMIC_RELEASE);
   if (!probed) out->unpack_rows = ~0u;
   else out->unpack_rows = (u32)unpack_rows;
   if (!interval_seen) out->max_swap_ms = ~0u;
   interval_seen = 0;
   memset(&times, 0, sizeof times);
   lock_out(&timing_lock);
+#if S90_TRACE
+  if (row.session && review_window > 0) trace_report(&row,out);
+  if (row.session && review_window < 0)
+    LOG("[s90] session=%u window=%u gap=1",row.session,row.interval);
+#endif
 }
 
 int screen_start(void)
@@ -86,6 +119,10 @@ int screen_start(void)
   GL(X)
 #undef X
   delete_textures = GetProcAddressW(dll, L"glDeleteTextures"); /* optional, on allocation failure only */
+  delete_shader = GetProcAddressW(dll, L"glDeleteShader");
+  delete_program = GetProcAddressW(dll, L"glDeleteProgram");
+  HANDLE egl = LoadLibraryW(L"libEGL.dll");
+  if (egl) current_context = GetProcAddressW(egl, L"eglGetCurrentContext");
   upload_clock_init();
   extension_string = GetProcAddressW(dll, L"glGetString");
   return 1;
@@ -157,10 +194,12 @@ static unsigned shader(unsigned kind, const char *text)
   static char why[256];
   int ok = 0;
   unsigned s = glCreateShader(kind);
+  if (!s) return 0;
   glShaderSource(s, 1, &text, 0);
   glCompileShader(s);
   glGetShaderiv(s, COMPILED, &ok);
   if (!ok) { glGetShaderInfoLog(s, sizeof why, 0, why); LOGE("[screen] shader: %s", why); }
+  if (!ok && delete_shader) delete_shader(s);
   return ok ? s : 0;
 }
 
@@ -168,14 +207,20 @@ static int make(shader_program *program, const char *fragment)
 {
   int ok = 0;
   unsigned v = shader(VERTEX, vertex_text), f = shader(FRAGMENT, fragment);
-  if (!v || !f) { LOGE("[screen] a shader does not compile"); return 0; }
-  unsigned p = glCreateProgram();
+  unsigned p = v && f ? glCreateProgram() : 0;
+  if (!p) {
+    if (delete_shader && v) delete_shader(v);
+    if (delete_shader && f) delete_shader(f);
+    LOGE("[screen] a shader does not compile");
+    return 0;
+  }
   glAttachShader(p, v);
   glAttachShader(p, f);
+  if (delete_shader) { delete_shader(v); delete_shader(f); }
   glBindAttribLocation(p, 0, "p");
   glLinkProgram(p);
   glGetProgramiv(p, LINKED, &ok);
-  if (!ok) { LOGE("[screen] the shaders do not link"); return 0; }
+  if (!ok) { if (delete_program) delete_program(p); LOGE("[screen] the shaders do not link"); return 0; }
   glUseProgram(p);
   glUniform1i(glGetUniformLocation(p, "y"), 0);
   glUniform1i(glGetUniformLocation(p, "c"), 1);
@@ -466,10 +511,12 @@ int screen_start_contact(u32 now, u32 down)
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
   int waited, direct, cpu, wide;
-  u32 path, stream, testable;
+  u32 path, stream, testable, route, number, received, decoded, valid, measurement, submitted;
+  int native;
 } pending;
+#include "screen_trial.h"
 static struct {
-  u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, submit, swap;
+  u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, uploads, submit, swap;
 } pace;
 
 int screen_requested(void)
@@ -511,7 +558,20 @@ void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
 {
   /* One GUI owner. Inspect the bins only while the render callback is gated. */
   lock_in(&timing_lock);
+  __atomic_add_fetch(&measurement,1u,__ATOMIC_RELEASE);
+#if S90_TRACE
   if (start) {
+    if (!++next_session) ++next_session;
+    memset(&trace,0,sizeof trace);
+    trace.session = next_session;
+    trace.interval = 1;
+  } else {
+    LOG("[s90-end] session=%u windows=%u tail=%u",trace.session,trace.interval-1,times.swaps);
+    trace.session = 0;
+  }
+#endif
+  if (start) {
+    began = GetTickCount();
     before_test = reported;
     __atomic_store_n(&review, 0, __ATOMIC_RELEASE);
     memset(&gaps, 0, sizeof gaps);
@@ -536,41 +596,66 @@ void screen_swapped(void)
 {
   if (!pending.ready) return;
   pending.ready = 0;
+  if (!pending.stream || pending.stream != video_stream_id() || pw <= 0) return;
   /* Never count a repaint of the counter itself, or a repeat of the last frame. */
-  __atomic_add_fetch(&fresh_swaps, 1u, __ATOMIC_RELAXED);
+  if (pending.measurement != __atomic_load_n(&measurement,__ATOMIC_ACQUIRE)) return;
   u32 now = GetTickCount();
-  if (pending.testable && pending.stream == video_stream_id()) {
+#if S90_SHARED
+  sample_route(now);
+#endif
+  if (pending.route < EGL_SHARED && pending.testable && pending.stream == video_stream_id()) {
     tune_transfer(pending.direct, pending.wide, pending.copy, pending.upload, now);
     if (trial.no_direct) pending.path = (u32)trial.no_direct;
   }
   /* Host elapsed time only. Never force completion of asynchronous GL work. */
   lock_in(&timing_lock);
+  static u32 last_stream, last_number;
+  if (pending.measurement != __atomic_load_n(&measurement,__ATOMIC_ACQUIRE) ||
+      pending.stream != video_stream_id() ||
+      (last_stream == pending.stream && (int)(pending.number-last_number) <= 0) ||
+      (gaps.enabled && (int)((pending.valid ? pending.received : pending.decoded)-began) < 0)) {
+    lock_out(&timing_lock);
+    return;
+  }
+  if (last_stream != pending.stream) last_gl_path = 0;
+  last_stream = pending.stream;
+  last_number = pending.number;
+  __atomic_add_fetch(&fresh_swaps,1u,__ATOMIC_RELAXED);
   publish_trial();
   times.swaps++;
+#if S90_TRACE
+  trace_frame(pending.stream,pending.number,pending.route,pending.valid,pending.received,
+              pending.decoded,pending.submitted,now);
+#endif
   fps_swap_tick(now);
   if (pending.waited) { times.waits++; times.wait += pending.wait; }
-  times.upload += pending.upload;
   times.submit += pending.submit;
   times.swap += now - pending.end;
   times.age += pending.age;
-  times.y += pending.y;
-  times.uv += pending.uv;
-  times.pairs = pending.pairs;
-  times.path = pending.path;
-  if (pending.cpu >= 0) {
-    ++times.cpu_samples;
-    times.cpu_ms += (unsigned)pending.cpu;
-    times.cpu_wall += pending.upload;
+  if (pending.route == EGL_SHARED) ++times.shared;
+  else if (pending.route == EGL_DIRECT) ++times.imported;
+  else {
+    times.upload += pending.upload;
+    times.y += pending.y;
+    times.uv += pending.uv;
+    times.pairs = pending.pairs;
+    last_gl_path = pending.path;
+    if (pending.cpu >= 0) {
+      ++times.cpu_samples;
+      times.cpu_ms += (unsigned)pending.cpu;
+      times.cpu_wall += pending.upload;
+    }
+    if (pending.route == ROUTE_DIR) {
+      ++times.direct;
+      times.direct_upload += pending.upload;
+      if (pending.wide) ++times.wide_direct;
+    } else {
+      ++times.copies;
+      times.copy += pending.copy;
+      if (pending.wide) { ++times.bulk; times.bulk_copy += pending.copy; }
+    }
   }
-  if (pending.direct) {
-    ++times.direct;
-    times.direct_upload += pending.upload;
-    if (pending.wide) ++times.wide_direct;
-  } else {
-    ++times.copies;
-    times.copy += pending.copy;
-    if (pending.wide) { ++times.bulk; times.bulk_copy += pending.copy; }
-  }
+  times.path = last_gl_path;
   lock_out(&timing_lock);
   /* Count intervals, not both endpoints. Carry the last swap into the
    * next window and start over after a long pause or a switch of apps. */
@@ -589,14 +674,14 @@ void screen_swapped(void)
   pace.last = now;
   pace.fresh++;
   if (pending.waited) { pace.waits++; pace.wait += pending.wait; }
-  pace.upload += pending.upload;
+  if (pending.route < EGL_SHARED) { pace.upload += pending.upload; ++pace.uploads; }
   pace.submit += pending.submit;
   pace.swap += now - pending.end;
   u32 span = now - pace.start;
   if (span < 5000) return;
   LOG("[pace] span=%u fresh=%u gaps=%u late=%u idle=%u wait=%u upload=%u submit=%u swap=%u max=%u pairs=%u",
       span, pace.fresh, pace.gaps, pace.late, pace.idle, average(pace.wait, pace.waits),
-      average(pace.upload, pace.fresh), average(pace.submit, pace.fresh), average(pace.swap, pace.fresh),
+      average(pace.upload, pace.uploads), average(pace.submit, pace.fresh), average(pace.swap, pace.fresh),
       pace.max, single ? 1u : 2u);
   memset(&pace, 0, sizeof pace);
   pace.start = pace.last = now;
@@ -625,6 +710,71 @@ static const float with_start[] = {
   RIGHT_X, CUT_Y, RIGHT_X, -1, 1, CUT_Y, 1, -1
 };
 
+/* Qt owns the context. Never delete a stale numeric name in its successor. */
+static void forget_gl(int owned)
+{
+  shader_program *all[] = { &plain, &masked, &padded };
+  for (int i = 0; i < 3; ++i) {
+    if (owned && delete_program && all[i]->id) delete_program(all[i]->id);
+    memset(all[i], 0, sizeof *all[i]);
+  }
+  if (owned) { release_pair(0); release_pair(1); }
+  else memset(textures, 0, sizeof textures);
+  state = mask_failed = single = current = 0;
+  owner = 0;
+  pending.ready = 0;
+  trial.stream = 0;
+}
+
+void screen_release(void)
+{
+  video_egl(0);
+#if S90_SHARED
+  if (egl_close()) __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
+  else __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+  memset(&pick,0,sizeof pick);
+#endif
+  forget_gl(owner && current_context && owner == current_context());
+}
+
+void screen_end(void)
+{
+  __atomic_store_n(&ended, 1u, __ATOMIC_RELEASE);
+  video_egl(0);
+#if S90_SHARED
+  if (egl_pending()) __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+#endif
+}
+
+int screen_can_lend(void)
+{
+#if S90_DIRECT
+  return lifecycle && !needs_close() && egl_can_direct();
+#else
+  return 0;
+#endif
+}
+
+int screen_buffers_gone(u32 stream)
+{
+#if S90_SHARED
+  if (egl_pending()) {
+    /* No handoff/upload_guard/lk here. A direct connection on the render
+     * thread releases GPU references; the GUI timer requests a final draw.
+     * A timeout never authorizes OMX release. The decoder checks its ledger. */
+    __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+    for (int i = 0; i < 40 && egl_pending(); ++i) Sleep(5);
+    if (egl_pending()) {
+      LOG("[route] stream=%u pending GPU cleanup",stream);
+      return 0;
+    }
+  }
+#else
+  (void)stream;
+#endif
+  return 1;
+}
+
 void screen_draw(void)
 {
   static const float corners[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
@@ -637,9 +787,26 @@ void screen_draw(void)
   int old_row = 0, old_rows = 0, old_pixels = 0;
   u32 request = __atomic_exchange_n(&requested, 0, __ATOMIC_RELAXED);
   pending.ready = 0;
-  if (state < 0 || w <= 0 || h <= 0) return;
-  u32 stream = video_stream_id();
+  void *ctx = current_context ? current_context() : 0;
+  if (owner && owner != ctx) screen_release();
+#if S90_SHARED
+  if (egl_pending() && (needs_close() || !w || !h || rows || !video_stream_id() ||
+                        (pick.stream && pick.stream != video_stream_id()))) {
+    video_egl(0);
+    if (egl_close()) {
+      __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
+      if (pick.denied && pick.stream == video_stream_id()) pick.presented = 0;
+      else memset(&pick,0,sizeof pick);
+    } else __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+  } else if (egl_pending()) egl_poll();
+  else __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
+#endif
+  if (state < 0 || w <= 0 || h <= 0 || __atomic_load_n(&ended, __ATOMIC_ACQUIRE)) return;
+  owner = ctx;
+  pending.measurement = __atomic_load_n(&measurement,__ATOMIC_ACQUIRE);
   if (!video_take(&f)) return;
+  u32 stream = f.stream;
+  if (!stream || stream != video_stream_id()) { if (f.direct) video_uploaded(); return; }
   int borrowed = f.direct;
   fresh = f.fresh; cw = f.w; ch = f.h;
   u32 t = GetTickCount(), upload_ms = 0;
@@ -655,6 +822,9 @@ void screen_draw(void)
   glActiveTexture(TEXTURE0);
   glGetIntegerv(TEX_BINDING, &bound);
   glGetVertexAttribiv(0, ATTRIB_ENABLED, &attrib);
+#if S90_SHARED
+  egl_attrib_save();
+#endif
   for (int i = 0; i < 5; i++) if ((on[i] = glIsEnabled(switches[i]))) glDisable(switches[i]);
 
   int first = !state;
@@ -665,10 +835,33 @@ void screen_draw(void)
   }
   if (state > 0) {
     int radius = hr;
+    int native = !radius && !rows && cw == FULL_W && ch == FULL_H && w == cw && h == ch &&
+                 px == FULL_X && py == FULL_Y;
+    int route = 0, texture_w = cw;
+#if S90_SHARED
+    start_route(stream);
+    route = select_image(&f,native);
+    if (route < 0) {
+      pick.denied = 1;
+      video_egl(0);
+      __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+      borrowed = 0;
+      goto restore;
+    }
+    if (route) {
+      pending.cpu = -1;
+      goto draw_quad;
+    }
+    /* A failed import can still use this same live loan. Never feed an
+     * unvalidated stride to GL or count it as a legacy DIR experiment. */
+    if (fresh && f.route >= EGL_SHARED && !repack(&f)) goto restore;
+    if (!fresh && pick.presented >= EGL_SHARED) goto restore;
+#endif
     if (radius && !masked.id && !mask_failed) mask_failed = !make(&masked, hole_text);
     shader_program *program = (radius && masked.id) || !plain.id ? &masked : &plain;
     if (!unpack_rows && fresh && f.pitch > cw && !padded.id && trial.no_direct != DRIVER_ERROR) {
       if (!make(&padded, padded_text) || padded.part < 0) {
+        if (padded.id && delete_program) delete_program(padded.id);
         padded.id = 0;                                  /* bind_picture retries the same image packed */
         stop_direct(DRIVER_ERROR, TR_DRIVER);
         glGetError();
@@ -704,7 +897,7 @@ void screen_draw(void)
       LOGE("[screen] texture allocation failed");
       goto restore;
     }
-    int texture_w = textures[current].w;
+    texture_w = textures[current].w;
     if (texture_w > cw) { program = &padded; glUseProgram(program->id); }
     const float part[2] = { (float)cw / (float)texture_w, rows > 0 && rows < ch ? (float)rows / (float)ch : 1.0f };
     glUniform2fv(program->part, 1, part);
@@ -712,6 +905,9 @@ void screen_draw(void)
       const float hole[3] = { (float)hx, (float)(view[3] - hy), (float)radius };
       glUniform3fv(program->hole, 1, hole);
     }
+#if S90_SHARED
+draw_quad:
+#endif
     glViewport(px, view[3] - py - h, w, h);            /* OpenGL counts from the bottom */
     glBindBuffer(ARRAY_BUFFER, 0);
     glEnableVertexAttribArray(0);
@@ -721,13 +917,38 @@ void screen_draw(void)
                          hud == (HUD_TIMER | HUD_FPS) ? with_both : hud == HUD_FPS ? with_counter : corners;
     glVertexAttribPointer(0, 2, FLOAT, 0, 0, strip);
     glDrawArrays(TRIANGLE_STRIP, 0, (strip == with_both || strip == with_start) ? 12 : strip == corners ? 4 : 6);
+#if S90_TRACE
+    if (fresh) pending.submitted = GetTickCount();
+#endif
+#if S90_SHARED
+    if (route) {
+      int submitted = egl_submit(fresh ? &f : 0);
+      if (fresh && route == EGL_DIRECT) borrowed = 0;
+      if (borrowed) { video_uploaded(); borrowed = 0; }
+      if (!submitted) {
+        descend("submit-error",0);
+        pick.denied = 1;
+        video_egl(0);
+        __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+        goto restore;
+      }
+    }
+    if (fresh) pick.presented = (u32)route;
+#endif
     if (fresh) {
       __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
       video_drawn();
-      pending.age = f.age; pending.copy = f.copy; pending.direct = f.direct;
+      pending.age = f.age; pending.copy = f.copy; pending.direct = !route && f.direct;
       pending.wide = texture_w > cw;
       pending.stream = stream;
+      pending.route = route ? (u32)route : f.direct ? ROUTE_DIR : pending.wide ? ROUTE_PAD : ROUTE_ROW;
+      pending.native = native;
+      pending.number = f.number; pending.received = f.received;
+      pending.decoded = f.decoded; pending.valid = f.valid;
       pending.testable = !cost.allocated && cw == FULL_W && ch == FULL_H;
+#if S90_SHARED
+      if (egl_testing() || (!route && f.route >= EGL_SHARED)) pending.testable = 0;
+#endif
       pending.path = trial.no_direct ? (u32)trial.no_direct : f.path;
       pending.y = cost.y; pending.uv = cost.uv;
       pending.pairs = 0;
@@ -740,6 +961,9 @@ void screen_draw(void)
 
 restore:
   if (borrowed) video_uploaded();
+#if S90_SHARED
+  egl_attrib_restore();
+#endif
   if (!attrib) glDisableVertexAttribArray(0);
   for (int i = 0; i < 5; i++) if (on[i]) glEnable(switches[i]);
   glPixelStorei(ALIGNMENT, align);
@@ -768,6 +992,12 @@ int carplay_place(int place, int x, int y, int w, int h)
 {
   int cw = carplay_w, ch = carplay_h;                  /* the other thread takes carplay_w away first */
   carplay_on(place);
+#if S90_SHARED
+  if (place != PLACE_FULL || carplay_live != LIVE_YES || !cw || !w || !h) {
+    video_egl(0);
+    if (egl_pending()) __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+  }
+#endif
   if (place == PLACE_NONE || carplay_live != LIVE_YES || !cw || w <= 0 || h <= 0) { screen_place(0, 0, 0, 0, 0); return 0; }
   if (place == PLACE_FULL) { screen_place(carplay_x, carplay_y, cw, ch, 0); return 1; }
   int rows = (int)((u32)(h * cw) / (u32)w);

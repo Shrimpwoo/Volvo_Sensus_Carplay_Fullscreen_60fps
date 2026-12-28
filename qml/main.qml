@@ -45,8 +45,9 @@ Item {
     property int uvMs: -1
     property int pairCount: -1
     property int directFrames: 0                 // direct uploads in the latest sample, independent of the pair count
+    property int otherFrames: 0                  // new swaps outside DIR and packed, not a specific EGL mode
     property int transferReason: 0
-    property string transferLabel: directFrames > 0 ? "DIR" :
+    property string transferLabel: otherFrames > 0 ? "EXT" : directFrames > 0 ? "DIR" :
         (["PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND"][transferReason] || "PAIR")
     property int skippedRate: -1
     property int replacedRate: -1
@@ -422,6 +423,9 @@ Item {
         // Core leaves the opaque badges uncovered. Their digits pass taps through.
         property bool manualTest: covered && plane.videoFps >= -1 && plane.testDuration === 60
         property bool waitingForStart: manualTest && plane.testState === 1
+        // Segoe UI uses the full 17 + 31 pixels. Centre shorter fonts
+        // within the same two rows without moving either badge or cutout.
+        property int hudLabelHeight: 17
         Rectangle {
             objectName: "elapsedBadge"
             visible: box.manualTest && plane.testState === 2
@@ -429,12 +433,14 @@ Item {
             width: 88; height: 48; color: "#123320"
             Text {
                 objectName: "elapsedLabel"
-                anchors.horizontalCenter: parent.horizontalCenter; y: 1
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: Math.floor((box.hudLabelHeight - height) / 2)
                 text: "TIME"; color: "#91efb3"; font.pixelSize: 13; font.bold: true
             }
             Text {
                 objectName: "elapsedDigits"
-                anchors.centerIn: parent; anchors.verticalCenterOffset: 8
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: Math.floor((box.hudLabelHeight + parent.height - height) / 2)
                 function two(n) { return (n < 10 ? "0" : "") + n }
                 text: two(Math.floor(plane.testElapsed / 60)) + ":" + two(plane.testElapsed % 60)
                 color: "#39ff75"; font.pixelSize: 23; font.bold: true
@@ -458,7 +464,8 @@ Item {
                                  : index === 2 ? plane.beatMaxMs : index === 3 ? plane.cpuMs : plane.wallMs
                         if (plane.diagnosticMode === 2)
                             return index === 0 ? plane.ageMs : index === 1 ? plane.copyMs
-                                 : index === 2 ? plane.yMs : index === 3 ? plane.uvMs : plane.pairCount
+                                 : index === 2 ? plane.yMs : index === 3 ? plane.uvMs
+                                 : plane.otherFrames > 0 ? plane.otherFrames : plane.pairCount
                         if (plane.diagnosticMode === 1)
                             return index === 0 ? plane.queueMs : index === 1 ? plane.waitMs
                                  : index === 2 ? plane.uploadMs : index === 3 ? plane.submitMs : plane.swapMs
@@ -471,7 +478,8 @@ Item {
                     }
                     Text {
                         objectName: "fpsLabel" + index
-                        anchors.horizontalCenter: parent.horizontalCenter; y: 1
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: Math.floor((box.hudLabelHeight - height) / 2)
                         text: plane.diagnosticMode === 3 ? ["SKIP", "REPL", "BEAT", "CPU", "WALL", "FPS"][index]
                               : plane.diagnosticMode === 2 ? ["AGE", "CP", "Y", "UV", plane.transferLabel, "FPS"][index]
                               : plane.diagnosticMode === 1 ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
@@ -481,8 +489,8 @@ Item {
                     }
                     Text {
                         objectName: index === 5 ? "fpsDigits" : "stage" + index
-                        anchors.horizontalCenter: parent.horizontalCenter; anchors.verticalCenter: parent.verticalCenter
-                        anchors.verticalCenterOffset: 8
+                        anchors.horizontalCenter: parent.horizontalCenter
+                        y: Math.floor((box.hudLabelHeight + parent.height - height) / 2)
                         text: cell.rate < 0 ? "--" : cell.rate > 999 ? "999+" : String(cell.rate)
                         color: index === 5 ? "#39ff75" : "#ffffff"
                         font.pixelSize: cell.rate > 999 ? 14 : cell.rate >= 100 ? 18 : 23

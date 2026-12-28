@@ -281,13 +281,53 @@ enum { HOME_SETTLE_MS = 400 };
 static int camera_phase, view_menu = SAID_UNKNOWN;
 static void cancel_camera(void) { __atomic_store_n(&camera_phase, CAM_IDLE, __ATOMIC_RELEASE); }
 
-static int look(void)                                  /* 0: DiPO.exe is not there any more */
+#if S90_CONNECT
+/* Session timing from Sensus-CarPlay-Core 460f10a, core/carplay.c.
+ * Observe DiPO on every successful poll, including while Show is off. A
+ * camera, Home or cancelled request never restarts a connection timer.
+ * Only the worker accesses these values. Unsigned intervals survive tick wrap. */
+enum { SESSION_UNSEEN, SESSION_AWAY, SESSION_THREE, SESSION_FOUR, SESSION_READY };
+static int connection;
+static u32 connected_since;
+
+static void observe_connection(u32 now, u32 session)
+{
+  if (session != 3 && session != 4) { connection = SESSION_AWAY; return; }
+  if (connection == SESSION_READY) return;
+  if (session == 4 && connection == SESSION_UNSEEN) { connection = SESSION_READY; return; }
+  if (session == 4 && connection != SESSION_FOUR) {
+    connection = SESSION_FOUR;
+    connected_since = now;
+    LOG("[car] session 4: settling connection");
+  } else if (session == 3 && connection != SESSION_THREE) {
+    connection = SESSION_THREE;
+    connected_since = now;
+    LOG("[car] session 3: connecting");
+  }
+  if (connection == SESSION_FOUR && now - connected_since >= 1000u)
+    connection = SESSION_READY;
+}
+
+static int waiting_connection(u32 polled_at)
+{
+  /* Five seconds permits a request on 3, but does not prove we sent one.
+   * If the user was idle, a subsequent 4 still needs its own settling time.
+   * Use the last confirmed poll, not a deadline between two status reads. */
+  if (connection == SESSION_THREE) return polled_at - connected_since < 5000u;
+  return connection != SESSION_READY;
+}
+#endif
+
+static int look(u32 now)                               /* 0: DiPO.exe is not there any more */
 {
   static u32 told[4] = { 99, 99, 99, 99 };
   int phase = carplay_restore_status();
   u32 client, saved = 0, session = 0;
   u8 stream = 0;
   if (!peek(CLIENT, &client, 4)) {
+#if S90_CONNECT
+    connection = SESSION_AWAY;
+#endif
     __atomic_store_n(&view_menu, SAID_UNKNOWN, __ATOMIC_RELEASE);
     cancel_camera();
     __atomic_store_n(&restore_status, RESTORE_IDLE, __ATOMIC_RELEASE);
@@ -300,6 +340,11 @@ static int look(void)                                  /* 0: DiPO.exe is not the
   is.screen = word(SCREEN); is.input = word(INPUT);
   int known_session = peek(SESSION, &session, sizeof session);
   is.session = known_session ? session : 0;
+#if S90_CONNECT
+  if (known_session) observe_connection(now, session);
+#else
+  (void)now;
+#endif
   /* A failed word() reads as zero, which is also SAID_CAMERA. */
   if (!peek(STATUS, &is.status, sizeof is.status)) is.status = SAID_UNKNOWN;
   is.owner = is.screen ? word(is.screen + 0x1C) : 0;
@@ -741,7 +786,7 @@ static DWORD worker(void *unused)
     u32 now = GetTickCount();
     if (trying && (ending || (int)(now - trying) > SETTLE_MS)) { trying = 0; DeleteFileW(kept(L"full-try")); }
     if (ending) {                                      /* the unit's own CarPlay page comes next, perhaps: it needs the unit's size */
-      if (ready && carplay_size && look()) { if (is.told) set_told(0); set_settings(0); log_sync(); }
+      if (ready && carplay_size && look(now)) { if (is.told) set_told(0); set_settings(0); log_sync(); }
       ending = 2;
       if (state) end_live(LIVE_NO);
       return 0;
@@ -763,7 +808,7 @@ static DWORD worker(void *unused)
         ready = carplay_link > 0;
         continue;
       }
-      if (!look()) {
+      if (!look(now)) {
         LOGE("[car] DiPO.exe has ended");
         calls = 0; taken = 0; ready = 0; area_was[2] = 0; player_gets = ALL; carplay_link = LINK_NONE; carplay_size = 0;      /* its handle stays open: the other thread may be using it */
         if (state) { state = 0; end_live(LIVE_NO); }
@@ -790,9 +835,20 @@ static DWORD worker(void *unused)
       LOG("[car] the menu now says %u, it said %u", is.status, said);
       taken = 0; tries = 0; changed = now;
     }
+#if S90_CONNECT
+    /* Delay only the first screen request. Keep observing menu and session
+     * at the normal 40 ms interval. Do not consume video before taking it. */
+    if (!taken && waiting_connection(looked)) {
+      if (is.status == SAID_CAMERA || is.status == SAID_CALL) changed = now;
+      continue;
+    }
+#endif
     /* if the menu said "CarPlay" last and this page is there all the same for three seconds, that is out of date */
     if (!taken && (is.status == SAID_MEDIA || is.status == SAID_OTHER ? now - changed > 500 : is.status == SAID_CARPLAY && full == PLACE_FULL && now - changed > 3000)) {
       if (tries++ >= 3 || !take()) { LOGE("[car] given up after %u tries", tries); int how = tries > 3 ? LIVE_NO_PICTURE : LIVE_NO_ANSWER; wanted = 0; state = 0; end_live(how); continue; }
+#if S90_CONNECT
+      connection = SESSION_READY;                      /* a late 4 after taking on 3 is part of this same session */
+#endif
       since = decoded_at = GetTickCount(); decoded = video_pictures; buffered_at_take = video_buffered();
       need_key = 1; lost = 0; given = count.pictures;
       continue;

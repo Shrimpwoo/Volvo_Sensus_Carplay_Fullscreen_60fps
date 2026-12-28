@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.14",
-      "versionCode": 16,
-      "summary": "Top-left Start, right FPS, adaptive buffer and upload trials, CP14 QR diagnostics. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.15",
+      "versionCode": 17,
+      "summary": "IHU 3.2 parked trial. Adaptive EGL, decoder reorder, CP14 diagnostics. Keep Lysview closed. Rollback to 0.1.14 in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.14.zip",
-      "size": 96220,
-      "sha256": "e75e9a88af0e1795ca1d00da7a88fb5ca47666cc140241724b358d07fa6c627a",
+      "url": "packages/0x000000DB-0.1.15.zip",
+      "size": 113277,
+      "sha256": "66912d69ed2e652ba951d10dea2b7ffc2c858b79a1f815eda7899130d14773fe",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.14",
+          "versionCode": 16,
+          "url": "packages/0x000000DB-0.1.14.zip",
+          "size": 96220,
+          "sha256": "e75e9a88af0e1795ca1d00da7a88fb5ca47666cc140241724b358d07fa6c627a",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.13",
           "versionCode": 15,

@@ -39,6 +39,23 @@ WIDE = ("wide", "extprefix", "widebulk", "widerow", "wideslow", "widelate", "wid
 NATIVE = WIDE + ("recording",)
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, *WIDE, *CLOCKS, "pacechange", "restorecancel", "restoreread"))
+FEATURES = set(os.environ.get("S90_FEATURES", "").split(","))
+BUILD_REORDER, BUILD_SHARED, BUILD_DIRECT, BUILD_CONNECT, BUILD_TRACE = (
+    name in FEATURES for name in ("reorder", "shared", "direct", "connect", "trace"))
+
+
+def load_cases(name):
+    filename = os.path.join(os.path.dirname(__file__), name + "_cases.py")
+    with open(filename, encoding="utf-8") as src:
+        exec(compile(src.read(), filename, "exec"), globals())
+
+
+load_cases("egl")
+load_cases("decoder")
+load_cases("route")
+NEW_CONNECT_STORIES = ("connect_three_four", "connect_initial_four", "connect_timeout", "connect_cancel",
+                       "connect_replug", "connect_overlay", "connect_idle", "recordmixed14")
+STORIES.extend(NEW_CONNECT_STORIES)
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -49,6 +66,7 @@ from unicorn import Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB  # noq
 from unicorn.arm_const import *  # noqa: E402, F403
 
 STORY, VERBOSE = sys.argv[1], "-v" in sys.argv
+EGL_MOCK = STORY in globals().get("EGL_CASES", ())
 PITCH = 836 if STORY == "widepitch" else 768
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.abspath(os.environ.get("APP_PKG") or os.path.join(ROOT, "build", "pkg"))      # another app on this core: its build/pkg
@@ -111,6 +129,7 @@ def wstr(a, n=None):
 def alloc(n):
     global heap_at
     n = max(8, (n + 7) & ~7)
+    if EGL_MOCK: heap_at = (heap_at + 15) & ~15  # decoder allocations support native pixmaps
     if spare.get(n): a = spare[n].pop(); uc.mem_write(a, b"\0" * n)
     else:
         a, heap_at = heap_at, heap_at + n + 16
@@ -232,6 +251,7 @@ class Decoder:
     @classmethod
     def recycle(cls, b):
         assert b != Textures.reading, "OMX recycled a picture between the two client-memory uploads"
+        if EGL_MOCK: Share.recycle(cls.client.get(b))
         cls.client.pop(b, None)
 
 
@@ -339,7 +359,8 @@ class Textures:
             image = raw if pitch == 748 else b"".join(raw[i:i+748] for i in range(0, len(raw), pitch))
             base = visible_planes[cls.active]
             assert image == base[:3*748] + row + base[4*748:], "damaged visible plane or padding leak"
-            assert row == bytes((7 * i + row[0]) % 251 for i in range(748))
+            if STORY == "egl_direct_flat": assert row == bytes([row[0]]) * 748
+            else: assert row == bytes((7 * i + row[0]) % 251 for i in range(748))
         return row, owner
 
     @classmethod
@@ -452,9 +473,20 @@ def find_data(a, d, name):
 def omx_state(d, new): d.state = new; pending.append((u32(d.cb), (d.comp, 0, 0, 0, new, 0)))
 
 
+if EGL_MOCK:
+    mock = os.path.join(os.path.dirname(__file__), "egl_mock.py")
+    with open(mock, encoding="utf-8") as src:
+        exec(compile(src.read(), mock, "exec"), globals())
+
+
 def on_call(_uc, at, _size, _):
     global updates, last_error, out_at, now
     n = names[(at - STUBS) // 4]
+    if EGL_MOCK and (n.startswith(("egl", "gl", "NGFX_")) or n in ("memcpy", "VirtualQuery")):
+        result = Share.call(n)
+        if result is not None:
+            uc.reg_write(R[0], result & 0xFFFFFFFF)
+            return
     r = 0
     if n.startswith("omx."): dec = Decoder; assert dec.use and dec.comp == arg(0)
     elif n == "OMX_Deinit": assert not Decoder.use
@@ -571,6 +603,7 @@ def on_call(_uc, at, _size, _):
     elif n == "GetProcAddressW":
         symbol = wstr(arg(1))
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
+        if STORY == "egl_shared_noquery" and symbol == "VirtualQuery": r = 0
     elif n == "GetCurrentThread":
         assert current is gui
         r = 1234
@@ -611,10 +644,13 @@ def on_call(_uc, at, _size, _):
         c = dec.comp = alloc(0x80); dec.cb = arg(3); dec.state = 1; dec.inputs = []; dec.free_out = []; dec.buffers = {0: [], 1: []}
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
         if STORY in POOLS: dec.ports[1][4:6] = [POOLS[STORY][0], 3]
+        if STORY in EGL_CASES: dec.ports[1][4:6] = [3, 3]
         if STORY == "tightpool": dec.ports[1][5] = 5
         if STORY in ("widebulk", "widerow", "bulkcadence"): dec.ports[1][5] = 6
         for off, f in ((0x14, "omx.command"), (0x18, "omx.get"), (0x1C, "omx.set"), (0x38, "omx.allocate"), (0x3C, "omx.free"), (0x40, "omx.empty"), (0x44, "omx.fill")): w32(c + off, stub(f))
         w32(arg(0), c)
+    elif n in ("omx.get", "omx.set") and arg(1) == 0x7F004000: r = decoder_reorder(n, arg(2))
+    elif n == "omx.command" and STORY == "reorder_start" and arg(2) == 3 and not dec.freed: r = 0x80001005
     elif n == "omx.command": omx_state(dec, arg(2)) if arg(2) != 2 or dec.state == 3 else setattr(dec, "want_idle", True)
     elif n in ("omx.get", "omx.set"):
         what, a = arg(1), arg(2)
@@ -622,6 +658,14 @@ def on_call(_uc, at, _size, _):
         elif what == 0x02000001:
             p = dec.ports[u32(a + 8)]
             if n == "omx.get": w32(a, *p)
+            elif p[2] and STORY in EGL_CASES and u32(a + 16) in (5, 6):
+                want = u32(a + 16)
+                assert dec.state == 1 and not dec.buffers[1]
+                assert want == 5 or (BUILD_DIRECT and dec.freed), "direct expansion without a previous open"
+                dec.pool_requests.append((dec.freed, want))
+                if want == 6 and STORY == "egl_direct_reject": r = 0x80001005
+                elif want == 6 and STORY == "egl_direct_clamp": p[4] = 5
+                else: p[4] = want
             elif p[2] and STORY in POOLS and u32(a + 16) == 5:
                 # Negotiation may only change the count, while still loaded.
                 proposed = list(struct.unpack("<24I", uc.mem_read(a, 96)))
@@ -873,7 +917,7 @@ class Car:
                 records.extend((struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in settings(*c.size))))
             wait = c.write(*records, struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
             if not wait: c.sent.append(b"".join(b"\0\0\0\1" + u for u in units))
-            rate = 28 if STORY == "input28" else (c.get(c.TOLD + 0x10) or 60)
+            rate = 28 if STORY in ("input28", "route_input28") else (c.get(c.TOLD + 0x10) or 60)
             due = now + (wait or 1000 / rate)
             # The phone runs independently of the simulated upload stalls.
             # In the control case a slower source must not trigger a retest.
@@ -981,7 +1025,8 @@ def decode(d_):
         else:
             for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
             uc.mem_write(u32(out + 8) + p[14] * p[15], b"\xC0" * 8)
-        for at in (0, p[14] * p[15]): uc.mem_write(u32(out + 8) + at + p[14] * 3, bytes((7 * i + d_.made) % 251 for i in range(p[14])))      # a row of its own in each picture
+        row = bytes([d_.made % 251]) * p[14] if STORY == "egl_direct_flat" else bytes((7 * i + d_.made) % 251 for i in range(p[14]))
+        for at in (0, p[14] * p[15]): uc.mem_write(u32(out + 8) + at + p[14] * 3, row)
         Textures.decoded_at[d_.made % 251] = now
         # nAllocLen is absent on some headers. Use the known allocation size
         # only for packed copies. Never expose these buffers to direct upload.
@@ -991,7 +1036,11 @@ def decode(d_):
         if STORY in ("widebounds", "widefilled"):
             filled = PITCH * (864 + 428) - 1    # visible chroma fits, final byte of padding does not
             if STORY == "widebounds": w32(out + 12, filled)
+        if STORY == "egl_shared_short": filled = PITCH * (864 + 428) - 1
+        if STORY == "egl_direct_short": filled -= 1
         w32(out + 0x10, filled); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
+        if STORY == "route_bad_clock" and props.get("testState") == 2 and d_.made % 5 == 0:
+            w32(out + 0x38, 0x12345678, 0x87654321)
         pending.append((u32(d_.cb + 8), (d_.comp, 0, out))); out_at = now
 
 
@@ -1012,6 +1061,7 @@ def emit(signal, *values):
         assert (Textures.active, Textures.bound, Textures.alignment) == (1, [7, 8], 8), "Qt's texture state changed"
         assert Textures.unpack == Textures.qt_unpack, ("Qt's unpack state changed", Textures.unpack)
         assert Textures.reading is None, "partial direct upload"
+        if EGL_MOCK: assert (Share.frame, Share.pack) == (0, 8), "Qt FBO/readback state changed"
 
 
 def advance(ms):
@@ -2440,6 +2490,7 @@ def refused():
 
 
 print("----", STORY)
+load_cases("connect")
 globals()[STORY]()
 broken = [hex(a) for a, n in sizes.items() if bytes(uc.mem_read(a + n, 16)) != b"\xA5" * 16]
 check("no write behind a block of memory", not broken, broken)

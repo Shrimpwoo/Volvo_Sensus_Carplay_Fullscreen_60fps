@@ -7,7 +7,8 @@
 #include "internal.h"
 
 enum { STATE_LOADED = 1, STATE_IDLE = 2, STATE_RUN = 3, CMD_STATE = 0 };
-enum { P_VIDEO_INIT = 0x01000004, P_PORT = 0x02000001, P_FORMAT = 0x06000001, P_STORE_UNIT = 0x7F005000 };
+enum { P_VIDEO_INIT = 0x01000004, P_PORT = 0x02000001, P_FORMAT = 0x06000001,
+       P_STORE_UNIT = 0x7F005000, P_REORDER = 0x7F004000 };
 enum { FLAG_EOS = 1, FLAG_END_OF_FRAME = 0x10, NV12 = 0x15, TRY_LATER = (int)0x80001011 };
 
 typedef struct {                                       /* OMX_BUFFERHEADERTYPE */
@@ -57,8 +58,26 @@ static int deferred;
  * lk protects transitions, upload_guard protects the client's GL read from shut(). */
 static omx_buffer *offered, *reading, *finished;
 static video_frame latest;
-static u32 direct_mode, latest_came, taken_came, offered_at, stream_id, taken_stream;
-unsigned video_stream_id(void) { return __atomic_load_n(&stream_id, __ATOMIC_ACQUIRE); }
+static u32 direct_mode, taken_came, taken_valid, offered_at, stream_id, live_stream, taken_stream;
+static u32 egl_mode;
+static int opening;
+/* EGL_DIRECT and P_REORDER are adapted from Sensus-CarPlay-Core
+ * 460f10a4 (nis057489, GPL-2.0). Unlike that implementation, the drawing
+ * thread must retire the EGL view and signal GPU completion for every
+ * individual lease. Nothing is aged out by a timer or swap callback. */
+enum { LEND_SLOTS = 3 };
+static struct held_image { omx_buffer *b; u32 stream, token; int done; } gpu[LEND_SLOTS];
+static int gpu_count, quarantined, lendable;
+unsigned video_stream_id(void) { return __atomic_load_n(&live_stream, __ATOMIC_ACQUIRE); }
+void video_egl(int mode)
+{
+  if (!work) return;
+  lock_in(&lk);
+  if (!mode || (picture_mode && taken_stream && taken_stream == live_stream))
+    egl_mode = (mode == EGL_SHARED || mode == EGL_DIRECT) ? (u32)mode : 0;
+  lock_out(&lk);
+  if (!mode) SetEvent(filled_event);
+}
 void video_direct(int mode)
 {
   /* A late draw of the old packed texture must not tune a reopened decoder. */
@@ -84,6 +103,23 @@ void video_layout(int out[5])
 /* Per-stream negotiation and bulk comparison, lifetime copy counters.
  * All snapshots use the same lock as publishing a decoded picture. */
 static u32 pool[3], abandoned, copies, copy_time, overlaps, bulk_n[2], bulk_ms[2];
+static u32 reorder_status, reorder_original;
+enum { ORDER_OFF, ORDER_DEFAULT, ORDER_APPLIED, ORDER_UNSUPPORTED, ORDER_REFUSED,
+       ORDER_READBACK, ORDER_SETUP, ORDER_INVERSION, ORDER_STALLED };
+static u32 order_fallback, order_was = ~0u, last_input, order_bad;
+static int unsorted, have_input;
+void video_options(u32 out[6])
+{
+  memset(out, 0, sizeof(u32) * 6);
+  out[5] = ~0u;
+  if (!work) return;
+  lock_in(&lk);
+  if (picture_mode) {
+    out[0] = pool[1]; out[1] = (u32)layout[2]; out[2] = (u32)layout[3];
+    out[3] = reorder_status; out[4] = pool[2]; out[5] = reorder_original;
+  }
+  lock_out(&lk);
+}
 void video_transfer(unsigned out[11])
 {
   for (int i = 0; i < 11; ++i) out[i] = i < 3 ? ~0u : 0;
@@ -151,8 +187,38 @@ static u32 first_port;
 #define MOST 32
 static omx_buffer *in_all[MOST], *out_all[MOST];
 static omx_buffer *in_free[MOST], *out_full[64];
-static u32 output_at[64];                             /* callback time, before any coalescing */
+/* Header ownership changes only on an actual Empty/Fill and its single
+ * matching callback. A duplicate callback cannot steal a live EGL lease. */
+static u8 in_owned[MOST], out_owned[MOST], *out_data[MOST];
+static u32 component_tag;
+static int retained;
 static volatile u32 in_put, in_got, out_put, out_got;
+/* Match OMX timestamps to recent submissions instead of subtracting a
+ * truncated 64-bit timestamp. Tick zero and the 32-bit tick wrap are legal.
+ * A missing, old or repeated stamp has no latency sample. The frame number
+ * is assigned on output before coalescing, so even untimed pictures have
+ * a distinct identity within the decoder generation. All access under lk. */
+typedef struct { u32 number, received, decoded, valid, input; } receipt;
+static receipt output_at[64];
+static struct submission { u64 us; u32 received, pending; } submitted[128];
+static u32 submitted_count, duplicate_ms;
+static receipt came_at(const omx_buffer *b)
+{
+  receipt frame = { .number = out_put + 1, .decoded = GetTickCount() };
+  if (!b->filled) return frame;
+  u64 us = (u64)b->time_hi << 32 | b->time_lo;
+  for (u32 i = 0; i < 128; ++i) {
+    u32 number = submitted_count - i;
+    struct submission *s = &submitted[number % 128];
+    if (!s->pending || s->us != us) continue;
+    s->pending = 0;
+    frame.input = number;
+    frame.received = s->received;
+    frame.valid = frame.decoded - frame.received <= 5000;
+    break;
+  }
+  return frame;
+}
 static u32 fed, fed_bytes, ready_told;
 static u32 image_row, image_rows, visible_bytes;
 static int last_aborted;
@@ -169,8 +235,8 @@ static u32 image_size(u32 row, u32 rows)
 
 static int complete(const omx_buffer *b)
 {
-  u32 capacity = b->room ? b->room : port[1][6];
-  return b->data && visible_bytes && b->offset <= capacity &&
+  u32 capacity = b->room && b->room < port[1][6] ? b->room : port[1][6];
+  return b->data && visible_bytes && (u32)b->data <= ~0u - capacity && b->offset <= capacity &&
          b->filled >= visible_bytes && b->filled <= capacity - b->offset;
 }
 
@@ -184,21 +250,53 @@ static int newer_output(u32 from)
 
 static int on_omx_event(omx *h, void *app, u32 event, u32 a, u32 b, void *p)
 {
-  (void)h; (void)app; (void)p;
+  (void)p;
+  if (h != dec || (app && (u32)app != component_tag)) return 0;
   if (event == 0) { LOGD("[video] done: command %u, %u", a, b); if (a == CMD_STATE) { at_state = b; SetEvent(state_event); } }
   else if (event == 1) { LOGE("[video] the decoder reports error %x (%u)", a, b); if (a != 0x80001005u) broken++; }
   else if (event == 3) LOG("[video] the decoder has new settings for port %u (%x)", a, b);
   else LOGD("[video] decoder event %u: %x %x", event, a, b);
   return 0;
 }
-static int on_emptied(omx *h, void *app, omx_buffer *b) { (void)h; (void)app; lock_in(&lk); in_free[in_put++ % MOST] = b; lock_out(&lk); SetEvent(room); return 0; }
+static u32 buffer_index(omx_buffer *const *buffers, omx_buffer *b)
+{
+  if (b) for (u32 i = 0; i < MOST; ++i) if (buffers[i] == b) return i;
+  return MOST;
+}
+static int current_component(omx *h, void *app)
+{
+  return picture_mode && h == dec && (!app || (u32)app == component_tag);
+}
+static int on_emptied(omx *h, void *app, omx_buffer *b)
+{
+  lock_in(&lk);
+  u32 i = current_component(h, app) ? buffer_index(in_all, b) : MOST;
+  if (i < MOST && in_owned[i]) { in_owned[i] = 0; in_free[in_put++ % MOST] = b; }
+  lock_out(&lk);
+  SetEvent(room);
+  return 0;
+}
 static int on_filled(omx *h, void *app, omx_buffer *b)
 {
-  (void)h; (void)app;
   lock_in(&lk);
-  if (picture_mode) {
+  u32 i = current_component(h, app) ? buffer_index(out_all, b) : MOST;
+  if (i < MOST && out_owned[i]) {
+    out_owned[i] = 0;
+    if (b->data != out_data[i]) b->filled = 0;
     if (b->filled) __atomic_add_fetch(&outputs, 1u, __ATOMIC_RELAXED);
-    output_at[out_put % 64] = GetTickCount();
+    receipt stamp = came_at(b);
+    if (unsorted && stamp.valid) {
+      /* Match submission identities rather than wall times: the input
+       * tick can repeat and can wrap while this stream is running. */
+      if (have_input && (int)(stamp.input - last_input) <= 0) {
+        __atomic_store_n(&order_bad, 1, __ATOMIC_RELEASE);
+        b->filled = 0;                               /* recycle, never paint a reversal */
+      } else {
+        last_input = stamp.input;
+        have_input = 1;
+      }
+    }
+    output_at[out_put % 64] = stamp;
     out_full[out_put++ % 64] = b;
   }
   lock_out(&lk);
@@ -230,12 +328,18 @@ static int shut(void)
 {
   if (!dec) return 0;
   LOG("[video] closing the decoder, %u pictures were given to it, %u kB", fed, fed_bytes >> 10);
-  /* Finish the current output copy and return before changing OMX state.
-   * A deferred output belongs to the queue, never to a sleeping worker. */
-  lock_in(&handoff);
-  lock_in(&upload_guard);
+  /* Close admission first. The worker takes handoff -> lk, the renderer
+   * takes upload_guard -> lk. Drain those two guards separately, never
+   * wait for another thread while owning one of its locks. Both threads
+   * check picture_mode under lk before taking any new client memory. */
   lock_in(&lk);
-  picture_mode = deferred = is_fresh = 0;
+  picture_mode = 0;
+  __atomic_store_n(&live_stream, 0, __ATOMIC_RELEASE);
+  lock_out(&lk);
+  lock_in(&handoff); lock_out(&handoff);
+  lock_in(&upload_guard); lock_out(&upload_guard);
+  lock_in(&lk);
+  deferred = is_fresh = 0;
   offered = reading = finished = 0;
   memset(&latest, 0, sizeof latest);
   out_got = out_put;
@@ -243,21 +347,48 @@ static int shut(void)
    * returned. Reserve that slot across a quick reopen until the next take. */
   newest = -1;
   lock_out(&lk);
-  lock_out(&upload_guard);
-  lock_out(&handoff);
   SetEvent(filled_event);
-  if (at_state == STATE_RUN && !go_to(STATE_IDLE, "idle")) reached(STATE_IDLE, "idle");
-  if (at_state == STATE_IDLE) go_to(STATE_LOADED, "loaded");
+#if S90_SHARED
+  /* No decoder lock may be held across Qt cleanup. A missed shutdown
+   * notification is not evidence that the GPU has finished. An app-owned
+   * shared surface no longer refers to OMX, but every direct loan does. */
+  screen_buffers_gone(stream_id);
+  lock_in(&lk);
+  for (int i = 0; i < LEND_SLOTS; ++i) {
+    if (gpu[i].b && gpu[i].done) { gpu[i].b = 0; --gpu_count; }
+  }
+  int unsafe = retained = gpu_count || quarantined;
+  lock_out(&lk);
+  if (unsafe) {
+    LOG("[video] decoder retained until GPU release, stream=%u", stream_id);
+    return -1;
+  }
+#endif
+  if (at_state == STATE_RUN && (go_to(STATE_IDLE, "idle") || !reached(STATE_IDLE, "idle"))) return -1;
+  if (at_state == STATE_IDLE && go_to(STATE_LOADED, "loaded")) return -1;
   for (int i = 0; i < MOST; i++) {
     if (in_all[i]) dec->release(dec, first_port, in_all[i]);
     if (out_all[i]) dec->release(dec, first_port + 1, out_all[i]);
     in_all[i] = out_all[i] = 0;
   }
-  reached(STATE_LOADED, "loaded");
+  if (!reached(STATE_LOADED, "loaded")) return -1;
   int e = lib.release(dec), f = __sync_sub_and_fetch(&omx_open, 1) == 0 && lib.deinit ? lib.deinit() : 0;
   LOGD("[video] released: %x %x", e, f);
   dec = 0;
   return e;
+}
+
+/* A delayed signal after the GUI cleanup window is still meaningful.
+ * Drain an inactive decoder on the decoder thread without waiting for a
+ * reconnect, and without repeatedly waiting on a never-signalled fence. */
+static int late_release(void)
+{
+  if (!retained || quarantined) return 0;
+  lock_in(&lk);
+  int ready = 1;
+  for (int i = 0; i < LEND_SLOTS; ++i) if (gpu[i].b && !gpu[i].done) ready = 0;
+  lock_out(&lk);
+  return ready;
 }
 
 /* Only the decoder thread changes this policy. On failure, use the original
@@ -265,33 +396,82 @@ static int shut(void)
  * The component may accept SetParameter but ignore or clamp its value. */
 enum { POOL_DEFAULT, POOL_RAISED, POOL_CLAMPED, POOL_REFUSED, POOL_SETUP, POOL_STALLED };
 enum { TARGET_BUFFERS = 5 };
-static u32 original_count, pool_fallback;
+static u32 original_count, original_min, pool_target, pool_fallback;
 static int expanded;
 static int full_picture(void)
 {
   return now.cw == FULL_W && now.ch == FULL_H && !now.x && !now.y;
 }
 
+/* MemoryKB=65536. Keep the two OMX ports within 16 MiB before trying
+ * optional extra buffers. The rest reserves 13 MiB for the 25 input
+ * slots and ring, 5 for packed fallback, 5 for shared surfaces, 4 for
+ * textures/recovery and 21 for Qt, stacks, the driver, probes and QR.
+ * Count is validated before multiplying. Check actual allocation sizes
+ * again after AllocateBuffer; capacities are not valid output lengths. */
+enum { PORT_BUDGET = 16 * 1024 * 1024 };
+static int fits(u32 count)
+{
+  u32 inputs = port[0][4], in_size = port[0][6], out_size = port[1][6];
+  if (!inputs || !in_size || !count || !out_size || in_size > PORT_BUDGET / inputs) return 0;
+  return out_size <= (PORT_BUDGET - inputs * in_size) / count;
+}
+
+#if S90_DIRECT
+static int direct_candidate;
+static int can_lend(void)
+{
+  const u32 *p = port[1];
+  if (!direct_candidate || p[4] < p[5] + LEND_SLOTS || !fits(p[4])) return 0;
+  u32 left = PORT_BUDGET, bytes = p[14] * p[15] * 3 / 2;
+  for (int k = 0; k < 2; ++k) for (u32 i = 0; i < port[k][4]; ++i) {
+    omx_buffer *b = (k ? out_all : in_all)[i];
+    if (!b->data || !b->room || b->room > left || (u32)b->data > ~0u - b->room) return 0;
+    if (k && ((u32)b->data % 16 || b->room < bytes || b->room > p[6])) return 0;
+    left -= b->room;
+  }
+  return 1;
+}
+#endif
+
 static int select_pool(u32 report[3])
 {
   u32 *p = port[1];
   report[0] = p[4]; report[1] = 0; report[2] = POOL_DEFAULT;
-  if (!full_picture() || p[5] != 3) return 1;
+  lendable = 0;
+#if S90_DIRECT
+  direct_candidate = 0;
+#endif
+  if (!full_picture() || !p[5] || p[5] > p[4]) return 1;
   if (pool_fallback) {
-    report[0] = original_count; report[1] = TARGET_BUFFERS; report[2] = pool_fallback;
+    if (p[5] != original_min) return 1;
+    report[0] = original_count; report[1] = pool_target; report[2] = pool_fallback;
     return p[4] == original_count;
   }
-  if ((p[4] != 3 && p[4] != 4) || p[20] != NV12 ||
+  if (p[20] != NV12 ||
       p[12] != (u32)now.w || p[13] != (u32)now.h ||
       p[14] < FULL_W || p[14] > MAX_PITCH || (p[14] & 3) ||
       p[15] < FULL_H || p[15] > 8192 || (p[15] & 1) ||
       p[6] < p[14] * (p[15] + FULL_H / 2)) return 1;
 
-  original_count = p[4];
-  report[1] = TARGET_BUFFERS;
+  u32 target = TARGET_BUFFERS;
+#if S90_DIRECT
+  /* A successful shared trial can influence the NEXT decoder only. Never
+   * renegotiate in flight. A clamped pool may still support legacy DIR. */
+  if (p[14] == 768 && p[15] <= 1024 && p[5] <= MOST - LEND_SLOTS &&
+      p[6] >= p[14] * p[15] * 3 / 2 && fits(p[5] + LEND_SLOTS) && screen_can_lend()) {
+    target = p[5] + LEND_SLOTS;
+    direct_candidate = 1;
+    if (p[4] >= target) return 1;
+  } else
+#endif
+  if (p[5] != 3 || (p[4] != 3 && p[4] != 4) || !fits(target)) return 1;
+
+  original_count = p[4]; original_min = p[5];
+  pool_target = report[1] = target;
   u32 request[PORT_WORDS], actual[PORT_WORDS] = { 0x60, 0, first_port + 1 };
   memcpy(request, p, sizeof request);
-  request[4] = TARGET_BUFFERS;
+  request[4] = target;
   expanded = 1;                                      /* any uncertainty requires a fresh component */
   int err = dec->set(dec, P_PORT, request);
   if (dec->get(dec, P_PORT, actual)) return 0;
@@ -304,10 +484,40 @@ static int select_pool(u32 report[3])
     report[2] = pool_fallback = POOL_REFUSED;
     return 1;
   }
-  if (err || actual[4] < original_count || actual[4] > TARGET_BUFFERS) return 0;
-  report[2] = actual[4] == TARGET_BUFFERS ? POOL_RAISED : POOL_CLAMPED;
+  if (err || actual[4] < original_count || actual[4] > target || !fits(actual[4])) return 0;
+  report[2] = actual[4] == target ? POOL_RAISED : POOL_CLAMPED;
   memcpy(p, actual, sizeof actual);
   return 1;
+}
+
+/* Renesas' P_STORE_UNIT controls the INPUT framing. P_REORDER is a
+ * distinct OUTPUT setting. Only change a known enabled value on the
+ * central full-size NV12 stream. After an ambiguous write start over
+ * with a clean component, before the initial SPS/IDR has been submitted. */
+static u32 select_order(void)
+{
+#if S90_REORDER
+  const u32 *p = port[1];
+  if (!full_picture() || p[20] != NV12 || p[12] != (u32)now.w || p[13] != (u32)now.h ||
+      p[14] < FULL_W || p[14] > MAX_PITCH || p[15] < FULL_H || p[15] > 1024 ||
+      (p[15] & 1) || p[6] < p[14] * (p[15] + FULL_H / 2)) return ORDER_OFF;
+  if (order_fallback) return order_fallback;
+  u32 order[4] = { 16, 0, first_port + 1, ~0u };
+  order_was = ~0u;
+  if (dec->get(dec, P_REORDER, order) || order[0] != 16 || order[2] != first_port + 1 || order[3] > 1)
+    return order_fallback = ORDER_UNSUPPORTED;
+  if (!(order_was = order[3])) return ORDER_DEFAULT;
+  order[3] = 0;
+  int error = dec->set(dec, P_REORDER, order);
+  u32 actual[4] = { 16, 0, first_port + 1, ~0u };
+  if (!dec->get(dec, P_REORDER, actual) && actual[0] == 16 && actual[2] == first_port + 1) {
+    if (actual[3] == order_was) return order_fallback = ORDER_REFUSED;
+    if (!error && actual[3] == 0) return ORDER_APPLIED;
+  }
+  return order_fallback = ORDER_READBACK;
+#else
+  return ORDER_OFF;
+#endif
 }
 
 #define TRY(what, call) do { int e_ = (call); LOGD("[video] " what ": %x", e_); if (e_) { LOGE("[video] " what " failed: %x", e_); return 0; } } while (0)
@@ -316,7 +526,8 @@ static int setup_decoder(int w, int h)
 {
   u32 init[4] = { 16, 0 }, unit[4] = { 16, 0 };
   u32 report[3];
-  expanded = 0;
+  expanded = unsorted = have_input = 0;
+  __atomic_store_n(&order_bad, 0, __ATOMIC_RELAXED);
   if (!lib.dll) {
     if (!(lib.dll = dll_load("libomxr_core.dll"))) return 0;
     lib.init = dll_function(lib.dll, "OMX_Init"); lib.deinit = dll_function(lib.dll, "OMX_Deinit");
@@ -327,10 +538,14 @@ static int setup_decoder(int w, int h)
   broken = 0; at_state = STATE_LOADED;
   lock_in(&lk);
   in_put = in_got = out_put = out_got = 0;
+  memset(in_owned, 0, sizeof in_owned); memset(out_owned, 0, sizeof out_owned);
+  submitted_count = duplicate_ms = 0;
+  memset(submitted, 0, sizeof submitted);
   lock_out(&lk);
   fed = fed_bytes = ready_told = 0;
   TRY("OMX_Init", lib.init());
-  TRY("OMX_GetHandle", lib.get(&dec, "OMX.RENESAS.VIDEO.DECODER.H264", 0, (void *)callbacks));
+  if (++component_tag == 0) ++component_tag;
+  TRY("OMX_GetHandle", lib.get(&dec, "OMX.RENESAS.VIDEO.DECODER.H264", (void *)component_tag, (void *)callbacks));
   if (!dec) return 0;
   __sync_add_and_fetch(&omx_open, 1);
   TRY("video ports", dec->get(dec, P_VIDEO_INIT, init));
@@ -344,7 +559,7 @@ static int setup_decoder(int w, int h)
     show_port("as it was", p);
     p[12] = (u32)w; p[13] = (u32)h;
     if (i) { p[14] = (u32)((w + 31) & ~31); p[15] = (u32)((h + 31) & ~31); p[20] = NV12; }
-    if (i && full_picture() && pool_fallback && p[5] == 3) p[4] = original_count;
+    if (i && full_picture() && pool_fallback && p[5] == original_min) p[4] = original_count;
     TRY("port settings wanted", dec->set(dec, P_PORT, p));
   }
   u32 f[7] = { 0x1C, 0, first_port + 1, 0, 0, NV12, 0 };
@@ -357,16 +572,27 @@ static int setup_decoder(int w, int h)
   for (u32 i = 0; i < 2; i++) { port[i][0] = 0x60; port[i][2] = first_port + i; TRY("port settings read back", dec->get(dec, P_PORT, port[i])); show_port("now", port[i]); }
   if (port[0][4] > MOST || port[1][4] > MOST || !port[0][4] || !port[1][4]) { LOGE("[video] a number of buffers that cannot be"); return 0; }
 
+  int first_order = !order_fallback;
+  u32 order = select_order();
+  unsorted = order == ORDER_APPLIED || (first_order && order == ORDER_READBACK);
+  if (order != ORDER_OFF)
+    LOG("[video] reorder original=%d result=%u", (int)order_was, order);
+  if (unsorted && order == ORDER_READBACK) return 0;
   if (!select_pool(report)) return 0;
   if (go_to(STATE_IDLE, "idle")) return 0;
   for (u32 k = 0; k < 2; k++) for (u32 i = 0; i < port[k][4]; i++) {
     omx_buffer *b = 0;
     int r = dec->allocate(dec, &b, first_port + k, 0, port[k][6]);
     if (r || !b) { LOGE("[video] buffer %u of port %u: %x", i, first_port + k, r); return 0; }
-    if (!i) LOGD("[video] buffers of port %u: header size %x version %x, %u bytes at %x", first_port + k, b->size, b->version, b->room, (u32)b->data);
+    if (!i) LOGD("[video] buffers of port %u: header size %x version %x, %u bytes", first_port + k, b->size, b->version, b->room);
     (k ? out_all : in_all)[i] = b;
+    if (k) out_data[i] = b->data;
     if (!k) { lock_in(&lk); in_free[in_put++ % MOST] = b; lock_out(&lk); }
   }
+#if S90_DIRECT
+  lendable = can_lend();
+  if (direct_candidate) LOG("[video] lendable=%d actual=%u minimum=%u", lendable, port[1][4], port[1][5]);
+#endif
   if (!reached(STATE_IDLE, "idle")) return 0;
   if (go_to(STATE_RUN, "running") || !reached(STATE_RUN, "running")) return 0;
   lock_in(&lk);
@@ -383,17 +609,20 @@ static int setup_decoder(int w, int h)
   image_rows = out[15] ? out[15] : out[13];
   visible_bytes = image_size(image_row, image_rows);
   last_aborted = 0;
-  taken_stream = 0;
+  taken_stream = egl_mode = 0;
   memcpy(pool, report, sizeof pool);
+  reorder_status = order; reorder_original = order ? order_was : ~0u;
   bulk_n[0] = bulk_n[1] = bulk_ms[0] = bulk_ms[1] = 0;
   __atomic_store_n(&direct_mode, TRANSFER_PACK, __ATOMIC_RELEASE);
+  if (++stream_id == 0) ++stream_id;
+  if (wanted && opening == asked) __atomic_store_n(&live_stream, stream_id, __ATOMIC_RELEASE);
   picture_mode = 1;                                   /* accept callbacks from the initial FillThisBuffer calls */
   lock_out(&lk);
   for (u32 i = 0; i < port[1][4]; i++) {
+    lock_in(&lk); out_owned[i] = 1; lock_out(&lk);
     int r = dec->fill(dec, out_all[i]);
     if (r) { LOGE("[video] giving output buffer %u: %x", i, r); return 0; }
   }
-  __atomic_add_fetch(&stream_id, 1u, __ATOMIC_RELEASE);
   LOG("[video] the decoder runs, output buffers default=%u request=%u result=%u", report[0], report[1], report[2]);
   return 1;
 }
@@ -401,11 +630,12 @@ static int setup_decoder(int w, int h)
 static int open_decoder(int w, int h)
 {
   if (setup_decoder(w, h)) return 1;
-  if (!expanded) return 0;
+  if (!expanded && !unsorted) return 0;
   /* No compressed data has been submitted. Reopen once with the original
    * count, retaining the initial SPS and first picture in the input queue. */
-  pool_fallback = POOL_SETUP;
-  LOG("[video] optional pool setup failed, reopening with %u outputs", original_count);
+  if (expanded) pool_fallback = POOL_SETUP;
+  if (unsorted && !order_fallback) order_fallback = ORDER_SETUP;
+  LOG("[video] optional setup failed, reopen pool=%u reorder=%u", pool_fallback, order_fallback);
   if (shut()) return 0;
   return setup_decoder(w, h);
 }
@@ -426,7 +656,14 @@ static omx_buffer *free_input(void)
 static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
 {
   u32 at = 0, all = an + bn;
-  u64 us = (u64)ts * 1000u;
+  /* The ring can be drained several pictures in the same millisecond.
+   * Preserve the millisecond supplied by the reader, disambiguating ties
+   * in the otherwise unused microsecond portion of the OMX timestamp. */
+  lock_in(&lk);
+  duplicate_ms = submitted_count && submitted[submitted_count % 128].received == ts ? (duplicate_ms + 1) % 1000 : 0;
+  u64 us = (u64)ts * 1000u + duplicate_ms;
+  submitted[++submitted_count % 128] = (struct submission){ us, ts, 1 };
+  lock_out(&lk);
   while (at < all) {
     omx_buffer *q = free_input();
     if (!q) return 0;
@@ -441,11 +678,16 @@ static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
     q->filled = n; q->offset = 0; q->ticks = 0;
     q->time_lo = (u32)us; q->time_hi = (u32)(us >> 32);
     q->flags = at == all ? FLAG_END_OF_FRAME : 0;
+    u32 index = buffer_index(in_all, q);
+    if (index >= MOST) return 0;
+    lock_in(&lk); in_owned[index] = 1; lock_out(&lk);
     int e;
     for (int i = 0; (e = dec->empty(dec, q)) == TRY_LATER && i < 100; i++) Sleep(5);
     if (e) {
       LOGE("[video] the decoder does not take %u bytes: %x", n, e);
-      lock_in(&lk); in_free[in_put++ % MOST] = q; lock_out(&lk);
+      lock_in(&lk);
+      if (in_owned[index]) { in_owned[index] = 0; in_free[in_put++ % MOST] = q; }
+      lock_out(&lk);
       return 0;
     }
   }
@@ -459,7 +701,7 @@ static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
 static int pool_stalled(void)
 {
   static u32 last_count, last_fed, since;
-  if (!expanded || !fed) return 0;
+  if ((!expanded && !unsorted) || !fed) return 0;
   u32 count = video_buffered(), t = GetTickCount();
   if (fed == 1 || count != last_count) {
     last_count = count; last_fed = fed; since = t;
@@ -474,15 +716,17 @@ static DWORD decoder(void *unused)
   static u8 config[1024];
   struct input_slot current = {0};
   u32 config_n = 0, config_all = 0;
-  int seen = 0, open = 0, bad = 0;
+  int seen = 0, open = 0, bad = 0, restarted = 0;
   (void)unused;
   touch_stack(16);
   for (;;) {
     WaitForSingleObject(work, 250);
+    if (late_release()) shut();
     if (seen != asked) {
       seen = asked;
-      shut();
-      config_n = config_all = 0; open = 0; bad = 0;
+      open = shut() ? -1 : 0;
+      if (open < 0) video_failed = 1;
+      config_n = config_all = 0; bad = restarted = 0;
       lock_in(&lk);
       if (!wanted) { newest = -1; is_fresh = 0; slot_out = slot_in; }
       lock_out(&lk);
@@ -496,8 +740,18 @@ static DWORD decoder(void *unused)
       struct input_slot spare = current;
       current = slot[i];
       slot[i] = spare;
-      if (!open) now = want;
+      if (!open) { now = want; opening = seen; }
       lock_out(&lk);
+      /* Detect a reversal before handing this access unit to the old
+       * decoder. In particular it may be the last picture before a long
+       * pause. No new input means no interruption of the displayed image. */
+      if (open > 0 && unsorted && __atomic_load_n(&order_bad, __ATOMIC_ACQUIRE)) {
+        order_fallback = ORDER_INVERSION;
+        LOG("[video] restart pool=%u reorder=%u", pool_fallback, order_fallback);
+        if (shut() || restarted++) { video_failed = 1; open = -1; }
+        else open = 0;
+        bad = 0; config_n = config_all;
+      }
       if (!open) {
         open = open_decoder(now.w, now.h) ? 1 : -1;
         if (open < 0) { LOGE("[video] there will be no picture"); video_failed = 1; shut(); }
@@ -509,12 +763,13 @@ static DWORD decoder(void *unused)
       } else if (open > 0) {
         if (fed < 3 || current.n > 200000) { char h[80]; LOGD("[video] picture %u, %u bytes, time %u: %s", fed, current.n, current.ts, hex_text(h, sizeof h, current.p, current.n, 16)); }
         if (give(config, config_n, current.p, current.n, current.ts)) { config_n = 0; bad = 0; } else bad++;
-        if (bad >= (expanded ? 2 : 4) || broken > 20 || pool_stalled()) {
-          if (expanded) {
-            pool_fallback = POOL_STALLED;
-            LOG("[video] decoder stalled, reopening with %u outputs", original_count);
-          } else LOGE("[video] the decoder is started anew");
-          if (shut()) { video_failed = 1; open = -1; }
+        if (bad >= ((expanded || unsorted) ? 2 : 4) || broken > 20 || pool_stalled()) {
+          if (expanded) pool_fallback = POOL_STALLED;
+          if (unsorted) order_fallback = ORDER_STALLED;
+          LOG("[video] restart pool=%u reorder=%u", pool_fallback, order_fallback);
+          /* A quiet screen never reaches here. One runtime retry per
+           * stream, with the affected options disabled for this process. */
+          if (shut() || restarted++) { video_failed = 1; open = -1; }
           else open = 0;
           bad = 0; config_n = config_all;
         }
@@ -569,7 +824,7 @@ void video_drawn(void)
 {
   lock_in(&lk);
   u32 a = GetTickCount() - taken_came;
-  if (a <= 5000) {
+  if (taken_valid && a <= 5000) {
     stats.drawn += a; stats.draws++;
     if (a > stats.max_draw) stats.max_draw = a;
   }
@@ -582,17 +837,16 @@ void video_drawn(void)
   LOG("[copy] n=%u avg=%u max=%u slow=%u skipped=%u replaced=%u", s.copies,
       s.copies ? (s.copy_ms + s.copies / 2) / s.copies : 0, s.max_copy, s.slow, s.skipped, s.replaced);
 }
-static u32 came_at(const omx_buffer *b)               /* give() has put it there, and the decoder hands it on */
-{
-  u32 now = GetTickCount();
-  u64 us = (u64)now * 1000u - ((u64)b->time_hi << 32 | b->time_lo);
-  return us >> 32 ? 0 : now - (u32)us / 1000u;         /* a division of 64 bits is not to be had here */
-}
 
 /* Called only by the picture worker with handoff held and lk released. */
 static void recycle(omx_buffer *b)
 {
   if (!b) return;
+  lock_in(&lk);
+  u32 index = buffer_index(out_all,b);
+  if (!picture_mode || index >= MOST || out_owned[index]) { lock_out(&lk); return; }
+  out_owned[index] = 1;
+  lock_out(&lk);
   b->filled = 0; b->offset = 0; b->flags = 0;
   int e = dec->fill(dec, b);
   if (e) LOGE("[video] giving an output buffer back: %x", e);
@@ -624,17 +878,17 @@ static int superseded(void)
 
 /* Publish while holding lk. An untaken direct candidate can be returned now.
  * A candidate already in use has moved to reading and is never recycled here. */
-static void publish(omx_buffer *b, omx_buffer *loan, const video_frame *f, int index, u32 decoded_at)
+static void publish(omx_buffer *loan, const video_frame *f, int index)
 {
+  if (!picture_mode || !f->stream || f->stream != live_stream) { lock_out(&lk); return; }
   omx_buffer *stale = offered;
   if (is_fresh) {
     stats.replaced++;
     __atomic_add_fetch(&replaced_total, 1u, __ATOMIC_RELAXED);
   }
   latest = *f;
-  latest_came = came_at(b);
   offered = loan;
-  offered_at = decoded_at;
+  offered_at = f->decoded;
   newest = index;
   is_fresh = 1;
   published_at = GetTickCount();
@@ -645,20 +899,108 @@ static void publish(omx_buffer *b, omx_buffer *loan, const video_frame *f, int i
   if (video_came) video_came();
 }
 
-/* True transfers ownership of b until replacement or upload completion. */
-static int keep(omx_buffer *b, u32 decoded_at)
+/* Allocate at most four packed fallback slots for the entire lifetime.
+ * carplay.c rejects pictures larger than FULL_W x FULL_H. In particular a
+ * 748x480 -> full-size transition must not orphan the first four slots. */
+static int reserve_pictures(void)
+{
+  if (picture_room) return 1;
+  const u32 bytes = MAX_PITCH * FULL_H * 3 / 2;
+  for (int i = 0; i < 4; ++i) {
+    picture[i] = ihu_alloc(bytes);
+    if (!picture[i]) {
+      while (i) { --i; ihu_free(picture[i]); picture[i] = 0; }
+      LOGE("[video] no memory for pictures");
+      return 0;
+    }
+  }
+  picture_room = bytes;
+  return 1;
+}
+
+#if S90_SHARED
+/* Only an OMX allocation can be offered to EGL; never a cropped pointer
+ * or a packed slot whose row padding and chroma origin were discarded.
+ * Each loan has a distinct identity even when OMX reuses its address. */
+static u32 lease;
+static int offer_image(omx_buffer *b, video_frame *f)
 {
   const u32 *p = port[1];
-  u32 row = image_row, rows = image_rows, w = (u32)now.cw, h = (u32)now.ch, t = GetTickCount(), need;
+  u32 pitch = (u32)f->pitch;
+  if (!full_picture() || !f->stream || !b->room || b->room > p[6] || p[20] != NV12 ||
+      p[12] != (u32)now.w || p[13] != (u32)now.h || p[14] != pitch || p[15] != f->rows ||
+      pitch < FULL_W || pitch > MAX_PITCH || pitch % 4 ||
+      f->rows < FULL_H || f->rows > 1024 || f->rows % 2 || (u32)f->y % 16 ||
+      f->extent < pitch * (f->rows + FULL_H / 2)) return 0;
+  lock_in(&lk);
+  if (!egl_mode || reading || finished || f->stream != live_stream || gpu_count == LEND_SLOTS) {
+    lock_out(&lk); return 0;
+  }
+  f->route = EGL_SHARED;
+  if (egl_mode == EGL_DIRECT && lendable && pitch == 768 &&
+      f->extent >= pitch * f->rows * 3 / 2) f->route = EGL_DIRECT;
+  if (++lease == 0) ++lease;
+  f->token = lease;
+  publish(b, f, -1);
+  return 1;
+}
+
+/* The screen can disappear while a new picture is waiting. Give back even
+ * the last loan on a 3/3 port by preserving it in a private slot. This is
+ * exclusively for untaken offers. It never revokes a client or GPU read.
+ * handoff excludes OMX refill while the render thread may also take a
+ * read-only snapshot of the offer. Keep the same publication and number. */
+static int pack_if_hidden(u32 *wait)
+{
+  if (!offered || latest.route < EGL_SHARED || newer_output(out_got)) return 0;
+  u32 age = GetTickCount() - published_at;
+  if (egl_mode && age < 80) { *wait = 80 - age; return 0; }
+  omx_buffer *b = offered;
+  video_frame f = latest;
+  int to = showing == 0 ? 1 : 0;
+  lock_out(&lk);
+  u8 *dst = picture[to];
+  u32 begin = GetTickCount();
+  copy_rows(dst, f.y, FULL_H, FULL_W, (u32)f.pitch, 1);
+  copy_rows(dst + FULL_W * FULL_H, f.uv, FULL_H / 2, FULL_W, (u32)f.pitch, 1);
+  u32 ms = GetTickCount() - begin;
+  lock_in(&lk);
+  ++copies; copy_time += ms;
+  if (offered == b) {
+    latest.y = dst; latest.uv = dst + FULL_W * FULL_H;
+    latest.pitch = FULL_W; latest.rows = FULL_H; latest.extent = latest.allocated = FULL_W * FULL_H * 3 / 2;
+    latest.route = ROUTE_ROW; latest.direct = 0; latest.token = 0;
+    latest.copy = ms; latest.age = begin - f.decoded;
+    newest = to; offered = 0;
+  } else b = 0;
+  lock_out(&lk);
+  recycle(b);
+  return 1;
+}
+#endif
+
+/* True transfers ownership of b until replacement or upload completion. */
+static int keep(omx_buffer *b, const receipt *stamp)
+{
+  const u32 *p = port[1];
+  u32 row = image_row, rows = image_rows, w = (u32)now.cw, h = (u32)now.ch, t = GetTickCount();
   static u32 slow, most, sum, count;
   int to;
-  if (!complete(b)) {
+  if (!complete(b) || w > FULL_W || h > FULL_H) {
     LOGE("[video] short NV12 buffer: %u bytes, row %u, rows %u", b->room, row, rows);
     return 0;
   }
   const u8 *y = b->data + b->offset + row * (u32)now.y + (u32)now.x;
   const u8 *uv = b->data + b->offset + row * rows + row * (u32)(now.y / 2) + (u32)now.x;
-  video_frame f = { y, uv, (int)w, (int)h, (int)row, 1, 1, 0, 0, PACKED };
+  video_frame f = { .y = y, .uv = uv, .w = (int)w, .h = (int)h, .pitch = (int)row,
+                    .fresh = 1, .direct = 1, .path = PACKED, .route = ROUTE_DIR,
+                    .stream = video_stream_id(), .number = stamp->number, .received = stamp->received,
+                    .decoded = stamp->decoded, .valid = stamp->valid, .rows = rows,
+                    .extent = b->filled, .allocated = b->room ? b->room - b->offset : 0 };
+  if (!reserve_pictures()) return 0;
+#if S90_SHARED
+  if (offer_image(b, &f)) return 1;
+#endif
   u32 mode = __atomic_load_n(&direct_mode, __ATOMIC_ACQUIRE);
   /* The ordinary packed path reads only the visible bytes. Both wide paths
    * read the last UV row's padding too. Verify its *entire* extent against
@@ -676,24 +1018,13 @@ static int keep(omx_buffer *b, u32 decoded_at)
   }
   else {
     lock_in(&lk);
-    if (!reading && !finished) {
-      publish(b, b, &f, -1, decoded_at);
+    if (!reading && !finished && gpu_count < LEND_SLOTS) {
+      publish(b, &f, -1);
       return 1;
     }
     f.path = LOAN_BUSY;
     bulk = wide;                                      /* keep both texture allocations at the same width */
     lock_out(&lk);
-  }
-  /* Reserve room for the bounded wide trial up front. Do not allocate
-   * a second four-frame pool when a stream first switches away from rows. */
-  need = (w == FULL_W && h == FULL_H ? MAX_PITCH : w) * h * 3 / 2;
-  if (picture_room < need) {
-    lock_in(&lk);
-    newest = showing = -1;
-    for (int i = 0; i < 4; i++) picture[i] = ihu_alloc(need);     /* the old ones are left: one may be on its way to the screen */
-    picture_room = picture[0] && picture[1] && picture[2] && picture[3] ? need : 0;
-    lock_out(&lk);
-    if (!picture_room) { LOGE("[video] no memory for pictures"); return 0; }
   }
   lock_in(&lk);
   for (to = 0; to == newest || to == showing; to++) ;
@@ -741,8 +1072,10 @@ static int keep(omx_buffer *b, u32 decoded_at)
   if (copied > 15) stats.slow++;
   f.pitch = (int)(bulk ? row : w);
   f.y = picture[to]; f.uv = picture[to] + f.pitch * h; f.direct = 0;
-  f.age = begin - decoded_at; f.copy = copied;
-  publish(b, 0, &f, to, decoded_at);
+  f.route = bulk ? ROUTE_PAD : ROUTE_ROW;
+  f.rows = h; f.extent = f.allocated = (u32)f.pitch * h * 3 / 2;
+  f.age = begin - f.decoded; f.copy = copied;
+  publish(0, &f, to);
   t = GetTickCount() - t;
   if (!bulk) way_took(copied);
   if (t > most) most = t;
@@ -757,7 +1090,7 @@ static int keep(omx_buffer *b, u32 decoded_at)
  * copy would be useful. Never slide this deadline on incoming frames. Return
  * superseded buffers immediately. A take, flush or new output wakes the worker.
  * No extra buffer is retained on top of a direct loan or without a spare. */
-static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
+static omx_buffer *next_output(u32 *wait, int *newer, receipt *stamp)
 {
   deferred = 0;
   if (!picture_mode || out_got == out_put) return 0;
@@ -789,7 +1122,7 @@ static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
       }
     }
   }
-  *decoded_at = output_at[out_got % 64];
+  *stamp = output_at[out_got % 64];
   out_got++;
   return b;
 }
@@ -799,11 +1132,26 @@ static DWORD taker(void *unused)
   (void)unused;
   touch_stack(8);
   for (;;) {
-    u32 wait = 250, decoded_at = 0;
+    u32 wait = 250;
+    receipt stamp;
     int newer = 0;
     lock_in(&handoff);
     lock_in(&lk);
-    if (finished) {
+    /* Completed leases go back on this worker, never on Qt's thread. */
+    omx_buffer *retired = 0;
+    for (int i = 0; i < LEND_SLOTS; ++i) if (picture_mode && gpu[i].b && gpu[i].done) {
+      retired = gpu[i].b;
+      gpu[i].b = 0;
+      --gpu_count;
+      break;
+    }
+    if (retired) {
+      lock_out(&lk);
+      recycle(retired);
+      lock_out(&handoff);
+      continue;
+    }
+    if (picture_mode && finished) {
       omx_buffer *done = finished;
       finished = 0;
       lock_out(&lk);
@@ -811,7 +1159,10 @@ static DWORD taker(void *unused)
       lock_out(&handoff);
       continue;
     }
-    omx_buffer *b = next_output(&wait, &newer, &decoded_at);
+#if S90_SHARED
+    if (picture_mode && pack_if_hidden(&wait)) { lock_out(&handoff); continue; }
+#endif
+    omx_buffer *b = next_output(&wait, &newer, &stamp);
     lock_out(&lk);
     if (!b) {
       lock_out(&handoff);
@@ -821,13 +1172,13 @@ static DWORD taker(void *unused)
     if (b->filled) {
       if (!ready_told) { ready_told = 1; LOG("[video] first picture: bytes=%u room=%u offset=%u flags=%x", b->filled, b->room, b->offset, b->flags); }
       broken = 0;
-      u32 a = decoded_at - came_at(b);
+      u32 a = stamp.decoded - stamp.received;
       lock_in(&lk);
-      if (a < 5000) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
+      if (stamp.valid) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
       if (newer) skipped_picture();
       lock_out(&lk);
       if (newer) video_pictures++;
-      else if (keep(b, decoded_at)) b = 0;
+      else if (keep(b, &stamp)) b = 0;
     } else LOGD("[video] an empty buffer has come out, flags %x", b->flags);
     recycle(b);
     lock_out(&handoff);
@@ -841,7 +1192,7 @@ int video_take(video_frame *f)
   if (!work) return 0;
   lock_in(&upload_guard);
   lock_in(&lk);
-  if (!picture_mode || !latest.w || !wanted) {
+  if (!picture_mode || !latest.w || !wanted || !live_stream || latest.stream != live_stream) {
     lock_out(&lk);
     lock_out(&upload_guard);
     return 0;
@@ -856,7 +1207,7 @@ int video_take(video_frame *f)
     next_gap = gap < last_gap ? gap : last_gap;
     last_gap = gap;
     taken_at = t;
-    taken_came = latest_came;
+    taken_came = f->received; taken_valid = f->valid;
     wake = deferred;
     showing = newest;
     is_fresh = 0;
@@ -885,6 +1236,45 @@ void video_uploaded(void)
   SetEvent(filled_event);
 }
 
+/* Consumes video_take's guard. No pointer is made available for refill
+ * until the renderer reports completion for this exact stream and token.
+ * On an invariant failure, retain the component instead of guessing. */
+void video_gpu_hold(const video_frame *f)
+{
+  lock_in(&lk);
+  int i = 0;
+  while (i < LEND_SLOTS && gpu[i].b) ++i;
+  if (i < LEND_SLOTS && reading && f->stream == stream_id && f->token &&
+      f->y == reading->data + reading->offset) {
+    gpu[i] = (struct held_image){ reading, f->stream, f->token, 0 };
+    ++gpu_count;
+  } else {
+    quarantined = 1;
+    video_failed = 1;
+    LOGE("[video] invalid GPU lease, decoder retained");
+  }
+  reading = 0;
+  lock_out(&lk);
+  lock_out(&upload_guard);
+  SetEvent(filled_event);
+}
+
+void video_gpu_done(u32 stream, u32 token)
+{
+  if (!work || !stream || !token) return;
+  lock_in(&lk);
+  for (int i = 0; i < LEND_SLOTS; ++i) {
+    if (gpu[i].b && gpu[i].stream == stream && gpu[i].token == token) {
+      gpu[i].done = 1;
+      break;
+    }
+  }
+  int drain = !picture_mode;
+  lock_out(&lk);
+  if (drain) SetEvent(work);
+  SetEvent(filled_event);
+}
+
 static void threads(void)
 {
   if (work) return;
@@ -901,6 +1291,7 @@ void video_start(int w, int h, int x, int y, int cw, int ch)
   threads();
   lock_in(&lk);
   want.w = w; want.h = h; want.x = x; want.y = y; want.cw = cw; want.ch = ch;
+  __atomic_store_n(&live_stream, 0, __ATOMIC_RELEASE);
   slot_out = slot_in; slots_full = 0; video_failed = 0; wanted = 1; asked++;
   lock_out(&lk);
   SetEvent(work);
@@ -909,6 +1300,9 @@ void video_start(int w, int h, int x, int y, int cw, int ch)
 void video_stop(void)
 {
   if (!work) return;
-  lock_in(&lk); wanted = 0; asked++; lock_out(&lk);
+  lock_in(&lk);
+  __atomic_store_n(&live_stream, 0, __ATOMIC_RELEASE);
+  wanted = 0; asked++;
+  lock_out(&lk);
   SetEvent(work);
 }

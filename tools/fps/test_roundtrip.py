@@ -10,8 +10,8 @@ import unittest
 import zlib
 
 from fps_schema import BASE_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
-from record import MAX_BYTES, Pages, export, read_file, scan_image
-from report import render
+from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image
+from report import _route_summary, _unassigned, render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
 
@@ -45,6 +45,64 @@ SNAPSHOT = [3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176, 0, 0, 16, 161, 2
 
 
 class Protocol(unittest.TestCase):
+    def test_cp14_transport_boundary(self):
+        # Four bytes per field is a conservative transport bound. It is
+        # impossible for all 72 fields to change by four bytes in a valid
+        # recording. Test packet/CRC boundaries separately from row validity.
+        limit = MAX_BYTES["CP14"]
+        self.assertEqual((limit, CHUNK), (35957, 370))
+        data = HEAD14 + bytes(i % 251 for i in range(limit - len(HEAD14)))
+        digest = f"{zlib.crc32(data):08X}"
+        pieces = [data[i:i + CHUNK] for i in range(0, limit, CHUNK)]
+        self.assertEqual((len(pieces), len(pieces[-1])), (98, 67))
+
+        def page(i, payload):
+            return f"CP14:{digest}:{i:02d}:98:" + base64.b32encode(payload).decode().rstrip("=")
+
+        pages = Pages()
+        for i, part in reversed(list(enumerate(pieces, 1))):
+            pages.add(page(i, part))
+        self.assertFalse(pages.missing)
+        raw = b"".join(pages.parts[i] for i in range(1, pages.total + 1))
+        self.assertEqual(raw, data)
+        self.assertEqual(f"{zlib.crc32(raw):08X}", pages.key)
+        with self.assertRaises(ValueError):
+            pages.unpack()  # correct envelope, intentionally invalid fields
+        with self.assertRaises(ValueError):
+            Pages().add(page(98, pieces[-1] + b"x"))
+        with self.assertRaises(ValueError):
+            Pages().add(page(98, pieces[-1]).replace(":98:98:", ":98:99:"))
+
+    def test_cp14_mixed_costs(self):
+        rows = [dict(swaps=30, direct=4, packed=6, upload=12),
+                dict(swaps=60, direct=0, packed=0, upload=-1),
+                dict(swaps=20, direct=20, packed=0, upload=9),
+                dict(swaps=0, direct=0, packed=0, upload=-1),
+                dict(swaps=2, direct=2, packed=0, upload=-1),
+                dict(swaps=3, direct=-1, packed=2, upload=40),
+                dict(swaps=3, direct=2, packed=2, upload=40)]
+        self.assertEqual([_unassigned(r) for r in rows], [20, 60, 0, 0, 0, -1, -1])
+        html = _route_summary(rows)
+        self.assertIn("새 영상 교환 112장", html)
+        self.assertIn("미분류 80장", html)
+        self.assertIn("표본 30장 · 장당 UP 10.0ms", html)
+        self.assertIn("2개 구간", html)
+        self.assertIn("표본 0장 · 장당 UP —", _route_summary(rows[1:2]))
+        self.assertNotIn("장당 UP", _route_summary(rows[-2:]))
+
+    def test_cp14_zero_and_gap(self):
+        rows = [
+            dict(end_ms=1000, span_ms=1000, fps=0, swaps=0, direct=0, packed=0),
+            dict(end_ms=3600, span_ms=2600, fps=-1, swaps=-1),
+            dict(end_ms=4600, span_ms=1000, fps=56, swaps=56, direct=0, packed=0, **{"in": 60}),
+        ]
+        html = render(dict(version="0.1.14", elapsed_ms=4600), rows)
+        self.assertIn('평균 FPS<div class="big">28.0</div>', html)
+        self.assertIn("측정 공백 2.6초", html)
+        self.assertIn("미분류 56장 (100.0%)", html)
+        self.assertIn("표본 0장 · 장당 UP —", html)
+        self.assertIn('<th scope="row">IN 50 이상</th><td>1초</td>', html)
+
     def test_cp14_snapshots_and_counts(self):
         # Identical consecutive rows. Four window counters must contribute
         # twice, while the decision and all cumulative trial totals appear once.
@@ -232,6 +290,18 @@ class RoundTrip(unittest.TestCase):
         meta, rows = self.check_record("recordrecover14")
         self.assertEqual((meta["version"], meta["sequence"], meta["p99_ms"]), ("0.1.14", 3, 45))
         self.assertEqual([rows[0][k] for k in TRIAL_FIELDS], SNAPSHOT)
+
+    def test_cp14_mixed_121_rows(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordmixed14").is_dir():
+            self.skipTest("Earlier build has no mixed CP14 scenario")
+        meta, rows = self.check_record("recordmixed14")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.14", 120000, 121))
+        self.assertEqual([_unassigned(r) for r in rows[:4]], [22, 46, 0, 0])
+        self.assertEqual(sum(r["swaps"] for r in rows), 2790)
+        html = render(meta, rows)
+        self.assertIn("DIR 573장 · 복사본 155장 · 미분류 2,062장", html)
+        self.assertIn("표본 728장 · 장당 UP 8.8ms", html)
+        self.assertIn("같은 구간의 차량 로그가 필요합니다", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

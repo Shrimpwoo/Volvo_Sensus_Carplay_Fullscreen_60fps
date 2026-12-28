@@ -43,6 +43,41 @@ def _compare(groups):
     return "".join(cells)
 
 
+def _unassigned(row):
+    """CP14 has no EGL mode field. Missing/inconsistent counts are not zero."""
+    total, direct, packed = (row[k] for k in ("swaps", "direct", "packed"))
+    if min(total, direct, packed) < 0 or direct + packed > total:
+        return -1
+    return total - direct - packed
+
+
+def _route_summary(rows):
+    """Keep the original time-weighted comparison; show counts separately."""
+    known = [r for r in rows if _unassigned(r) >= 0]
+    if not known:
+        return '<p class="foot">전송 경로별 교환 횟수를 확인할 수 없습니다.</p>'
+    total = sum(r["swaps"] for r in known)
+    direct = sum(r["direct"] for r in known)
+    packed = sum(r["packed"] for r in known)
+    other = total - direct - packed
+    missing = len(rows) - len(known)
+    # UP is an already rounded mean of legacy GL uploads in this sample.
+    # Count only actual samples; no upload on another path costs neither
+    # zero milliseconds nor one sample. Do not estimate per-EGL times.
+    uploaded = [(r["direct"] + r["packed"], r["upload"]) for r in known if r["upload"] >= 0]
+    n = sum(count for count, _ in uploaded)
+    mean = _per_frame(sum(count * value for count, value in uploaded), n)
+    note = (f'경로별 횟수가 없거나 맞지 않는 {missing}개 구간은 이 집계에서만 제외했습니다. ' if missing else "")
+    if other:
+        note += ('미분류(EXT)는 새 영상 교환 중 DIR과 복사본으로 설명되지 않는 장수입니다. '
+                 '공유 표면과 직접 참조의 구분 및 프레임별 지연 확인에는 같은 구간의 차량 로그가 필요합니다. ')
+    return (f'<div class="transfer"><p><b>새 영상 교환 {total:,}장</b> &nbsp; '
+            f'DIR {direct:,}장 · 복사본 {packed:,}장 · 미분류 {other:,}장 ({_percent(other, total)})</p>'
+            f'<p><b>기존 GL 업로드</b> &nbsp; 표본 {n:,}장 · 장당 UP {mean}</p>'
+            f'<p class="muted">{note}UP는 측정값이 있는 구간의 반올림된 평균을 DIR과 복사본의 합계로 가중한 근삿값입니다. '
+            '아래 비교표의 시간 가중 평균과 다를 수 있습니다.</p></div>')
+
+
 def _transfer_summary(rows):
     """Summarize observed events only. Never treat a missing row as zero."""
     def gaps(name, maximum, count):
@@ -179,11 +214,11 @@ def render(meta, rows):
     trials = meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
     data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
-    valid = [r for r in data if r["fps"] >= 0 and r["span_ms"] > 0]
+    valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
     high = [r for r in valid if r["fps"] >= 30]
     ms = _duration(valid)
-    gap_ms = sum(r["span_ms"] for r in data if r["fps"] < 0 and r["span_ms"] > 0)
+    gap_ms = sum(r["span_ms"] for r in data if r["span_ms"] > 2500 or (r["fps"] < 0 and r["span_ms"] > 0))
     upload = [r for r in valid if r["upload"] >= 0]
     short = _duration([r for r in upload if r["upload"] < 20])
     long = _duration([r for r in upload if r["upload"] >= 30])
@@ -209,7 +244,8 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version=escape(str(meta.get("version", _DASH))), session=escape(str(meta.get("id", _DASH))),
+        version="CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
+        session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
         note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
@@ -218,9 +254,11 @@ def render(meta, rows):
         high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),
         p95=percentile("p95_ms"), p99=percentile("p99_ms"), intervals=f"{intervals:,}",
         short=_percent(short, _duration(upload)), long=_percent(long, _duration(upload)),
-        comparison=_compare([("전체", valid), ("20 FPS 미만", low), ("30 FPS 이상", high)]),
+        comparison=_compare([("전체", valid), ("20 FPS 미만", low), ("30 FPS 이상", high),
+                             ("IN 50 이상", [r for r in valid if r["in"] >= 50])]),
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
+        route_summary=_route_summary(valid) if trials and valid else "",
         copy_summary=_copy_summary(valid) if trials and valid else "",
         trial_section=_trial_section(data) if trials else "", trials=json.dumps(trials),
         buffer_results=json.dumps(BUFFER_RESULTS), rounds=json.dumps(ROUNDS), stops=json.dumps(STOPS),
@@ -352,6 +390,7 @@ footer{text-align:center;margin:12px}
  $note
  <p class="foot">평균 FPS는 새 영상이 포함된 Qt 버퍼 교환 횟수를 유효 시간으로 나눈 값입니다. P95와 P99는 이런 교환 사이의 간격을 짧은 순으로 나열했을 때 95%, 99% 지점에 있는 근삿값입니다. 입력이 뜸한 시간도 포함됩니다. 패널의 물리적 주사율은 별도입니다.</p>
  $transfer_summary
+ $route_summary
  $copy_summary
 </section>
 <section id="series" $hidden>
@@ -381,7 +420,7 @@ footer{text-align:center;margin:12px}
   <tbody>$comparison</tbody>
  </table>
  </div>
- <p class="foot">업로드 시간이 기록된 구간 중 UP이 20ms 미만인 시간은 $short, 30ms 이상인 시간은 $long입니다. FPS 외의 평균은 값이 있는 구간의 길이로 가중했습니다. 20~29 FPS는 전체 행에만 포함됩니다.</p>
+ <p class="foot">업로드 시간이 기록된 구간 중 UP이 20ms 미만인 시간은 $short, 30ms 이상인 시간은 $long입니다. 이 표에서 FPS 외의 평균은 값이 있는 구간의 길이로 가중했습니다. IN 50 이상 행은 출력 FPS에 관계없이 입력이 초당 50장 이상인 구간을 모은 값입니다.</p>
  <p class="foot">정지 화면에서는 새 영상이 줄어 FPS도 낮아질 수 있습니다. 같은 장면을 연속 스크롤한 구간끼리 비교하세요. 한 구간의 수치만으로 끊김의 원인을 확정할 수 없습니다.</p>
 </section>
 $trial_section
@@ -390,10 +429,10 @@ $trial_section
   <p><b>IN · DEC · BUF</b>는 차례로 앱이 읽은 H.264 영상, 디코더가 반환한 영상, 그리기 스레드에 제공한 영상의 초당 수입니다. <b>IN!</b>은 디코더 대기열 여유가 부족해 입력을 잠시 멈춘 경우입니다. IN은 아이폰의 실제 송신률과 다를 수 있습니다.</p>
   <p><b>UI · GL · FPS</b>는 앱이 Qt에 요청한 갱신, 새 영상을 그리도록 제출한 횟수, 새 영상의 버퍼 교환 신호를 초당 횟수로 환산한 값입니다. 각 구간의 HUD는 정수로 반올림하므로 구간별 표시의 평균과 실제 횟수로 구한 전체 FPS가 다를 수 있습니다.</p>
   <p><b>Q</b>는 알림이 GUI에 도착할 때까지, <b>WAIT</b>는 첫 갱신 요청부터 그리기 시작까지의 시간입니다. <b>UP</b>은 텍스처 준비와 업로드, <b>DRAW</b>는 나머지 그리기 작업, <b>SWP</b>는 그리기 종료부터 교환 신호까지입니다. 측정이 겹치거나 서로 다른 프레임을 사용하므로 이 시간을 더하면 안 됩니다.</p>
-  <p><b>AGE</b>는 디코딩 후 복사 시작 또는 직접 업로드할 영상을 가져올 때까지, <b>CP</b>는 실제 출력에 사용한 복사본의 평균 복사 시간입니다. <b>Y · UV</b>는 밝기와 색상 텍스처의 업로드 시간입니다. 전송 상태 아래 숫자는 준비된 텍스처 쌍 수입니다.</p>
+  <p><b>AGE</b>는 디코딩 후 복사 시작 또는 직접 업로드할 영상을 가져올 때까지, <b>CP</b>는 실제 출력에 사용한 복사본의 평균 복사 시간입니다. <b>Y · UV</b>는 밝기와 색상 텍스처의 업로드 시간입니다. 전송 상태 아래 숫자는 준비된 텍스처 쌍 수이며, EXT 아래에는 미분류 교환 장수가 표시됩니다.</p>
   <p><b>SKIP · REPL</b>은 복사 전 생략과 그리기 전 교체 횟수입니다. <b>BEAT</b>는 Qt 보조 타이머의 최대 간격, <b>CPU · WALL</b>은 같은 업로드 표본의 렌더 스레드 실행 시간과 실제 경과 시간입니다. GPU 사용률은 포함되지 않습니다.</p>
   <p><b>0.1.13 이후의 최대 간격</b>은 입력 또는 새 영상 교환 사이의 시간입니다. 간격이 끝나는 구간에 기록되며 구간 길이보다 길 수 있습니다. 두 그래프의 값은 같은 영상 한 장의 처리 지연을 뜻하지 않습니다. 출력 버퍼 여유는 설정 개수에서 최소 개수를 뺀 값입니다. 실제 빈 버퍼 수와 다를 수 있습니다.</p>
-  <p><b>0.1.14의 CPU 복사</b>에는 완료 뒤 다른 영상으로 교체된 복사본도 포함합니다. 도중에 중단한 복사는 별도로 셉니다. 업로드와 겹친 복사는 완료 건수에 포함되며 겹친 시간과 CPU 사용률을 나타내지 않습니다. 장당 시간은 복사 장수와 소요 시간이 모두 기록된 구간에서 계산합니다.</p>
+  <p><b>CP14의 작업자 스레드 복사</b>에는 완료 뒤 다른 영상으로 교체된 복사본도 포함합니다. 도중에 중단한 복사는 별도로 셉니다. 0.1.15의 렌더링 스레드에서 공유 표면으로 복사한 장수는 이 항목에서 제외됩니다. 업로드와 겹친 복사는 완료 건수에 포함되며 겹친 시간과 CPU 사용률을 나타내지 않습니다. 장당 시간은 복사 장수와 소요 시간이 모두 기록된 구간에서 계산합니다.</p>
   <p>0은 실제 횟수가 없거나 시간이 반올림된 결과입니다. 유효 표본이 없으면 — 로 표시합니다. 긴 공백을 가로질러 값을 보간하지 않습니다.</p>
  </details>
 </section>
@@ -407,7 +446,7 @@ byId("print").onclick=()=>window.print();
 if (rows.length) {
   const end=Math.max(1,$elapsed_ms,rows[rows.length-1].end_ms);
   const start=r=>Math.max(0,r.end_ms-r.span_ms);
-  const valid=r=>r.fps>=0 && r.span_ms>0;
+  const valid=r=>r.fps>=0 && r.span_ms>0 && r.span_ms<=2500;
   const has=(r,k)=>valid(r) && r[k]>=0;
   const fmt=n=>n>=0?String(n):"—";
   const sec=ms=>Number((ms/1000).toFixed(3))+"초";
@@ -529,12 +568,16 @@ if (rows.length) {
     byId("trialLink").hidden=!selected;
     byId("trialLink").onclick=()=>selected?.scrollIntoView({block:"center"});
     if(!valid(r))return;
-    const mode=r.direct>0?"DIR":paths[r.reason]||"—";
+    const legacy=r.direct>0?"DIR":paths[r.reason]||"—";
+    const residual=trials && r.direct>=0 && r.packed>=0 && r.swaps>=r.direct+r.packed
+        ? r.swaps-r.direct-r.packed : -1;
+    const mode=residual>0?"EXT":legacy;
     byId("groups").innerHTML=groups.map(([title,unit,names,keys])=>{
       const cells=keys.map((key,j)=>{
         const blocked=key==="in"&&r.stalls>0;
         const name=blocked?"IN!":key==="pairs"?mode:names[j];
-        return '<div class="'+(blocked?"blocked":"")+'"><span>'+name+'</span><b>'+fmt(r[key])+'</b></div>';
+        const value=key==="pairs"&&residual>0?residual:r[key];
+        return '<div class="'+(blocked?"blocked":"")+'"><span>'+name+'</span><b>'+fmt(value)+'</b></div>';
       }).join("");
       return '<div class="group"><h3>'+title+'<small>'+unit+'</small></h3><div class="values">'+cells+'</div></div>';
     }).join("");
@@ -542,8 +585,12 @@ if (rows.length) {
       ["알림","signals"],["최대 Q(ms)","peak"],["WAIT 표본","waits"],["새 영상 교환","swaps"],
       ["대기열 정체","stalls"],["타이머 보조","timer"],["직접 업로드","direct"],["복사본","packed"],["CPU 표본","samples"]
     ];
-    byId("extras").textContent=extra.map(([label,key])=>label+" "+fmt(r[key])).join("  ·  ");
-    byId("path").textContent=mode+" · "+(r.direct>0?"이 구간에 디코더 버퍼에서 직접 업로드한 프레임이 있습니다.":meanings[r.reason]||"전송 상태 미기록");
+    const counters=extra.map(([label,key])=>label+" "+fmt(r[key]));
+    if(trials) counters.push("미분류 "+fmt(residual));
+    byId("extras").textContent=counters.join("  ·  ");
+    byId("path").textContent=residual>0
+      ? "EXT · 미분류 "+residual+"장 · 기존 GL 상태 "+legacy+" · 텍스처 쌍 "+fmt(r.pairs)+" · 세부 경로는 QR만으로 확인할 수 없습니다."
+      : legacy+" · "+(r.direct>0?"이 구간에 디코더 버퍼에서 직접 업로드한 프레임이 있습니다.":meanings[r.reason]||"전송 상태 미기록");
     if(extended)showExtended(r);
   }
   for(const e of events) e.querySelector(".jump").onclick=()=>{

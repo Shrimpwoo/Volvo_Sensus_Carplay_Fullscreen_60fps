@@ -4,53 +4,55 @@
  * From SPAppstore, view/shell.cpp, by way of SensusAuto and SensusMirror. The sequence follows sls13n's sensus-sdk.
  *
  * Built with ihu/toolchain.py and no Qt headers, so the object that receives Qt signals has its
- * meta-object written out by hand below (what moc would generate for a class with a signal and seven slots). */
+ * meta-object written out by hand below (what moc would generate for a class with a signal and eight slots). */
 #include "view.h"
 #include "fps_test.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
 static const struct {
-  QByteArrayData data[10];
-  char chars[71];
+  QByteArrayData data[11];
+  char chars[81];
 } shell_strings = {
   { /* offset = where the text starts, counted from its own entry */
-    { -1, 9, 0, 10 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
-    { -1, 6, 0, 10 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
-    { -1, 0, 0, 10 * 16 - 2 * 16 + 17 },      /* 2 "" */
-    { -1, 5, 0, 10 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
-    { -1, 7, 0, 10 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
-    { -1, 6, 0, 10 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
-    { -1, 9, 0, 10 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
-    { -1, 6, 0, 10 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
-    { -1, 4, 0, 10 * 16 - 8 * 16 + 56 },      /* 8 "came" */
-    { -1, 9, 0, 10 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
+    { -1, 9, 0, 11 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
+    { -1, 6, 0, 11 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
+    { -1, 0, 0, 11 * 16 - 2 * 16 + 17 },      /* 2 "" */
+    { -1, 5, 0, 11 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
+    { -1, 7, 0, 11 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
+    { -1, 6, 0, 11 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
+    { -1, 9, 0, 11 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
+    { -1, 6, 0, 11 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
+    { -1, 4, 0, 11 * 16 - 8 * 16 + 56 },      /* 8 "came" */
+    { -1, 9, 0, 11 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
+    { -1, 9, 0, 11 * 16 - 10 * 16 + 71 },     /* 10 "onRelease" */
   },
-  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture"
+  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture\0onRelease"
 };
 
 static const unsigned shell_data[] = {
   7,        /* revision */
   0,        /* class name */
   0, 0,     /* class info */
-  8, 14,    /* methods: count, offset */
+  9, 14,    /* methods: count, offset */
   0, 0,     /* properties */
   0, 0,     /* enums */
   0, 0,     /* constructors */
   0,        /* flags */
   1,        /* signal count */
   /* the signal, which has to be first: name, argc, parameters, tag, flags (public signal) */
-  8, 0, 54, 2, 0x06,
+  8, 0, 59, 2, 0x06,
   /* slots: the same, flags (public slot) */
-  1, 0, 55, 2, 0x0a,
-  3, 0, 56, 2, 0x0a,
-  4, 0, 57, 2, 0x0a,
-  5, 0, 58, 2, 0x0a,
-  6, 0, 59, 2, 0x0a,
-  7, 0, 60, 2, 0x0a,
-  9, 0, 61, 2, 0x0a,
+  1, 0, 60, 2, 0x0a,
+  3, 0, 61, 2, 0x0a,
+  4, 0, 62, 2, 0x0a,
+  5, 0, 63, 2, 0x0a,
+  6, 0, 64, 2, 0x0a,
+  7, 0, 65, 2, 0x0a,
+  9, 0, 66, 2, 0x0a,
+  10, 0, 67, 2, 0x0a,
   /* parameters: return type only (QMetaType::Void) */
-  43, 43, 43, 43, 43, 43, 43, 43,
+  43, 43, 43, 43, 43, 43, 43, 43, 43,
   0
 };
 
@@ -114,8 +116,8 @@ public:
     id = QObject::qt_metacall(c, id, a);
     if (id < 0) return id;
     if (c == QMetaObject::InvokeMetaMethod) {
-      if (id < 8) shell_static_metacall(this, c, id, a);
-      id -= 8;
+      if (id < 9) shell_static_metacall(this, c, id, a);
+      id -= 9;
     }
     return id;
   }
@@ -147,6 +149,7 @@ public:
    * even if a queued notification arrives after the timer. */
   void requestLatest(bool fromTimer)
   {
+    if (fromTimer && screen_cleanup_requested()) view->quickWindow()->update();
     if (!shown || !allowed) return;
     unsigned generation = video_buffered();
     if (seen != generation) {
@@ -392,7 +395,7 @@ private:
                                  screen_fresh_draws(), screen_fresh_swaps() };
     unsigned stalls = carplay_queue_stalls();
     screen_timing s;
-    screen_read_timing(&s, elapsed && !manualTest(FPS_ARMED));
+    screen_read_timing(&s, recording && !elapsed ? -1 : (elapsed && !manualTest(FPS_ARMED)));
     unsigned transfer[11] = {};
     if (!window || recording) video_transfer(transfer);
     sampleTime = now;
@@ -404,16 +407,18 @@ private:
     }
     updateProperty("queueBlocked", elapsed && stalls != sampleStalls, lastBlocked);
     static const char *const timingNames[5] = { "queueMs", "waitMs", "uploadMs", "submitMs", "swapMs" };
+    const unsigned uploads = s.direct + s.copies;
     const int ms[5] = { meanMs(queueTotal, queueCount), meanMs(s.wait, s.waits),
-                        meanMs(s.upload, s.swaps), meanMs(s.submit, s.swaps), meanMs(s.swap, s.swaps) };
+                        meanMs(s.upload, uploads), meanMs(s.submit, s.swaps), meanMs(s.swap, s.swaps) };
     for (int i = 0; i < 5; ++i)
       updateProperty(timingNames[i], elapsed ? ms[i] : -1, lastMs[i]);
     static const char *const transferNames[5] = { "ageMs", "copyMs", "yMs", "uvMs", "pairCount" };
-    const int path[5] = { meanMs(s.age, s.swaps), meanMs(s.copy, s.copies), meanMs(s.y, s.swaps),
-                          meanMs(s.uv, s.swaps), s.swaps ? (int)s.pairs : -1 };
+    const int path[5] = { meanMs(s.age, s.swaps), meanMs(s.copy, s.copies), meanMs(s.y, uploads),
+                          meanMs(s.uv, uploads), uploads ? (int)s.pairs : -1 };
     for (int i = 0; i < 5; ++i)
       updateProperty(transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
     updateProperty("directFrames", elapsed ? (int)s.direct : 0, lastDirect);
+    updateProperty("otherFrames", elapsed ? (int)(s.swaps - uploads) : 0, lastOther);
     updateProperty("transferReason", elapsed && s.swaps ? (int)s.path : 0, lastReason);
     const unsigned skipped = video_skipped(), replaced = video_replaced();
     static const char *const loadNames[5] = { "skippedRate", "replacedRate", "beatMaxMs", "cpuMs", "wallMs" };
@@ -552,7 +557,7 @@ private:
   unsigned priorTransfer[4] = {};
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
   int lastMs[5] = { -1, -1, -1, -1, -1 };
-  int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1;
+  int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1, lastOther = -1;
   unsigned lastSkipped = 0, lastReplaced = 0;
   int lastLoad[5] = { -2, -2, -2, -2, -2 }, lastReason = -1;
   int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
@@ -576,6 +581,7 @@ static void shell_static_metacall(QObject *o, QMetaObject::Call c, int id, void 
   else if (id == 5) s->onCommand(a);
   else if (id == 6) screen_draw();                     /* on Qt's drawing thread: touches nothing of the object */
   else if (id == 7) s->onPicture();
+  else if (id == 8) screen_release();
   else if (id == 0) QMetaObject::activate(o, &shell_meta, 0, 0);
 }
 
@@ -624,7 +630,11 @@ ViewShell *shell_start(QQuickView *view)
   the_shell = shell;
   if (link_signal(shell, "2came()", shell, "1onPicture()", "a new picture", Qt::QueuedConnection)) video_came = picture_came;      /* queued: from the decoder's thread to the window's */
   shell->swapConnected = link_signal(view->object(), "2frameSwapped()", shell, "1onFrame()", "frameSwapped", Qt::DirectConnection);
-  if (screen_start()) link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);
+  if (screen_start()) {
+    bool release = link_signal(view->object(), "2sceneGraphInvalidated()", shell, "1onRelease()", "sceneGraphInvalidated", Qt::DirectConnection);
+    screen_lifecycle(release && shell->swapConnected);
+    link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);
+  }
   if (sysui) {
     link_signal(sysui->object(), "2notifyWillSetWidgetState()", shell, "1onWill()", "notifyWillSetWidgetState");
     link_signal(sysui->object(), "2notifyDidSetWidgetState()", shell, "1onDid()", "notifyDidSetWidgetState");

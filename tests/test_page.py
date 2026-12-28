@@ -536,16 +536,84 @@ commands.clear()
 probe = part("probePanel")
 probe_arm, action = part("probeArm"), part("probeAction")
 phase = part("probePhase")
+
+
+def probe_text(key):
+    return part("probe" + key).property("text")
+
+
+def preflight(reason, *, apis=1023, flags=23, route=1, size=(768, 1024)):
+    tell(preflightApis=apis, preflightChecks=flags, preflightRoute=route, preflightWidth=size[0],
+         preflightHeight=size[1], preflightReason=reason)
+
+
 tap("fpsTest"); tap("probeEntry")
+did("opening touch setup only requests a read-only check", (10, 1))
 check("fresh touch trial defaults to manual and unconfirmed",
       probe.isVisible() and panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
 look("Touch test - manual")
 tap("probeArm"); did("cannot arm with parked box empty")
 tap("probeParked"); check("confirmation enables just this choice", probe_arm.isEnabled())
 tap("probeAuto"); check("auto requires fresh confirmation", not probe_arm.isEnabled())
+tap("probeParked"); tap("probeArm")
+check("unchecked auto is blocked", "not checked" in probe_text("Result") and not probe_arm.isEnabled())
+tap("probeInfo")
+check("details replace setup and mark missing data as unknown", part("probeChecks").isVisible()
+      and not probe.isVisible() and probe_text("Check1") == "Unknown" and probe_text("Api0") == "Unknown")
+did("unknown checks cannot send input or arm")
+preflight(1, apis=510, flags=0, route=0, size=(0, 0))
+look("Preflight - unsupported")
+check("reports missing SendInput, filter and unknown dimensions without QR",
+      probe_text("Result") == "Auto unsupported" and "SendInput" in probe_text("Outcome")
+      and probe_text("Api0") == "Missing" and probe_text("Api9") == "Off"
+      and probe_text("Check1") == "Unknown" and not qr.isVisible())
+tap("testBack"); tap("probeParked"); tap("probeArm")
+look("Touch test - blocked")
+check("auto stays blocked with unavailable input", not probe_arm.isEnabled() and not panel.property("parked"))
+did("missing input never issues an arm or a start")
+for bit, api in enumerate(("GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
+                           "GetWindowThreadProcessId", "GetAsyncKeyState"), start=1):
+    preflight(2, apis=1023 ^ (1 << bit))
+    check("reports missing " + api, api in probe_text("Outcome") and probe_text("Api%d" % bit) == "Missing"
+          and not probe_arm.isEnabled())
+    if bit == 4:
+        look("Preflight - missing owner API")
+preflight(2, apis=1023 ^ (64 | 128 | 256), flags=16, route=0)
+check("missing GUI thread route is explicit", "No GUI" in probe_text("Outcome"))
+preflight(3, size=(1024, 768))
+check("wrong screen shows actual and expected dimensions", "1024 × 768" in probe_text("Outcome")
+      and "768 × 1024" in probe_text("Outcome") and not probe_arm.isEnabled())
+preflight(14, apis=511)
+check("missing move filter blocks auto", "filter" in probe_text("Outcome") and not probe_arm.isEnabled())
+preflight(15, flags=23 | 256, route=0)
+tap("probeInfo")
+look("Preflight - conflict")
+check("conflicting thread identities are visible", "Conflict" in probe_text("Identity")
+      and "disagree" in probe_text("Outcome"))
+tap("probeInfo"); did("refresh is read-only", (10, 1))
+check("refresh discards stale availability", probe_text("Api6") == "Unknown" and probe_text("Check1") == "Unknown")
+preflight(0, apis=1023 ^ 64, flags=22, route=2)
+look("Preflight - Qt fallback")
+check("Qt fallback is distinct from the missing CE API and pending sync",
+      probe_text("Api6") == "Missing" and probe_text("Check7") == "ID read"
+      and "Qt thread ID (fallback)" in probe_text("Route") and "Pending" in probe_text("Sync")
+      and probe_text("Check1") == "768 × 1024" and probe_text("Check3") == "At start")
+preflight(0, apis=1023 ^ (64 | 128), flags=20, route=3)
+check("Qt window fallback is explicit", "window owner (fallback)" in probe_text("Route")
+      and probe_text("Check8") == "Valid")
+tap("testBack"); look("Preflight - window fallback")
+tap("probeParked")
+check("preliminary pass allows confirmation but still requires live checks",
+      probe_arm.isEnabled() and "final check" in probe_text("Result"))
+tap("probeInfo"); tap("probeInfo"); did("refresh with earlier consent cannot arm", (10, 1))
+tap("testBack"); check("refresh resets consent", not probe_arm.isEnabled() and not panel.property("parked"))
+preflight(0); tap("probeParked"); preflight(1, apis=1022); preflight(0)
+check("interrupted approval requires fresh consent", not probe_arm.isEnabled())
 tap("probeParked"); tap("testBack"); tap("probeEntry")
+did("each setup visit makes a fresh check", (10, 1))
 check("back forgets both confirmation and auto selection",
-      panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
+      panel.property("probeChoice") == 1 and not probe_arm.isEnabled() and "not checked" in probe_text("Result"))
+preflight(1, apis=1022)
 tap("probeParked"); tap("probeArm"); did("manual arms once without FPS commands", (8, 1))
 check("arm clears the parked consent", not probe.isVisible() and not panel.property("parked"))
 tell(testDuration=10, probeMode=1, testState=1)
@@ -553,7 +621,8 @@ check("manual test remains cancellable while armed",
       "Manual" in part("testHint").property("text") and not part("probeEntry").isEnabled())
 tap("testArm"); did("cancel an armed touch trial", (4, 0))
 tell(testState=0, probeMode=0)
-tap("probeEntry"); tap("probeAuto"); tap("probeParked")
+tap("probeEntry"); did("new check after cancelling manual", (10, 1))
+preflight(0); tap("probeAuto"); tap("probeParked")
 look("Touch test - auto")
 tap("probeArm"); did("arm only the requested automatic trial", (8, 2))
 tell(testState=1, probeMode=2)
@@ -617,18 +686,56 @@ look("Touch test - unavailable")
 check("an unavailable probe shows mode and reason alongside its QR",
       part("probeResult").property("text") == "Auto  ·  Unavailable  (1)"
       and "SendInput" in part("probeResultDetail").property("text") and qr.isEnabled())
+check("older records do not claim zero attempts", not part("probeInfo").isVisible()
+      and "unknown" in probe_text("Outcome"))
+tell(resultProbeReason=15, resultProbeChecks=-1)
+check("legacy unknown flags do not imply a thread conflict", probe_text("ResultDetail") == "Internal error")
+tell(resultProbeReason=1, resultProbeAttempts=0, resultProbeApis=1022, resultProbeChecks=23, resultProbeRoute=1,
+     resultProbeWidth=768, resultProbeHeight=1024)
+check("no attempt is distinct from rejection", probe_text("Outcome") == "No input attempted")
+tap("probeInfo")
+check("saved checks are independent of current preflight", probe_text("Api0") == "Missing"
+      and probe_text("Check3") == "Not checked" and not part("probeInfo").isVisible()
+      and "Not attempted" in probe_text("Release"))
+tap("testBack")
+tell(resultProbeState=7, resultProbeReason=9, resultProbeAttempts=1, resultProbeRejected=1,
+     resultProbeApis=1023, resultProbeChecks=767)
+check("first input rejected is explicit", probe_text("Outcome") == "OS rejected first input")
+tell(resultProbeAttempts=8, resultProbeSent=7, resultProbeUpAttempts=1, resultProbeUp=1)
+check("partial rejection is distinct from failed down", "rejected part" in probe_text("Outcome"))
+tell(resultProbeState=6, resultProbeReason=6, resultProbeAttempts=7, resultProbeRejected=0)
+check("stopped drag reports partial OS evidence", "Partial" in probe_text("Outcome"))
+tell(resultProbeAttempts=8, resultProbeUpAttempts=2, resultProbeRejected=1)
+check("successful release retry alone does not imply rejected movement", "Partial" in probe_text("Outcome"))
+tell(resultProbeAttempts=22, resultProbeSent=22, resultProbeUpAttempts=1, resultProbeRejected=0)
+check("stopping after OS acceptance still needs a visual check", "visually" in probe_text("ResultDetail"))
 tell(resultProbeState=4, resultProbeReason=0)
 look("Touch test - recorded")
 check("a recorded trial still requires visual confirmation",
-      "visual check" in part("probeResultDetail").property("text"))
-tell(resultProbeState=7, resultProbeReason=10)
-check("failed release is visible", "release" in part("probeResultDetail").property("text"))
+      "visual check" in part("probeResultDetail").property("text") and "OS accepted" in probe_text("Outcome"))
+tap("probeInfo"); look("Touch test - recorded checks")
+check("displays actual live checks, sync and counts in saved details",
+      probe_text("Check2") == "Window found" and probe_text("Check3") == "Path matched"
+      and probe_text("Check4") == "Owner matched" and "Seen" in probe_text("Sync")
+      and "OS accepted  22" in probe_text("Counts") and "Accepted" in probe_text("Release"))
+tell(resultProbeRejected=1, resultProbeAttempts=23, resultProbeUpAttempts=2)
+check("accepted release retry remains visible", "retry" in probe_text("Outcome") and "Calls  2" in probe_text("Release"))
+tell(resultProbeState=7, resultProbeReason=10, resultProbeUp=0, resultProbeSent=21, resultProbeRejected=2)
+look("Touch test - failed release")
+check("both release attempts rejected", "Rejected" in probe_text("Release") and "Rejected  2" in probe_text("Counts"))
+tap("testBack")
+check("failed release is visible", "release" in part("probeResultDetail").property("text")
+      and "OS rejected release" in probe_text("Outcome"))
+tell(resultProbeMode=1, resultProbeState=4, resultProbeReason=0, resultProbeAttempts=0, resultProbeRejected=0,
+     resultProbeSent=0, resultProbeUpAttempts=0)
+check("manual reference does not claim any replay", "No automatic input" in probe_text("Outcome"))
+did("saved details never query the live device")
 tell(resultProbeMode=0)
 check("a subsequent FPS result restores its original summary",
       not part("probeResult").isVisible() and part("resultIntervals").isVisible() and part("resultTimes").isVisible())
 tap("probeEntry"); tap("probeParked"); place(3); place(4); tap("fpsTest"); tap("probeEntry")
 check("changing the layout invalidates prior confirmation", not probe_arm.isEnabled())
-did("trial results and setup changes do not emit hidden commands")
+did("reopening after layout changes requests only new preflights", (10, 1), (10, 1))
 view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

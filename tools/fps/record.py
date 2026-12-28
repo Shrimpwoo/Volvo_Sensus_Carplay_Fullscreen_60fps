@@ -9,8 +9,9 @@ import struct
 import zlib
 
 from fps_schema import (BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
-                        FORMATS, GAP_FIELDS, PROBE_CAPS, PROBE_FIELDS, PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS,
-                        REASONS, ROUNDS, SOURCES, STOPS, UPDATE_FIELDS, VERSIONS)
+                        FORMATS, GAP_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
+                        PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, REASONS, ROUNDS, SOURCES, STOPS,
+                        UPDATE_FIELDS, VERSIONS)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
@@ -32,7 +33,7 @@ def parse_page(text):
     m = PAGE.fullmatch(text.strip())
     require(m, "CarPlay Full의 " + ", ".join(FORMATS) + " QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
-    require(len(number) == len(total) == (3 if fmt in ("CP19", "CP20", "CP21") else 2))
+    require(len(number) == len(total) == (3 if fmt in ("CP19", "CP20", "CP21", "CP22") else 2))
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
     try:
@@ -112,6 +113,16 @@ def validate_probe(row):
         require(not (row["probe_expected"] or row["probe_sent"] or row["probe_up"]))
     else:
         require(row["probe_expected"] == 22)
+    if "probe_attempts" in row:
+        limits = (1023, 1023, 3, 65535, 65535, 23, 2, 3)
+        require(all(0 <= row[k] <= limit for k, limit in zip(PROBE_DETAIL_FIELDS, limits)))
+        attempts, ups, rejected = (row[k] for k in PROBE_DETAIL_FIELDS[5:])
+        sent, up = row["probe_sent"], row["probe_up"]
+        require(attempts == sent + rejected and (row["probe_mode"] == 2 or attempts == 0))
+        require(up <= ups <= attempts and attempts - ups <= 21)
+        require(not ups or sent > up)
+        # Only UP can be retried. A failed DOWN or MOVE ends the drag.
+        require(0 <= rejected - (ups - up) <= 1)
 
 
 def validate_row(row, fmt):
@@ -158,9 +169,9 @@ def validate_row(row, fmt):
             require(peak <= total <= n * peak)
             if key != "update":
                 require(row["touch_" + key + "_ms"] <= min(total, row["touch_sync_n"] * peak))
-    if fmt in ("CP20", "CP21"):
+    if "profile" in row:
         validate_profile(row)
-    if fmt == "CP21":
+    if "probe_mode" in row:
         validate_probe(row)
     if row["trial_stop"] <= 0:
         require(row["trial_before"] != 1 and row["stop_ms"] == -1)
@@ -199,14 +210,15 @@ class Pages:
         require(f"{zlib.crc32(data):08X}" == self.key, "검사값이 일치하지 않습니다. 초기화 후 다시 읽으세요.")
         signature, version, flags, seconds, n, intervals, p95, p99, seq = HEADER.unpack_from(data)
         require(signature == self.fmt.encode("ascii") and version == 1 and not flags & ~3)
-        require(seconds in ((10,) if self.fmt == "CP21" else (30, 60, 120)) and 1 <= n <= 121)
+        require(seconds in ((10,) if self.fmt in ("CP21", "CP22") else (30, 60, 120)) and 1 <= n <= 121)
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
         fields = FORMATS[self.fmt]
         before_start = profile = last_probe = None
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
-            for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2), (112, 3), (136, 2), (152, 2)):
+            for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2),
+                                 (112, 3), (136, 2), (152, 2), (168, 1)):
                 if start == len(fields):
                     break
                 pos = read_group(data, pos, last, start, width)
@@ -219,10 +231,10 @@ class Pages:
                 if "profile" in row:
                     require(profile is None or profile == row["profile"], "기록 중 터치 시험 조건이 바뀌었습니다.")
                     profile = row["profile"]
-                if self.fmt == "CP21":
+                if "probe_mode" in row:
                     if last_probe is not None:
                         require(row["probe_mode"] == last_probe["probe_mode"], "기록 중 터치 시험 방식이 바뀌었습니다.")
-                        require(all(row[k] >= last_probe[k] for k in PROBE_FIELDS[4:12]),
+                        require(all(row[k] >= last_probe[k] for k in PROBE_COUNTERS if k in row),
                                 "터치 시험의 누적 횟수가 감소했습니다.")
                     last_probe = row
             require(end < seconds * 1000)
@@ -260,7 +272,7 @@ def scan_image(image):
 def read_file(name):
     path = Path(name)
     if path.suffix.lower() == ".txt":
-        # CP21 can use 173 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP22 can use 181 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 112 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

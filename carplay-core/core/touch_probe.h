@@ -9,6 +9,9 @@ enum { P_NO_INPUT = 1, P_NO_CHECK, P_GEOMETRY, P_FOCUS, P_OWNER, P_STOP,
        P_EXTRA, P_LATE, P_REJECT, P_UP_FAILED, P_CANCEL, P_LAYOUT, P_HELD,
        P_NO_FILTER, P_INTERNAL };
 enum { P_SCREEN_W = 768, P_SCREEN_H = 1024, P_STEPS = 20, P_LIMIT_MS = 150 };
+enum { A_SEND = 1, A_METRIC = 2, A_FORE = 4, A_POINT = 8, A_OWNER = 16, A_KEY = 32 };
+enum { C_CE = 1, C_QT = 2, C_HWND = 4, /* 8 = sync thread, added by the GUI */
+       C_GEOMETRY = 16, C_FORE = 32, C_OWNER = 64, C_PATH = 128, C_CONFLICT = 256, C_TESTED = 512 };
 /* Windows CE ARM32 INPUT with the MOUSEINPUT member active. No timestamps,
  * extra information or caller-supplied coordinates. */
 typedef struct { DWORD type; LONG x, y; DWORD data, flags, time, extra; } probe_input;
@@ -24,9 +27,11 @@ static struct {
 } input_api;
 static struct {
   int mode, state, reason, caps, sent, up;
+  probe_info info;
+  int attempts, up_attempts, rejected;
   int down_n, move_n, release_n, cancel_n, contacts, forwarded, held;
   u32 origin, first, last, gui, previous, worker_at, contact_tick;
-  HWND window;
+  HWND window, own_window;
   int needs_up;
 } probe;
 
@@ -56,21 +61,78 @@ static int probe_owned(u32 now)
          carplay_y == FULL_Y && carplay_allow_full_request() && !screen_direct_status();
 }
 
-/* Check both the foreground and actual target surface. Refuse to type
- * through a dialog or into another window, including after a layout change. */
+static void probe_geometry(probe_info *d)
+{
+  if (!input_api.metric) return;
+  int w = input_api.metric(0), h = input_api.metric(1);
+  d->width = w > 0 && w <= 65535 ? w : 0;
+  d->height = h > 0 && h <= 65535 ? h : 0;
+  d->checks |= C_GEOMETRY;
+}
+
+/* Disconnected diagnosis is read-only. It never checks a map, sends an
+ * event, reserves a trial or lends its result to a later live check. */
+static u32 probe_inspect(const probe_identity *id, probe_info *d)
+{
+  probe_load();
+  memset(d, 0, sizeof *d);
+  d->apis = id->apis | (input_api.send ? A_SEND : 0) | (input_api.metric ? A_METRIC : 0) |
+            (input_api.foreground ? A_FORE : 0) | (input_api.at ? A_POINT : 0) |
+            (input_api.owner ? A_OWNER : 0) | (input_api.key ? A_KEY : 0);
+  d->checks = (id->ce_id ? C_CE : 0) | (id->qt_id ? C_QT : 0) | (id->own_window ? C_HWND : 0);
+  probe_geometry(d);
+  u32 gui = id->ce_id ? id->ce_id : id->qt_id;
+  if (id->ce_id && id->qt_id && id->ce_id != id->qt_id) {
+    gui = 0;
+    d->checks |= C_CONFLICT;
+  } else if (gui) {
+    d->route = id->ce_id ? 1 : 2;
+  } else if (id->own_window && input_api.owner) {
+    /* An HWND from this QQuickView is a separate anchor. Never infer
+     * our own identity from whichever window happens to be in front. */
+    gui = input_api.owner(id->own_window, 0);
+    if (gui) d->route = 3;
+  }
+  if (!input_api.send) d->reason = P_NO_INPUT;
+  else if (d->checks & C_CONFLICT) d->reason = P_INTERNAL;
+  else if (!gui || !input_api.metric || !input_api.key || !input_api.foreground ||
+           !input_api.owner || !input_api.at) d->reason = P_NO_CHECK;
+  else if (d->width != P_SCREEN_W || d->height != P_SCREEN_H) d->reason = P_GEOMETRY;
+  else if (!(d->apis & PROBE_FILTER)) d->reason = P_NO_FILTER;
+  return gui;
+}
+
+void carplay_probe_preflight(const probe_identity *id, probe_info *info)
+{
+  probe_inspect(id, info);
+}
+
+/* No alternative identity is tried after a mismatch. A dialog can have
+ * the same thread as the map, so require our Qt HWND too when available. */
 static int probe_target(int step)
 {
+  probe_info *d = &probe.info;
+  d->checks &= ~(C_FORE | C_OWNER | C_PATH | C_TESTED);
+  probe.caps &= ~16;
   if (!(probe.caps & 2) || !(probe.caps & 8) || !input_api.key) return P_NO_CHECK;
-  if (input_api.metric(0) != P_SCREEN_W || input_api.metric(1) != P_SCREEN_H) return P_GEOMETRY;
-  probe.caps |= 4;
+  probe_geometry(d);
+  if (d->width != P_SCREEN_W || d->height != P_SCREEN_H) {
+    probe.caps &= ~4;
+    return P_GEOMETRY;
+  }
+  d->checks |= C_TESTED;
   HWND window = input_api.foreground();
-  if (!window || (probe.window && window != probe.window) ||
+  if (!window) return P_FOCUS;
+  d->checks |= C_FORE;
+  if ((probe.own_window && window != probe.own_window) || (probe.window && window != probe.window) ||
       input_api.owner(window, 0) != probe.gui) return P_FOCUS;
+  d->checks |= C_OWNER;
   for (int i = step < 0 ? 0 : step; i <= (step < 0 ? P_STEPS : step); ++i) {
     POINT pt = { 504 - i * 12, 484 };
     if (input_api.at(pt) != window) return P_FOCUS;
   }
   probe.window = window;
+  d->checks |= C_PATH;
   probe.caps |= 16;
   return 0;
 }
@@ -84,11 +146,14 @@ static int probe_release(u32 now)
   probe.last = now - probe.origin;
   probe_input up = { .flags = 4 };
   for (int tries = 0; tries < 2; ++tries) {
+    ++probe.attempts;
+    ++probe.up_attempts;
     if (input_api.send(1, &up, sizeof up) == 1) {
       probe.up = 1;
       ++probe.sent;
       return 1;
     }
+    ++probe.rejected;
   }
   return 0;
 }
@@ -100,7 +165,7 @@ static void probe_stop(u32 now, int reason)
   probe.reason = reason;
   probe.state = reason == P_REJECT || reason == P_UP_FAILED ? P_FAILED :
                 reason == P_NO_INPUT || reason == P_NO_CHECK || reason == P_GEOMETRY ||
-                reason == P_NO_FILTER ? P_UNSUPPORTED : P_ABORT;
+                reason == P_NO_FILTER || reason == P_INTERNAL ? P_UNSUPPORTED : P_ABORT;
 }
 
 static void probe_watch(u32 now)
@@ -135,26 +200,28 @@ static void probe_forward(u32 down)
   lock_out(&probe_lock);
 }
 
-void carplay_probe_begin(int mode, u32 now, u32 gui, int filter)
+void carplay_probe_begin(int mode, u32 now, const probe_identity *id)
 {
-  probe_load();
+  probe_info info;
+  u32 gui = probe_inspect(id, &info);
   lock_in(&probe_lock);
   memset(&probe, 0, sizeof probe);
   probe.mode = mode;
   probe.state = P_COUNT;
   probe.origin = now;
   probe.gui = gui;
+  probe.info = info;
+  probe.own_window = id->own_window;
   probe.caps = (input_api.send ? 1 : 0) | (input_api.metric ? 2 : 0) |
+               (info.width == P_SCREEN_W && info.height == P_SCREEN_H ? 4 : 0) |
                (gui && input_api.foreground && input_api.at && input_api.owner ? 8 : 0) |
-               (filter ? 32 : 0) | (input_api.key ? 128 : 0);
+               (info.apis & PROBE_FILTER ? 32 : 0) | (input_api.key ? 128 : 0);
   __atomic_store_n(&probe_owner_lost, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&probe_running, 1u, __ATOMIC_RELEASE);
-  if (probe_owned(now)) probe.caps |= 64;
-  int target = probe_target(-1);
+  if (probe_owned(GetTickCount())) probe.caps |= 64;
+  int target = info.reason ? info.reason : probe_target(-1);
   if (mode == 2) {
-    if (!input_api.send) probe_stop(now, P_NO_INPUT);
-    else if (target) probe_stop(now, target);
-    else if (!filter) probe_stop(now, P_NO_FILTER);
+    if (target) probe_stop(now, target);
     else if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
   }
   lock_out(&probe_lock);
@@ -234,7 +301,9 @@ static void probe_step(u32 now)
     .y = (484 * 65535 + 511) / (P_SCREEN_H - 1),
     .flags = step ? 0x8001u : 0x8003u
   };
+  ++probe.attempts;
   if (input_api.send(1, &point, sizeof point) != 1) {
+    ++probe.rejected;
     probe_stop(tick, P_REJECT);
     return;
   }
@@ -261,6 +330,9 @@ void carplay_probe_snapshot(int *v)
   v[8] = probe.release_n; v[9] = probe.cancel_n; v[10] = probe.contacts; v[11] = probe.forwarded;
   v[12] = (int)probe.first; v[13] = (int)probe.last; v[14] = probe.held;
   v[15] = probe.mode == 2 ? P_STEPS + 2 : 0;
+  v[16] = probe.info.apis; v[17] = probe.info.checks; v[18] = probe.info.route;
+  v[19] = probe.info.width; v[20] = probe.info.height;
+  v[21] = probe.attempts; v[22] = probe.up_attempts; v[23] = probe.rejected;
   lock_out(&probe_lock);
 }
 

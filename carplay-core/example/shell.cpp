@@ -177,17 +177,61 @@ public:
     /* Compare locally. Never store or export the underlying thread IDs. */
     HANDLE ce = LoadLibraryW(L"coredll.dll");
     if (ce) threadId = (ThreadId)GetProcAddressW(ce, L"GetCurrentThreadId");
-    if (threadId) guiId = threadId();
-    /* Keep both Qt exports optional. Older builds never had to import
+    /* Qt 5 on Windows exposes the Windows thread ID. Some CE builds
+     * implement the SDK function inline and export no named entry.
+     * Resolve the optional ARM32 member against the same QtGui as the
+     * view and never substitute the foreground HWND as our own. */
+    HANDLE gui = LoadLibraryW(L"Qt5Gui.dll");
+    if (gui) {
+      winId = (WinId)GetProcAddressW(gui, L"?winId@QWindow@@QBAIXZ");
+      if (!winId) winId = (WinId)GetProcAddressW(gui, L"?winId@QWindow@@QBAKXZ");
+    }
+    /* Keep all Qt exports optional. Older builds never had to import
      * them to start, and the queued signal and timer work without them. */
     typedef void (*Install)(QObject *, QObject *);
     HANDLE core = LoadLibraryW(L"Qt5Core.dll");
+    if (core) {
+      qtThreadId = (ThreadId)GetProcAddressW(core, L"?currentThreadId@QThread@@SAPAXXZ");
+      if (!qtThreadId) qtThreadId = (ThreadId)GetProcAddressW(core, L"?currentThreadId@QThread@@SAKXZ");
+      if (!qtThreadId) qtThreadId = (ThreadId)GetProcAddressW(core, L"?currentThreadId@QThread@@SAIXZ");
+    }
+    guiId = currentThread();
     if (!core) return;
     Install install = (Install)GetProcAddressW(core, L"?installEventFilter@QObject@@QAAXPAV1@@Z");
     eventType = (EventType)GetProcAddressW(core, L"?type@QEvent@@QBA?AW4Type@1@XZ");
     if (install && eventType) install(view->object(), this);
     else eventType = 0;
     LOG("[view] movement updates: %s", install && eventType ? "enabled" : "unavailable");
+  }
+
+  unsigned currentThread() const
+  {
+    unsigned ce = threadId ? threadId() : 0;
+    return ce ? ce : (qtThreadId ? qtThreadId() : 0);
+  }
+
+  probe_identity probeIdentity() const
+  {
+    probe_identity id = {};
+    id.apis = (threadId ? PROBE_CE_ID : 0) | (qtThreadId ? PROBE_QT_ID : 0) |
+              (winId ? PROBE_WIN_ID : 0) | (eventType ? PROBE_FILTER : 0);
+    id.ce_id = threadId ? threadId() : 0;
+    id.qt_id = qtThreadId ? qtThreadId() : 0;
+    if (winId) id.own_window = winId(view->window());
+    return id;
+  }
+
+  void preflight()
+  {
+    probe_identity id = probeIdentity();
+    probe_info d;
+    carplay_probe_preflight(&id, &d);
+    set("preflightApis", d.apis);
+    set("preflightChecks", d.checks | (sawSyncId || __atomic_load_n(&syncThreads, __ATOMIC_RELAXED) ? 8 : 0));
+    set("preflightRoute", d.route);
+    set("preflightWidth", d.width);
+    set("preflightHeight", d.height);
+    set("preflightReason", d.reason);  /* publish last, including a repeated result */
   }
 
   /* Signal, timer and movement share the GUI's generation gate. Only
@@ -260,10 +304,8 @@ public:
   }
   void onSync() {
     screen_sync();
-    if (guiId) {
-      unsigned id = threadId();
-      if (id) __atomic_fetch_or(&syncThreads, id == guiId ? 2u : 4u, __ATOMIC_RELAXED);
-    }
+    unsigned id = currentThread();
+    if (id) __atomic_fetch_or(&syncThreads, !guiId ? 8u : id == guiId ? 2u : 4u, __ATOMIC_RELAXED);
   }
   unsigned frameCount() const { return __atomic_load_n(&frames, __ATOMIC_RELAXED); }
 
@@ -309,7 +351,7 @@ public:
     if (!probeActive()) return;
     if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
     carplay_probe_tick(now, stop);
-    int p[16];
+    int p[FPS_FIELDS - 152];
     carplay_probe_snapshot(p);
     updateProperty("probeReason", p[2], probeReason);
     updateProperty("probeState", p[1], probeState);
@@ -331,6 +373,16 @@ public:
       set("resultProbeMode", v->probe_mode);
       set("resultProbeState", v->probe_state);
       set("resultProbeReason", v->probe_reason);
+      set("resultProbeSent", v->probe_sent);
+      set("resultProbeUp", v->probe_up);
+      set("resultProbeApis", v->probe_apis);
+      set("resultProbeChecks", v->probe_checks);
+      set("resultProbeRoute", v->probe_route);
+      set("resultProbeWidth", v->probe_width);
+      set("resultProbeHeight", v->probe_height);
+      set("resultProbeAttempts", v->probe_attempts);
+      set("resultProbeUpAttempts", v->probe_up_attempts);
+      set("resultProbeRejected", v->probe_rejected);
     }
     set("testDuration", v->duration);
     set("testRemaining", v->remaining);
@@ -390,6 +442,10 @@ public:
       profile = (unsigned)v & 3u;
       hudMode = v >> 2;
     }
+    else if (what == 10 && v == 1 && hasProbe && last.layoutState == 4 && !changing &&
+             carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
+      preflight();
+    }
     else if (what == 8 && (v == 1 || v == 2) && hasProbe && last.layoutState == 4 &&
              !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       /* Separate reservation from the ordinary duration and Start commands.
@@ -418,8 +474,10 @@ public:
       testStarted = GetTickCount();
       pressed = released = false;
       if (probeMode) {
-        carplay_probe_begin(probeMode, testStarted, guiId, eventType != 0);
-        probeBeat(testStarted);
+        probe_identity id = probeIdentity();
+        probeSyncId = false;
+        carplay_probe_begin(probeMode, testStarted, &id);
+        probeBeat(GetTickCount());
       }
       readSample(testStarted, 0);
       publishTest();
@@ -565,6 +623,8 @@ private:
     const bool recording = window && fps_status()->state == FPS_ACTIVE;
     unsigned mergedCount = __atomic_exchange_n(&merged, 0u, __ATOMIC_RELAXED);
     unsigned threads = __atomic_exchange_n(&syncThreads, 0u, __ATOMIC_RELAXED);
+    if (threads) sawSyncId = true;
+    if (threads && recording && probeActive()) probeSyncId = true;
     int maxInput = -1, longInputs = 0;
     const unsigned inputs = recording ? fps_input_sample(&maxInput, &longInputs) : carplay_inputs();
     const unsigned totals[6] = { inputs, video_decoded(), video_buffered(), pictureRequests,
@@ -660,7 +720,7 @@ private:
       values[110] = (int)s.touch_sync_ms; values[111] = (int)s.touch_render_ms;
       /* CP20. Issued updates and completed waits have different boundaries. */
       values[112] = (int)profile;
-      values[113] = (int)(threads | (eventType ? 1u : 0u));
+      values[113] = (int)((threads & 6u) | (eventType ? 1u : 0u));
       values[114] = (int)moves;
       for (int i = 0; i < 6; ++i) values[115 + i] = (int)origins[i];
       values[121] = (int)early;
@@ -672,7 +732,10 @@ private:
       }
       values[134] = (int)s.sync_gt16; values[135] = (int)s.sync_gt40;
       for (int i = 0; i < 16; ++i) values[136 + i] = (int)s.gap[i];
-      if (probeActive()) carplay_probe_snapshot(values + 152);
+      if (probeActive()) {
+        carplay_probe_snapshot(values + 152);
+        if (probeSyncId) values[169] |= 8;
+      }
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -785,7 +848,10 @@ private:
   typedef QEvent::Type (*EventType)(const QEvent *);
   EventType eventType = 0;
   typedef DWORD (*ThreadId)();
-  ThreadId threadId = 0;
+  typedef HWND (*WinId)(const QWindow *);
+  ThreadId threadId = 0, qtThreadId = 0;
+  WinId winId = 0;
+  bool sawSyncId = false, probeSyncId = false;
   unsigned guiId = 0, syncThreads = 0;
   unsigned profile = 0, moves = 0, origins[6] = {}, early = 0, skipBase[4] = {};
   int hudMode = 0;

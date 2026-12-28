@@ -4,8 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        CP19_FIELDS, CP20_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
-                        PROBE_CAPS, PROBE_REASONS, PROBE_STATES, REASONS,
+                        CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
+                        PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
 _DASH = "—"
@@ -228,6 +228,76 @@ def _update_summary(rows, low, high):
         '대기 시간에 더하지 마세요. 각 평균은 해당 구간의 시간 합계를 표본 수 합계로 나눈 값입니다.</p></section>')
 
 
+def _probe_input(r):
+    """Classify only the OS boundary. CP21 did not count attempts or retries."""
+    if r["probe_mode"] == 1:
+        return "수동 시험에서는 자동 입력을 보내지 않습니다."
+    sent, expected, up = r["probe_sent"], r["probe_expected"], r["probe_up"]
+    attempts = r.get("probe_attempts")
+    ups = r.get("probe_up_attempts")
+    reason = r["probe_reason"]
+    if attempts == 0 or (attempts is None and not sent and r["probe_state"] in (1, 5, 6)):
+        return "SendInput 미시도 · 호출 0회" if attempts == 0 else "SendInput 미시도"
+    if not sent:
+        status = "첫 누름(DOWN) 거절" if attempts or reason == 9 else "입력 수락 기록 없음 · 시도 여부 미확인"
+    elif sent == expected and up:
+        status = "전체 입력 수락"
+    elif reason == 9 or (attempts is not None and r["probe_rejected"] > ups - up):
+        status = "이동(MOVE) 거절 · 드래그 미완료"
+    else:
+        status = "드래그 미완료"
+    if ups == 2:
+        status += " · 해제(UP) 재시도 " + ("수락" if up else "거절")
+    elif reason == 10 or (ups and not up):
+        status += " · 해제(UP) 거절"
+    if attempts is not None:
+        status += f' · 전체 시도 {attempts}회(해제 {ups}회 포함) · 거절 {r["probe_rejected"]}회'
+    return status
+
+
+def _probe_dependencies(rows):
+    """CP21 grouped flags cannot identify exactly which dependency was missing."""
+    r = rows[-1]
+    caps = r["probe_caps"]
+    if "probe_apis" not in r:
+        if r["probe_reason"] != 2:
+            return ""
+        text = "사전 검사에서 중단되어 해상도와 창 소유권을 검사하지 않았습니다."
+        if not caps & 8:
+            text += " 창 확인 함수 또는 GUI 스레드 ID 중 하나 이상을 확보하지 못했습니다."
+            sync = sum(row["sync_n"] for row in rows)
+            if sync and not any(row["qt_flags"] & 6 for row in rows):
+                text += (f" 동기화 {sync:,}건에서 스레드 비교 결과가 없어 GUI 스레드 ID 조회를 "
+                         "먼저 확인할 만합니다.")
+        return f'<p class="transfer">{text} CP21은 이 조건들을 묶어 기록하므로 정확한 원인은 알 수 없습니다.</p>'
+
+    apis, checks = r["probe_apis"], r["probe_checks"]
+
+    def api_list(available):
+        return ", ".join(label for i, label in enumerate(PROBE_APIS)
+                         if bool(apis & (1 << i)) == available) or _DASH
+
+    def check(run, bit):
+        return ("통과" if checks & bit else "실패") if run else "미실행"
+
+    width, height = r["probe_width"], r["probe_height"]
+    geometry = "미실행"
+    if checks & 16:
+        geometry = f'{width or _DASH} × {height or _DASH} · ' + ("통과" if caps & 4 else "실패")
+    target = checks & 512
+    conflict = " · CE와 Qt 스레드 식별 결과 충돌" if checks & 256 else ""
+    return (
+        '<div class="transfer"><h3>자동 입력 사전 검사</h3>'
+        f'<p>화면 크기 {geometry} · 창 확인 경로 {PROBE_ROUTES[r["probe_route"]]}{conflict}</p>'
+        f'<p>전면 창 조회 {check(target, 32)} · 창 소유권 검사 {check(target and checks & 32, 64)} · '
+        f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>'
+        f'<p>CE GUI 스레드 조회 {check(apis & 64, 1)} · Qt GUI 스레드 조회 {check(apis & 128, 2)} · '
+        f'Qt 창 확인 {check(apis & 256, 4)} · 동기화 스레드 조회 {"확인" if checks & 8 else "미확인"}</p>'
+        f'<p>사용 가능 · {api_list(True)}</p><p>사용 불가 · {api_list(False)}</p>'
+        '<p class="foot">창과 경로는 마지막 검사 기준입니다. 동기화 스레드 조회는 한 번이라도 확인되면 표시합니다. '
+        '창 핸들과 스레드 ID 값은 기록하지 않습니다.</p></div>')
+
+
 def _probe_summary(rows, incomplete):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
     title = '<section id="probe"><h2>10초 터치 시험'
@@ -237,40 +307,52 @@ def _probe_summary(rows, incomplete):
     auto = r["probe_mode"] == 2
     mode = "자동 드래그" if auto else "수동 기준"
     state, reason, caps = r["probe_state"], r["probe_reason"], r["probe_caps"]
+    sent = _probe_input(r)
     if auto:
-        release = "수락" if r["probe_up"] else "미확인"
-        sent = f'입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
-    else:
-        sent = "수동 시험에서는 자동 입력을 보내지 않습니다."
+        release = "수락" if r["probe_up"] else "미확인" if r["probe_sent"] else "해당 없음"
+        sent += f' · 입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
     start, end = r["probe_start_ms"], r["probe_end_ms"]
     timing = f'시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
     confirmed = [label for bit, label in enumerate(PROBE_CAPS) if caps & (1 << bit)]
     unknown = [label for bit, label in enumerate(PROBE_CAPS) if not caps & (1 << bit)]
+    if "probe_apis" in r:
+        conditions = f'<p>CarPlay 화면 준비 및 소유 · {"확인" if caps & 64 else "미확인"}</p>'
+    else:
+        conditions = (f'<p>확인된 조건 · {", ".join(confirmed) or _DASH}</p>'
+                      f'<p>미확인 조건 · {", ".join(unknown) or _DASH}</p>')
     warnings = []
     if incomplete or state < 4:
         warnings.append("기록이 일부만 남았거나 최종 상태가 확인되지 않았습니다.")
     if state >= 5 or reason:
-        warnings.append(f'사유 {reason} · {PROBE_REASONS[reason]}.')
+        explanation = PROBE_REASONS[reason]
+        if r.get("probe_checks", 0) & 256 and reason == 15:
+            explanation = "CE와 Qt 스레드 식별 결과 충돌"
+        warnings.append(f'사유 {reason} · {explanation}.')
     if auto and r["probe_sent"] and (not r["probe_up"] or r["probe_sent"] != r["probe_expected"]):
         warnings.append("자동 입력의 전체 동작과 해제 기록을 확인하세요.")
     if r["probe_active"] or r["probe_cancel_n"]:
         warnings.append("Qt에서 접촉이 남아 있거나 취소가 관측됐습니다.")
-    if not r["probe_forwarded"] and r["probe_move_n"]:
+    if not r["probe_move_n"]:
+        if r["probe_forwarded"]:
+            warnings.append("DiPO 전달 호출은 있으나 Qt 이동을 확인하지 못했습니다.")
+        elif not auto or r["probe_sent"]:
+            warnings.append("Qt 이동을 확인하지 못했습니다. DiPO 전달 호출이 없습니다.")
+    elif not r["probe_forwarded"]:
         warnings.append("Qt 이동은 관측됐지만 DiPO 전달 호출이 없습니다.")
-    if r["probe_forwarded"] and not r["probe_move_n"]:
-        warnings.append("DiPO 전달 호출은 있으나 Qt 이동을 확인하지 못했습니다.")
+    if auto and r["probe_sent"] and not r["probe_down_n"]:
+        warnings.append("운영체제에서 입력을 수락했으나 Qt 눌림이 관측되지 않았습니다.")
     warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     return (
         f'{title} · {mode}</h2>'
         f'<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])} · 드래그 {timing}</p>'
-        f'<p class="notice">{" ".join(warnings)}</p>'
         f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
         f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
         f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
         f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
         f'<p><b>DiPO</b> · 새 접촉 {r["probe_contacts"]:,}건 · 전달 호출 {r["probe_forwarded"]:,}회</p></div>'
-        f'<div class="transfer"><p>확인된 조건 · {", ".join(confirmed) or _DASH}</p>'
-        f'<p>미확인 조건 · {", ".join(unknown) or _DASH}</p></div>'
+        f'<p class="notice">{" ".join(warnings)}</p>'
+        f'{_probe_dependencies(rows)}'
+        f'<div class="transfer">{conditions}</div>'
         '<p class="foot">횟수는 시험 시작 후 마지막 유효 구간까지의 누적값입니다. 시각은 시험 시작 기준이며 '
         '— 는 관측하지 못한 값입니다. 전달 호출은 차량에서 시도한 횟수입니다. '
         '측정 종료와 이동 이벤트에 따른 갱신 요청 수는 터치 재생의 성공 판정에 사용할 수 없습니다.</p></section>')
@@ -320,7 +402,7 @@ def _profile_summary(rows):
         '<section id="profile"><h2>터치 시험 조건과 갱신 경로</h2>'
         f'<p><b>조건 {profile} · {movement} · Retry {retry} ms</b></p>'
         f'<p>이동 필터 설치 {installed}/{len(rows)}구간 · 이동 이벤트 {total("move_n"):,}회 · '
-        f'동기화 콜백 {" 및 ".join(threads) or "미관측"}</p>{status}'
+        f'동기화 콜백 {" 및 ".join(threads) or ("스레드 미확인" if "probe_mode" in rows[0] and total("sync_n") else "미관측")}</p>{status}'
         f'<div class="transfer"><p>{comparison}</p></div>'
         '<p class="foot">IN 50 이상이며 Q와 WAIT가 각각 한 건 이상 있고 모두 터치로 분류된 구간만 모았습니다. '
         '같은 장면과 길이로 시험하고, 이동 요청 또는 첫 재요청 기준 중 한 가지만 바꿔 세션을 비교하세요.</p>'
@@ -488,7 +570,8 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp21 = meta.get("version") == VERSIONS["CP21"]
+    cp22 = meta.get("version") == VERSIONS["CP22"]
+    cp21 = cp22 or meta.get("version") == VERSIONS["CP21"]
     cp20 = cp21 or meta.get("version") == VERSIONS["CP20"]
     cp19 = cp20 or meta.get("version") == VERSIONS["CP19"]
     cp18 = cp19 or meta.get("version") == VERSIONS["CP18"]
@@ -496,7 +579,8 @@ def render(meta, rows):
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp21 else CP20_FIELDS if cp20 else CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
+    fields = ["end_ms", *(FIELDS if cp22 else CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
+                          CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
@@ -528,7 +612,8 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
+        version="CP22 · 0.1.22" if cp22 else "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
+                "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),

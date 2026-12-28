@@ -9,6 +9,9 @@ PROBE_CASES = (
     "probe_focus_lost", "probe_held", "probe_held_zero", "probe_nofilter", "probe_countdown_stop", "probe_stop",
     "probe_stall", "probe_menu", "probe_camera", "probe_extra", "probe_qt_cancel",
     "probe_reject_down", "probe_reject_move", "probe_retry_up", "probe_reject_up", "probe_restore", "probe_layout",
+    "probe_preflight", "probe_missing_id", "probe_zero_id", "probe_hwnd", "probe_foreign_hwnd",
+    "probe_no_id", "probe_no_owner", "probe_no_metrics", "probe_no_key", "probe_no_foreground",
+    "probe_dialog", "probe_conflict", "probe_no_qt", "probe_zero_owner", "recordrecover21", "probe_reject_all",
 )
 if BUILD_DIRECT:
     EGL_CASES += PROBE_CASES
@@ -20,23 +23,44 @@ if BUILD_DIRECT:
 class ProbeInput:
     functions = ("SendInput", "GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
                  "GetWindowThreadProcessId", "GetAsyncKeyState")
-    missing = {"probe_unavailable": "SendInput", "probe_missingcheck": "WindowFromPoint"}
+    ce_id = "GetCurrentThreadId"
+    qt_id, win_id = "?currentThreadId@QThread@@SAPAXXZ", "?winId@QWindow@@QBAIXZ"
+    qt = {qt_id: "qt5core.dll", win_id: "qt5gui.dll"}
+    missing = {
+        "probe_unavailable": ("SendInput",), "probe_missingcheck": ("WindowFromPoint",),
+        "probe_no_metrics": ("GetSystemMetrics",), "probe_no_owner": ("GetWindowThreadProcessId",),
+        "probe_no_key": ("GetAsyncKeyState",), "probe_no_foreground": ("GetForegroundWindow",),
+        "probe_no_qt": (qt_id, win_id), "probe_missing_id": (ce_id,), "probe_hwnd": (ce_id, qt_id),
+        "probe_foreign_hwnd": (ce_id, qt_id), "probe_no_id": (ce_id, qt_id, win_id),
+    }
     down, move, up = 0x8003, 0x8001, 4
     attempts, accepted = [], []
     window = 0x123
+    metric_reads = 0
 
     @classmethod
     def call(cls, api):
-        assert STORY in PROBE_CASES and api != cls.missing.get(STORY)
+        assert STORY in PROBE_CASES and api not in cls.missing.get(STORY, ())
+        if api == cls.qt_id:
+            if current is not gui: return 0x567
+            return 0x789 if STORY == "probe_conflict" else 0x456
+        if api == cls.win_id:
+            assert current is gui and arg(0)
+            return 0x123
         if api == "GetSystemMetrics":
+            cls.metric_reads += 1
             return (768, 960 if STORY == "probe_geometry" else 1024)[arg(0)]
         if api == "GetForegroundWindow":
-            return cls.window
+            assert Car.phone(), "disconnected preflight must not inspect a map target"
+            return 0x235 if STORY in ("probe_foreign_hwnd", "probe_dialog") else cls.window
         if api == "WindowFromPoint":
+            assert Car.phone()
             assert arg(0) in range(264, 505, 12) and arg(1) == 484
-            return 0x235 if STORY == "probe_covered" and arg(0) == 324 else cls.window
+            return 0x235 if STORY in ("probe_foreign_hwnd", "probe_dialog") or (
+                STORY == "probe_covered" and arg(0) == 324) else cls.window
         if api == "GetWindowThreadProcessId":
-            assert arg(0) == cls.window and not arg(1)
+            assert arg(0) in (0x123, 0x235, cls.window) and not arg(1)
+            if STORY == "probe_zero_owner": return 0
             return 0x567 if STORY == "probe_foreign" else 0x456
         if api == "GetAsyncKeyState":
             assert arg(0) == 1
@@ -44,16 +68,19 @@ class ProbeInput:
             return {"probe_held": 0xFFFF8000, "probe_held_zero": 0x8000}.get(STORY, 0)
 
         assert api == "SendInput" and arg(0) == 1 and arg(2) == 28
+        assert STORY != "probe_preflight" and props["testState"] == 2
         kind, x, y, data, flags, tick, extra = struct.unpack("<7I", uc.mem_read(arg(1), 28))
         assert kind == data == tick == extra == 0
         if flags == cls.up:
             assert x == y == 0 and cls.accepted and cls.accepted[-1] != cls.up
-            ok = STORY != "probe_reject_up" and not (STORY == "probe_retry_up" and cls.attempts[-1][1] != cls.up)
+            ok = STORY not in ("probe_reject_up", "probe_reject_all") and not (
+                STORY == "probe_retry_up" and cls.attempts[-1][1] != cls.up)
         else:
             i = len(cls.attempts)
             assert current is gui and i <= 20 and flags == (cls.move if i else cls.down)
             assert (x, y) == (round((504 - i * 12) * 65535 / 767), round(484 * 65535 / 1023))
-            ok = not (STORY == "probe_reject_down" and i == 0 or STORY == "probe_reject_move" and i == 5)
+            ok = not (STORY == "probe_reject_down" and i == 0 or
+                      STORY in ("probe_reject_move", "probe_reject_all") and i == 5)
         cls.attempts.append((now, flags, current is gui))
         if ok:
             cls.accepted.append(flags)
@@ -69,33 +96,71 @@ class ProbeInput:
 
 def probe_restore():
     # A duration-only gap must neither reset the counters nor erase the
-    # summary. A newer slot with a valid CRC but a decreasing count is invalid.
-    layout = struct.Struct("<168i")
+    # summary. Ignore newer CRC-correct slots with impossible counters.
+    legacy = STORY == "recordrecover21"
+    magic = b"CP21" if legacy else b"CP22"
+    width = RECORD_WIDTH[magic]
+    layout = struct.Struct(f"<{width}i")
     block = bytearray(32 + 121 * layout.size)
     row = [0] * 168
     row[0], row[68], row[69] = 2050, -1, -1
     row[152:] = [2, 2, 0, 255, 3, 0, 1, 2, 0, 0, 1, 1, 2000, 0, 1, 22]
+    if not legacy: row += [1023, 767, 1, 768, 1024, 3, 0, 0]
     layout.pack_into(block, 32, *row)
-    gap = [3000] + [-1] * 167
+    gap = [3000] + [-1] * (width - 1)
     layout.pack_into(block, 32 + layout.size, *gap)
     row[0] = 1000
     row[152:] = [2, 6, 6, 255, 4, 1, 1, 2, 1, 0, 1, 1, 2000, 2060, 0, 22]
+    if not legacy: row += [1023, 767, 1, 768, 1024, 5, 2, 1]
     layout.pack_into(block, 32 + 3 * layout.size, *gap)
     for seq in (4, 5):
-        struct.pack_into("<4s5I2i", block, 0, b"CP21", seq, 10, 0, 4, 0, -1, -1)
-        if seq == 5: row[154], row[156] = 8, 2
+        struct.pack_into("<4s5I2i", block, 0, magic, seq, 10, 0, 4, 0, -1, -1)
+        if seq == 5:
+            row[154] = 8
+            if legacy: row[156] = 2  # decreasing accepted count across a gap
+            else: row[173] = 6       # more calls than the accepted + rejected sum
         layout.pack_into(block, 32 + 2 * layout.size, *row)
         put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check("restore the last valid CP21 snapshot across gaps without rearming",
+    check(f"restore the last valid {magic.decode()} snapshot across gaps without rearming",
           now_is("testState", "resultSamples", "resultMs", "resultProbeMode", "resultProbeState",
                  "resultProbeReason") == (0, 4, 9050, 2, 6, 6) and not ProbeInput.attempts, props)
+    check("old records do not fabricate new diagnostics",
+          now_is("resultProbeSent", "resultProbeUp") == (4, 1) and
+          now_is("resultProbeApis", "resultProbeChecks", "resultProbeRoute", "resultProbeWidth",
+                 "resultProbeHeight", "resultProbeAttempts", "resultProbeUpAttempts", "resultProbeRejected") ==
+          ((-1,) * 8 if legacy else (1023, 767, 1, 768, 1024, 5, 2, 1)), props)
+    export_qr()
+
+
+recordrecover21 = probe_restore
+
+
+def probe_preflight():
+    start(); place(4); advance(900)
+    press(10, 1); advance(2500)
+    check("disconnected preflight only reads capabilities and geometry",
+          now_is("testState", "probeMode", "resultSamples", "preflightReason", "preflightRoute",
+                 "preflightApis", "preflightWidth", "preflightHeight") ==
+          (0, 0, 0, 0, 1, 1023, 768, 1024) and props["preflightChecks"] & ~8 == 23 and not ProbeInput.attempts
+          and not any(f.startswith("fps-") for f in os.listdir(real(HOME + "data"))), props)
+    Car.connect(); advance(1200); live(); advance(1200)
+    reads = ProbeInput.metric_reads
+    press(10, 1); advance(2500)
+    check("a connected preflight command cannot trigger a run or inject",
+          now_is("testState", "resultSamples") == (0, 0) and not ProbeInput.attempts and ProbeInput.metric_reads == reads, props)
+    egl_disconnect()
 
 
 def probe_run():
     p = ProbeInput
     mode = 1 if STORY == "probe_manual" else 2
     start(); place(4); advance(900)
+    if STORY in ("probe_no_owner", "probe_conflict", "probe_hwnd", "probe_missing_id", "probe_dialog"):
+        press(10, 1)
+        check("disconnected checks give the same identity verdict without starting a test",
+              now_is("testState", "preflightReason") == (0, {"probe_no_owner": 2, "probe_conflict": 15}.get(STORY, 0))
+              and not p.attempts, props)
     press(4, 10); press(4, -10)
     check("ordinary duration commands cannot arm a probe", props["testState"] == 0, props)
     press(7, 3)  # probe must select the baseline, independent of the previous FPS profile
@@ -166,7 +231,7 @@ def probe_run():
     check("the one-shot run ends without repeating after another Start",
           props["testState"] == 0 and len(p.attempts) == attempts, props)
     egl_disconnect()
-    rows = record_rows(10, b"CP21")
+    rows = record_rows(10, b"CP22")
     valid = [r for r in rows if r[0] <= 2500]
     last = valid[-1]
     expected = {
@@ -175,19 +240,49 @@ def probe_run():
         "probe_menu": (6, 5), "probe_camera": (6, 5), "probe_countdown_stop": (6, 6),
         "probe_stop": (6, 6), "probe_extra": (6, 7), "probe_stall": (6, 8),
         "probe_reject_down": (7, 9), "probe_reject_move": (7, 9), "probe_reject_up": (7, 10),
+        "probe_reject_all": (7, 10),
         "probe_qt_cancel": (6, 11), "probe_layout": (6, 12), "probe_held": (6, 13),
         "probe_held_zero": (6, 13), "probe_nofilter": (5, 14),
+        "probe_foreign_hwnd": (6, 4), "probe_dialog": (6, 4), "probe_conflict": (5, 15),
+        "probe_no_metrics": (5, 2), "probe_no_owner": (5, 2), "probe_no_id": (5, 2),
+        "probe_no_key": (5, 2), "probe_no_foreground": (5, 2), "probe_zero_owner": (6, 4),
     }.get(STORY, (4, 0))
-    check("CP21 final outcome and the Last result page match the scenario",
+    check("CP22 final outcome and the Last result page match the scenario",
           now_is("resultProbeMode", "resultProbeState", "resultProbeReason") ==
           last[152:155] == (mode, *expected), (props, last[152:]))
+    check("Last result preserves acceptance, preconditions, route and rejected calls",
+          now_is("resultProbeSent", "resultProbeUp") == last[156:158] and
+          now_is("resultProbeApis", "resultProbeChecks", "resultProbeRoute", "resultProbeWidth",
+                 "resultProbeHeight", "resultProbeAttempts", "resultProbeUpAttempts", "resultProbeRejected") ==
+          last[168:], (props, last[152:]))
+    absent = p.missing.get(STORY, ())
+    apis = (*p.functions, p.ce_id, p.qt_id, p.win_id)
+    mask = sum(1 << bit for bit, api in enumerate(apis) if api not in absent)
+    if STORY != "probe_nofilter": mask |= 512
+    check("API availability and measured geometry are distinct from target checks",
+          all(r[168] == mask and 0 <= r[169] <= 1023 and r[170] in range(4) for r in valid)
+          and last[171:173] == {"probe_geometry": (768, 960), "probe_no_metrics": (0, 0)}.get(STORY, (768, 1024)),
+          (mask, last[168:]))
+    if expected == (4, 0):
+        route = {"probe_missing_id": 2, "probe_zero_id": 2, "probe_hwnd": 3}.get(STORY, 1)
+        checks = {"probe_missing_id": 766, "probe_zero_id": 766, "probe_hwnd": 756, "probe_no_qt": 761}.get(STORY, 767)
+        check("the verified identity source selects the expected route", last[169:171] == (checks, route), last[168:])
+    if STORY == "probe_conflict":
+        check("conflicting IDs block automation even with a matching Qt HWND", last[169] & 256, last[168:])
+    if STORY == "probe_covered":
+        check("the entire drag path is checked before DOWN", last[169] & 64 and not last[169] & 128, last[168:])
     check("snapshots keep the mode and count accepted events cumulatively",
           all(r[112] == 0 and r[152] == mode and r[167] == (22 if mode == 2 else 0) for r in valid)
-          and all(a[j] <= b[j] for a, b in zip(valid, valid[1:]) for j in range(156, 164))
+          and all(a[j] <= b[j] for a, b in zip(valid, valid[1:]) for j in (*range(156, 164), 173, 174, 175))
           and last[156:158] == (len(p.accepted), int(p.up in p.accepted)), [r[152:] for r in valid])
+    check("every OS call is counted, including rejected events and UP retries",
+          all(r[173] == r[156] + r[175] and r[157] <= r[174] <= 2 and r[174] - r[157] <= r[175] for r in valid)
+          and last[173:] == (len(p.attempts), sum(f == p.up for _, f, _ in p.attempts),
+                             len(p.attempts) - len(p.accepted)), (last[152:], p.attempts))
     if STORY == "probe_unavailable":
-        check("missing SendInput is distinguished from missing checks", last[155] == 254, last[155])
-    if STORY in ("probe_success", "probe_qt_only", "probe_no_feedback", "probe_retry_up"):
+        check("missing SendInput still records geometry and skips the live target check",
+              last[155] == 238 and not last[169] & 512, last[152:])
+    if mode == 2 and expected == (4, 0):
         check("one DOWN, twenty evenly spaced moves and an accepted UP",
               p.accepted == [p.down] + [p.move] * 20 + [p.up] and last[155] == 255
               and 2000 <= last[164] <= 2020 and last[165] - last[164] == 420
@@ -203,6 +298,9 @@ def probe_run():
         check("CE acceptance alone creates no Qt or DiPO evidence", not any(last[158:164]), last[152:])
     if STORY in ("probe_retry_up", "probe_reject_up"):
         check("only one UP retry", [f for _, f, _ in p.attempts] == [p.down] + [p.move] * 20 + [p.up] * 2)
+    elif STORY == "probe_reject_all":
+        check("a rejected move and both rejected UP calls are all counted",
+              last[173:] == (8, 2, 3) and last[156:158] == (5, 0), last[152:])
     elif STORY == "probe_reject_down":
         check("a rejected DOWN never gets a move", len(p.attempts) == 1 and not p.accepted)
     elif STORY in ("probe_stop", "probe_stall", "probe_camera", "probe_qt_cancel", "probe_focus_lost",
@@ -216,9 +314,10 @@ def probe_run():
     elif mode == 1 or expected != (4, 0):
         check("manual mode and failed preconditions cannot inject", not p.attempts, p.attempts)
     if STORY in ("probe_success", "probe_manual", "probe_qt_only", "probe_no_feedback",
-                 "probe_unavailable", "probe_stop", "probe_reject_up"):
+                 "probe_unavailable", "probe_stop", "probe_reject_up", "probe_hwnd", "probe_missing_id",
+                 "probe_no_owner", "probe_conflict", "probe_reject_down", "probe_retry_up"):
         export_qr()
 
 
 for probe_case in PROBE_CASES:
-    if probe_case != "probe_restore": globals()[probe_case] = probe_run
+    if probe_case not in ("probe_restore", "recordrecover21", "probe_preflight"): globals()[probe_case] = probe_run

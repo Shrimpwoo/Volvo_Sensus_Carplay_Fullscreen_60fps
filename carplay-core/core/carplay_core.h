@@ -117,10 +117,19 @@ void carplay_press(void);                              /* a finger has come down
 /* One opt-in, fixed map gesture. Only the GUI may call these. The test
  * never supplies contacts to DiPO or synthesizes Qt's observations. */
 enum { PROBE_PRESS = 1, PROBE_MOVE, PROBE_RELEASE, PROBE_CANCEL };
-void carplay_probe_begin(int mode, unsigned now, unsigned gui, int filter);
+/* Identity candidates come only from the GUI thread's own QQuickView.
+ * Never accept identifiers or coordinates through QML or export them. */
+enum { PROBE_CE_ID = 64, PROBE_QT_ID = 128, PROBE_WIN_ID = 256, PROBE_FILTER = 512 };
+typedef struct {
+  unsigned apis, ce_id, qt_id;
+  void *own_window;
+} probe_identity;
+typedef struct { int apis, checks, route, width, height, reason; } probe_info;
+void carplay_probe_preflight(const probe_identity *id, probe_info *info);
+void carplay_probe_begin(int mode, unsigned now, const probe_identity *id);
 void carplay_probe_note(int event);
 void carplay_probe_tick(unsigned now, int stop_reason);
-void carplay_probe_snapshot(int *fields);             /* CP21, 16 cumulative fields */
+void carplay_probe_snapshot(int *fields);             /* CP22, 24 fields */
 void carplay_probe_finish(void);
 
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */

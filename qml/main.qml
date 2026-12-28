@@ -64,9 +64,26 @@ Item {
     property int probeMode: 0                    // 1 manual reference, 2 single automatic drag
     property int probeState: 0
     property int probeReason: 0
+    // Read-only, disconnected checks. The shell publishes the reason last.
+    property int preflightApis: 0
+    property int preflightChecks: 0
+    property int preflightRoute: 0
+    property int preflightWidth: 0
+    property int preflightHeight: 0
+    property int preflightReason: -1
     property int resultProbeMode: 0
     property int resultProbeState: 0
     property int resultProbeReason: 0
+    property int resultProbeAttempts: -1         // CP21 did not record attempts
+    property int resultProbeRejected: 0
+    property int resultProbeSent: 0
+    property int resultProbeUp: 0
+    property int resultProbeUpAttempts: 0
+    property int resultProbeRoute: 0
+    property int resultProbeApis: 0
+    property int resultProbeChecks: 0
+    property int resultProbeWidth: 0
+    property int resultProbeHeight: 0
     property int resultMs: 0
     property int resultSamples: 0
     property int resultAvg10: -1
@@ -115,9 +132,10 @@ Item {
     function probeStatus(state) {
         return ["No data", "Countdown", "Drag", "Observe", "Recorded", "Unavailable", "Stopped", "Input error"][state] || "Unknown"
     }
-    function probeDetail(reason) {
+    function probeDetail(reason, checks) {
+        if (reason === 15 && checks >= 0 && (checks & 256)) return "CE and Qt thread IDs disagree"
         return ["", "SendInput unavailable", "Display or window check unavailable", "Unexpected screen size",
-                "CarPlay window not in front", "Vehicle not ready or overlay open", "Stop pressed",
+                "CarPlay window or drag path unverified", "Vehicle not ready or overlay open", "Stop pressed",
                 "Unexpected contact", "Timing interrupted", "OS rejected input", "OS rejected release",
                 "Touch cancelled", "Connection or layout changed", "Button already down",
                 "Move filter unavailable", "Internal error"][reason] || "Unknown reason"
@@ -246,9 +264,20 @@ Item {
             property bool measured: plane.resultSamples > 0
             property bool canArm: plane.testState === 0 && plane.videoFps >= -1 && plane.large && !plane.checkingSize && plane.testError !== 4
             property bool planning: false
+            property bool details: false
             property int probeChoice: 1
             property bool parked: false
-            function leaveProbe() { planning = false; probeChoice = 1; parked = false }
+            property bool autoAllowed: plane.preflightReason === 0
+            property bool blocked: probeChoice === 2 && !autoAllowed
+            onBlockedChanged: parked = false
+            function preflight() {
+                if (!visible || !canArm || !plane.canRestore) return
+                parked = false
+                planning = true
+                plane.preflightReason = -1
+                plane.command(10, 1)
+            }
+            function leaveProbe() { details = false; planning = false; probeChoice = 1; parked = false }
             onCanArmChanged: if (!canArm) leaveProbe()
             function close() { leaveProbe(); open = false; page = 0; cleared = false }
             function requestPage(number) {
@@ -262,12 +291,13 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : tests.planning ? "Touch test" : "FPS test"
+                text: tests.page ? "Test results" : tests.details ? (tests.planning ? "Auto checks" : "Test checks")
+                      : tests.planning ? "Touch test" : "FPS test"
                 color: T.text; font.pixelSize: 44; font.bold: true
             }
             Rectangle {
                 objectName: "probeEntry"
-                visible: !tests.page && !tests.planning
+                visible: !tests.page && !tests.planning && !tests.details
                 enabled: tests.canArm
                 opacity: enabled ? 1 : 0.45
                 anchors.right: back.left; anchors.rightMargin: 14
@@ -275,25 +305,219 @@ Item {
                 color: enterProbe.pressed ? T.primaryDown : "#322959"
                 border.color: "#a998ff"; border.width: 2
                 Text { anchors.centerIn: parent; text: "Touch test"; color: T.text; font.pixelSize: 29 }
-                MouseArea { id: enterProbe; anchors.fill: parent; onClicked: tests.planning = true }
+                MouseArea { id: enterProbe; anchors.fill: parent; onClicked: tests.preflight() }
             }
             Key {
                 id: back
                 objectName: "testBack"
                 anchors.right: parent.right; width: 156; height: 72
                 label: "Back"
-                onTapped: if (tests.page) tests.page = 0; else if (tests.planning) tests.leaveProbe(); else tests.close()
+                onTapped: {
+                    if (tests.page) tests.page = 0
+                    else if (tests.details) tests.details = false
+                    else if (tests.planning) tests.leaveProbe()
+                    else tests.close()
+                }
+            }
+            // Live availability and the saved run have separate sources. Checking
+            // again must never rewrite the evidence from a previous recording.
+            Rectangle {
+                id: probeSummary
+                visible: !tests.page && (tests.planning || plane.resultProbeMode > 0)
+                y: tests.details ? 90 : tests.planning ? 132 : 490
+                width: parent.width; height: 100; radius: 14; color: "#222227"
+                property int apis: tests.planning ? plane.preflightApis : plane.resultProbeApis
+                property int checks: tests.planning ? plane.preflightChecks : plane.resultProbeChecks
+                property int route: tests.planning ? plane.preflightRoute : plane.resultProbeRoute
+                property int screenW: tests.planning ? plane.preflightWidth : plane.resultProbeWidth
+                property int screenH: tests.planning ? plane.preflightHeight : plane.resultProbeHeight
+                property bool known: tests.planning ? plane.preflightReason >= 0 : plane.resultProbeAttempts >= 0
+                property string routeName: !known ? "Unknown" : ["None", "CE thread ID", "Qt thread ID (fallback)",
+                                                                  "Qt window owner (fallback)"][route] || "Unknown"
+                property string sizeRead: known && (checks & 16) && screenW > 0 && screenH > 0
+                                          ? screenW + " × " + screenH : "Unknown"
+                property bool fullDrag: plane.resultProbeMode === 2 && plane.resultProbeSent === 22 && plane.resultProbeUp === 1
+                property string resultMessage: {
+                    if (!plane.resultProbeReason) return "Only a visual check can confirm map movement."
+                    if (plane.resultProbeReason === 10) return "Both release attempts failed."
+                    return plane.probeDetail(plane.resultProbeReason, plane.resultProbeChecks) +
+                           (fullDrag ? " · Check map visually." : "")
+                }
+                function issue() {
+                    if (!known) return tests.details ? "Tap Refresh to check again" : "Open Details to refresh the check"
+                    if (tests.autoAllowed) return routeName + " · Recheck on map"
+                    if (plane.preflightReason === 2) {
+                        if (!(apis & 2)) return "GetSystemMetrics unavailable"
+                        if (!(apis & 4)) return "GetForegroundWindow unavailable"
+                        if (!(apis & 8)) return "WindowFromPoint unavailable"
+                        if (!(apis & 16)) return "GetWindowThreadProcessId unavailable"
+                        if (!(apis & 32)) return "GetAsyncKeyState unavailable"
+                        if (!route) return "No GUI thread route"
+                    }
+                    if (plane.preflightReason === 3) return "Screen " + sizeRead + " · Need 768 × 1024"
+                    return plane.probeDetail(plane.preflightReason, checks)
+                }
+                function outcome() {
+                    if (plane.resultProbeMode === 1) return "Manual reference · No automatic input"
+                    if (!known) return "Earlier format · Attempt count unknown"
+                    if (!plane.resultProbeAttempts) return "No input attempted"
+                    if (plane.resultProbeUpAttempts && !plane.resultProbeUp) return "OS rejected release"
+                    if (fullDrag)
+                        return plane.resultProbeRejected ? "OS accepted drag after release retry" : "OS accepted the full drag"
+                    // A release retry alone is not a rejected DOWN or MOVE.
+                    if (plane.resultProbeRejected > plane.resultProbeUpAttempts - plane.resultProbeUp)
+                        return plane.resultProbeSent ? "OS rejected part of the drag" : "OS rejected first input"
+                    return "Partial drag · OS accepted " + plane.resultProbeSent + " calls"
+                }
+                Text {
+                    objectName: "probeResult"
+                    x: 20; y: 10; font.pixelSize: 26; font.bold: true
+                    color: tests.planning ? (tests.autoAllowed ? "#91efb3" : "#ffbe55")
+                                          : plane.resultProbeState >= 5 ? "#ffbe55" : T.text
+                    text: tests.planning ? (!probeSummary.known ? "Auto not checked" : tests.autoAllowed ? "Auto needs final check"
+                                           : [1, 2, 14].indexOf(plane.preflightReason) >= 0 ? "Auto unsupported" : "Auto blocked")
+                          : plane.probeName(plane.resultProbeMode) + "  ·  " + plane.probeStatus(plane.resultProbeState) +
+                            (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
+                }
+                Text {
+                    objectName: "probeOutcome"
+                    x: 20; y: 53; font.pixelSize: 22; color: T.text
+                    text: tests.planning ? probeSummary.issue() : probeSummary.outcome()
+                }
+                Rectangle {
+                    objectName: "probeInfo"
+                    visible: tests.planning || (!tests.details && probeSummary.known)
+                    anchors.right: parent.right; anchors.rightMargin: 12; anchors.verticalCenter: parent.verticalCenter
+                    width: 152; height: 76; radius: 14
+                    color: showChecks.pressed ? T.primaryDown : "#322959"
+                    border.color: "#a998ff"; border.width: 2
+                    Text { anchors.centerIn: parent; text: tests.details ? "Refresh" : "Details"; color: T.text; font.pixelSize: 26 }
+                    MouseArea {
+                        id: showChecks
+                        anchors.fill: parent
+                        onClicked: {
+                            tests.parked = false
+                            if (tests.details) tests.preflight()
+                            else tests.details = true
+                        }
+                    }
+                }
+            }
+            Item {
+                id: checksView
+                objectName: "probeChecks"
+                visible: tests.details
+                anchors.fill: parent
+                // Row index is the bit position in the native API mask. The
+                // checks mask contains outcomes, not raw thread/window handles.
+                property int flags: probeSummary.checks
+                property bool verifiedSize: (flags & 16) && probeSummary.screenW === 768 && probeSummary.screenH === 1024
+                function observation(row) {
+                    if (!probeSummary.known) return "Unknown"
+                    if (row === 1) return probeSummary.sizeRead
+                    if (!(probeSummary.apis & (1 << row))) return "—"
+                    if (row === 0) return tests.planning || !plane.resultProbeAttempts ? "Not used" : plane.resultProbeAttempts + " calls"
+                    if (row <= 5) {
+                        if (tests.planning) return row === 4 && probeSummary.route === 3 ? "GUI ID read" : "At start"
+                        if (row === 5) return "—"
+                        if (!(flags & 512)) return "Not checked"
+                        if (row === 2) return flags & 32 ? "Window found" : "No window"
+                        if (row === 3) return flags & 128 ? "Path matched" : "Unverified"
+                        return flags & 64 ? "Owner matched" : "Unverified"
+                    }
+                    if (row === 6 || row === 7) return flags & (row === 6 ? 1 : 2) ? "ID read" : "No ID"
+                    if (row === 8) return flags & 4 ? "Valid" : "No window"
+                    return "—"
+                }
+                Row {
+                    y: 205; x: 14
+                    Repeater {
+                        model: 3
+                        Text {
+                            width: [337, 130, 180][index]
+                            text: ["Input and display", "Support", "Observation"][index]
+                            font.pixelSize: 21; font.bold: true; color: T.text2
+                        }
+                    }
+                }
+                Repeater {
+                    model: 10
+                    Rectangle {
+                        y: 241 + index * 35; width: parent.width; height: 35
+                        color: index % 2 ? "transparent" : "#222227"
+                        property bool present: (probeSummary.apis & (1 << index)) !== 0
+                        Text {
+                            x: 14; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 21; color: T.text
+                            text: ["SendInput", "GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
+                                   "GetWindowThreadProcessId", "GetAsyncKeyState", "GetCurrentThreadId",
+                                   "QThread::currentThreadId", "QWindow::winId", "Qt move filter"][index]
+                        }
+                        Text {
+                            objectName: "probeApi" + index
+                            x: 351; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 20
+                            text: !probeSummary.known ? "Unknown" : index === 9 ? (parent.present ? "Installed" : "Off")
+                                  : parent.present ? "Found" : "Missing"
+                            color: !probeSummary.known ? T.text2 : parent.present ? "#91efb3" : "#ffbe55"
+                        }
+                        Text {
+                            objectName: "probeCheck" + index
+                            x: 481; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 20
+                            text: checksView.observation(index)
+                            color: index === 1 && !checksView.verifiedSize ? "#ffbe55" : T.text
+                        }
+                    }
+                }
+                Text {
+                    objectName: "probeRoute"
+                    y: 600; x: 14; font.pixelSize: 22; font.bold: true; color: T.text
+                    text: "GUI route    " + probeSummary.routeName
+                }
+                Text {
+                    objectName: "probeIdentity"
+                    y: 637; x: 14; font.pixelSize: 21
+                    text: "CE / Qt IDs    " + (!probeSummary.known ? "Unknown" : checksView.flags & 256 ? "Conflict"
+                          : (checksView.flags & 3) === 3 ? "Agree" : "Unverified")
+                    color: probeSummary.known && (checksView.flags & 256) ? "#ffbe55" : T.text2
+                }
+                Text {
+                    objectName: "probeSync"
+                    y: 637; x: 351; font.pixelSize: 21; color: T.text2
+                    text: "GUI sync    " + (!probeSummary.known ? "Unknown" : checksView.flags & 8 ? "Seen"
+                          : tests.planning ? "Pending" : "Not seen")
+                }
+                Rectangle { y: 681; width: parent.width; height: 1; color: "#39393e" }
+                Text {
+                    objectName: "probeAdvice"
+                    x: 14; y: 699; color: T.text; font.pixelSize: 21
+                    text: tests.planning ? "Read-only check. No touch input sent." : probeSummary.resultMessage
+                }
+                Text {
+                    objectName: "probeCounts"
+                    x: 14; y: 739; color: T.text; font.pixelSize: 21
+                    text: tests.planning ? "Foreground, owner and path need a live map."
+                          : "Calls  " + plane.resultProbeAttempts + "      OS accepted  " + plane.resultProbeSent +
+                            "      Rejected  " + plane.resultProbeRejected
+                }
+                Text {
+                    objectName: "probeRelease"
+                    x: 14; y: 779; font.pixelSize: 21
+                    color: !tests.planning && plane.resultProbeUpAttempts > 0 && !plane.resultProbeUp ? "#ffbe55" : T.text2
+                    text: tests.planning ? (tests.autoAllowed ? "Stay parked. Keep the map clear of buttons and popups."
+                                                              : "Manual reference is still available.")
+                          : "Release    " + (!plane.resultProbeUpAttempts ? "Not attempted"
+                            : (plane.resultProbeUp ? "Accepted" : "Rejected") + "    ·    Calls  " + plane.resultProbeUpAttempts)
+                }
             }
             Item {
                 objectName: "probePanel"
-                visible: tests.planning
+                visible: tests.planning && !tests.details
                 anchors.fill: parent
                 Text {
-                    y: 96; color: "#ffbe55"; font.pixelSize: 26; font.bold: true
+                    y: 85; color: "#ffbe55"; font.pixelSize: 25; font.bold: true
                     text: "Parked only    ·    10 seconds    ·    Map only"
                 }
                 Row {
-                    y: 155; spacing: 12
+                    y: 249; spacing: 12
                     Repeater {
                         model: 2
                         Rectangle {
@@ -317,28 +541,30 @@ Item {
                     }
                 }
                 Rectangle {
-                    y: 258; width: parent.width; height: 142; color: "#222227"; radius: 14
+                    y: 345; width: parent.width; height: 66; color: "#222227"; radius: 14
                     Text {
-                        x: 24; y: 22; color: T.text; font.pixelSize: 29; font.bold: true
-                        text: tests.probeChoice === 1 ? "Drag left once" : "One automatic drag"
+                        x: 20; anchors.verticalCenter: parent.verticalCenter; color: T.text; font.pixelSize: 24
+                        text: "Center · 240 px left · 0.4 s"
                     }
-                    Text { x: 24; y: 78; color: T.text2; font.pixelSize: 24; text: "Across center · 240 px · 0.4 s" }
-                    Rectangle { x: 428; y: 69; width: 183; height: 4; color: "#a998ff" }
-                    Rectangle { x: 424; y: 60; width: 25; height: 4; rotation: -45; color: "#a998ff" }
-                    Rectangle { x: 424; y: 78; width: 25; height: 4; rotation: 45; color: "#a998ff" }
-                    Rectangle { x: 598; y: 58; width: 26; height: 26; radius: 13; color: "#a998ff" }
+                    Rectangle { x: 428; y: 31; width: 183; height: 4; color: "#a998ff" }
+                    Rectangle { x: 424; y: 22; width: 25; height: 4; rotation: -45; color: "#a998ff" }
+                    Rectangle { x: 424; y: 40; width: 25; height: 4; rotation: 45; color: "#a998ff" }
+                    Rectangle { x: 598; y: 20; width: 26; height: 26; radius: 13; color: "#a998ff" }
                 }
                 Text {
                     objectName: "probeGuide"
                     y: 427; width: parent.width; color: T.text; font.pixelSize: 25
                     wrapMode: Text.WordWrap; lineHeight: 1.15
-                    text: "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\n" +
+                    text: tests.blocked ? "Auto cannot be armed. Open Details to review\nthe checks or select Manual reference.\nNo touches were sent during the check."
+                         : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\n" +
                           (tests.probeChoice === 1 ? "Wait for the cue, then drag once and release."
                                                    : "After 2 s, watch for map motion. Do not touch.") +
                           "\nPress STOP to interrupt the test."
                 }
                 Item {
                     objectName: "probeParked"
+                    enabled: !tests.blocked
+                    opacity: enabled ? 1 : 0.45
                     y: 621; width: parent.width; height: 88
                     Rectangle {
                         x: 4; anchors.verticalCenter: parent.verticalCenter
@@ -354,9 +580,9 @@ Item {
                 Key {
                     objectName: "probeArm"
                     y: 736; width: parent.width; height: 84
-                    enabled: tests.canArm && tests.parked
+                    enabled: tests.canArm && tests.parked && !tests.blocked
                     opacity: enabled ? 1 : 0.45
-                    label: tests.probeChoice === 1 ? "Arm manual test" : "Arm auto test"
+                    label: tests.probeChoice === 1 ? "Arm manual test" : tests.blocked ? "Auto unavailable" : "Arm auto test"
                     onTapped: if (visible && enabled) {
                         var choice = tests.probeChoice
                         tests.leaveProbe()
@@ -365,7 +591,7 @@ Item {
                 }
             }
             Item {
-                visible: !tests.page && !tests.planning
+                visible: !tests.page && !tests.planning && !tests.details
                 anchors.fill: parent
                 Text {
                     objectName: "testHint"
@@ -469,6 +695,7 @@ Item {
                     text: tests.measured ? tests.time(plane.resultMs) + " · " + plane.resultSamples + " samples · " + plane.resultGaps + " gaps" : ""
                 }
                 Rectangle {
+                    visible: !plane.resultProbeMode
                     y: 490; width: parent.width; height: 100; radius: 14; color: "#222227"
                     Repeater {
                         model: 3
@@ -503,18 +730,16 @@ Item {
                     text: tests.measured ? "Below 20 FPS   " + tests.time(plane.resultLowMs) + "       30+ FPS   " + tests.time(plane.resultHighMs) : ""
                 }
                 Text {
-                    objectName: "probeResult"
-                    visible: plane.resultProbeMode > 0
-                    y: 602; color: plane.resultProbeState >= 5 ? "#ffbe55" : T.text; font.pixelSize: 23
-                    text: plane.probeName(plane.resultProbeMode) + "  ·  " + plane.probeStatus(plane.resultProbeState) +
-                          (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
-                }
-                Text {
                     objectName: "probeResultDetail"
                     visible: plane.resultProbeMode > 0
-                    y: 639; color: T.text; font.pixelSize: 23
-                    text: plane.resultProbeReason ? plane.probeDetail(plane.resultProbeReason)
-                        : "Only a visual check can confirm map movement."
+                    y: 602; color: T.text; font.pixelSize: 23
+                    text: probeSummary.resultMessage
+                }
+                Text {
+                    visible: plane.resultProbeMode > 0 && tests.measured
+                    y: 639; color: T.text2; font.pixelSize: 23
+                    text: "FPS    Avg " + (plane.resultAvg10 < 0 ? "--" : (plane.resultAvg10 / 10).toFixed(1)) +
+                          "      Min " + (plane.resultMin < 0 ? "--" : plane.resultMin) + "      Max " + (plane.resultMax < 0 ? "--" : plane.resultMax)
                 }
                 Text {
                     objectName: "testWarning"

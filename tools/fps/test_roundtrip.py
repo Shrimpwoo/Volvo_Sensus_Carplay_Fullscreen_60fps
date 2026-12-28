@@ -11,7 +11,8 @@ import unittest
 import zlib
 
 from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, GAP_FIELDS,
-                        PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS, UPDATE_FIELDS, VERSIONS)
+                        PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
+                        UPDATE_FIELDS, VERSIONS)
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
 from report import _route_summary, _unassigned, render
 
@@ -32,7 +33,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -53,6 +54,7 @@ TIMINGS = bytes.fromhex("ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 0c 0c 08")
 HEAD19 = HEADER.replace(b"CP13", b"CP19")
 HEAD20 = HEADER.replace(b"CP13", b"CP20")
 HEAD21 = struct.pack("<4s4BIhhI", b"CP21", 1, 1, 10, 1, 4, 100, 150, 1)
+HEAD22 = HEAD21.replace(b"CP21", b"CP22")
 # CP20 with a 150ms gap closed by a newer frame published after the first
 # request. The closing frame's WAIT is 30 - 10 ms (before/after sync 17/3).
 WINDOW20 = bytes.fromhex(
@@ -67,6 +69,112 @@ NEXT18 = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
 
 
 class Protocol(unittest.TestCase):
+    def test_cp22_snapshot_and_export(self):
+        # Independent 10-second wire vector. The first UP failed and its one retry succeeded.
+        head = struct.pack("<4s4BIhhI", b"CP22", 1, 0, 10, 10, 49, 100, 150, 1)
+        start = DIRECT + TIMINGS + bytes(7) + bytes.fromhex(
+            "0b 80 04 02 fe 03 2c 1f fe 0f fe 0b 02 80 0c 80 10")
+        drag = bytes(19) + bytes.fromhex("f2 3d 04 2c 02 02 28 02 02 02 a0 1f c0 25 e0 2e 04 02")
+        end = bytes(19) + bytes.fromhex("02 00 02 00")
+        pages = Pages()
+        pages.add(one_page(head + start + bytes(22) + drag + bytes(22) * 6 + end))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], meta["requested_s"], meta["partial"]), ("0.1.22", 10, False))
+        self.assertEqual(len(FORMATS["CP22"]), 176)
+        self.assertEqual(FORMATS["CP22"][:168], FORMATS["CP21"])
+        self.assertEqual([row["probe_attempts"] for row in rows], [0, 0] + [23] * 8)
+        self.assertEqual([rows[-1][k] for k in PROBE_DETAIL_FIELDS], [1023, 767, 1, 768, 1024, 23, 2, 1])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf8")
+            for label in ("CP22 · 0.1.22", "전체 입력 수락", "전체 시도 23회", "해제(UP) 재시도 수락",
+                          "입력 수락 22/22건", "거절 1회", "창 확인 경로 CE GUI 스레드", "768 × 1024 · 통과",
+                          "드래그 경로 검사 통과", "실제 지도 이동을 화면에서 확인하세요."):
+                self.assertIn(label, html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                samples = list(csv.DictReader(f))
+            self.assertEqual(len(samples), len(rows))
+            for row, sample in zip(rows, samples):
+                self.assertTrue(all(int(sample[k]) == row[k] for k in PROBE_DETAIL_FIELDS))
+
+    def test_cp22_probe_diagnosis(self):
+        pages = Pages()
+        pages.add(one_page(HEAD22 + WINDOW20 + bytes.fromhex("03 80 04 08 2c 00")))
+        meta, rows = pages.unpack()
+
+        def report(**values):
+            row = {**rows[0], **{"probe_" + k: v for k, v in values.items()}}
+            validate_row(row, "CP22")
+            return render(meta, [row])
+
+        html = report(state=5, reason=2, apis=575, caps=227)
+        for label in ("SendInput 미시도", "화면 크기 미실행", "전면 창 조회 미실행", "창 확인 경로 선택 안 됨",
+                      "사용 불가 · GetCurrentThreadId, QThread::currentThreadId, QWindow::winId"):
+            self.assertIn(label, html)
+        self.assertNotIn("첫 누름(DOWN) 거절", html)
+        html = report(state=5, reason=3, apis=1023, checks=23, route=2, width=800, height=480)
+        self.assertIn("800 × 480 · 실패", html)
+        self.assertIn("창 확인 경로 Qt GUI 스레드", html)
+        self.assertIn("전면 창 조회 미실행", html)
+        html = report(state=6, reason=4, apis=959, checks=564, route=3, width=768, height=1024, caps=239)
+        for label in ("창 확인 경로 Qt 창의 소유 스레드", "전면 창 조회 통과", "창 소유권 검사 실패",
+                      "드래그 경로 검사 미실행", "CE GUI 스레드 조회 미실행", "Qt GUI 스레드 조회 실패"):
+            self.assertIn(label, html)
+        self.assertIn("드래그 경로 검사 실패", report(state=6, reason=4, checks=624))
+        self.assertIn("전면 창 조회 실패", report(state=6, reason=4, checks=528))
+        self.assertIn("스레드 식별 결과 충돌", report(state=6, reason=15, checks=259))
+        html = report(state=7, reason=9, attempts=1, rejected=1)
+        self.assertIn("첫 누름(DOWN) 거절", html)
+        self.assertNotIn("SendInput 미시도", html)
+        self.assertIn("이동(MOVE) 거절", report(state=7, reason=9, sent=6, attempts=7, rejected=1,
+                                            up=1, up_attempts=1))
+        self.assertIn("해제(UP) 재시도 거절", report(state=7, reason=10, sent=21, attempts=23, rejected=2,
+                                                 up_attempts=2))
+        self.assertIn("드래그 미완료", report(state=6, reason=6, sent=6, attempts=6, up=1, up_attempts=1))
+        html = report(sent=22, attempts=22, up=1, up_attempts=1)
+        self.assertIn("Qt 눌림이 관측되지 않았습니다", html)
+        self.assertNotIn("해제(UP) 재시도", html)
+        self.assertIn("Qt 이동은 관측됐지만 DiPO 전달 호출이 없습니다.",
+                      report(sent=22, attempts=22, up=1, up_attempts=1, down_n=1, move_n=17, release_n=1))
+        self.assertIn("수동 기준", report(mode=1, expected=0))
+
+    def test_cp22_malformed_snapshots(self):
+        first = WINDOW20 + bytes.fromhex("03 80 04 08 2c 00")
+        pages = Pages()
+        pages.add(one_page(HEAD22 + first))
+        row = pages.unpack()[1][0]
+        for field, limit in zip(PROBE_DETAIL_FIELDS, (1023, 1023, 3, 65535, 65535, 23, 2, 3)):
+            for value in (-1, limit + 1):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    validate_row({**row, field: value}, "CP22")
+        for invalid in (dict(attempts=1), dict(up=1), dict(attempts=1, up_attempts=1, rejected=1),
+                        dict(sent=2, attempts=2, up_attempts=1), dict(sent=22, attempts=22),
+                        dict(sent=3, attempts=5, rejected=2), dict(mode=1, expected=0, attempts=1, rejected=1)):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_row({**row, **{"probe_" + k: v for k, v in invalid.items()}}, "CP22")
+        two = struct.pack("<4s4BIhhI", b"CP22", 1, 1, 10, 2, 9, 100, 150, 1)
+        rejected = first[:-1] + bytes.fromhex("a0 02 02")
+        for data in (HEAD22 + first[:-1], HEAD22 + first + bytes(1), HEAD21 + first,
+                     HEAD22[:6] + bytes([30]) + HEAD22[7:] + first,
+                     two + rejected + bytes(21) + bytes.fromhex("a0 01 01")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(data))
+                pages.unpack()
+
+    def test_cp21_preflight_block(self):
+        # Match the legacy preflight signal, without embedding a captured session.
+        pages = Pages()
+        pages.add(one_page(HEAD21 + WINDOW20 + bytes.fromhex("0f 80 04 0a 04 c6 03 2c")))
+        meta, rows = pages.unpack()
+        html = render(meta, [{**rows[0], "qt_flags": 1}])
+        for label in ("SendInput 미시도", "해상도와 창 소유권을 검사하지 않았습니다", "GUI 스레드 ID",
+                      "스레드 비교 결과가 없어", "정확한 원인은 알 수 없습니다"):
+            self.assertIn(label, html)
+        self.assertNotIn("첫 누름(DOWN) 거절", html)
+        self.assertNotIn("스레드 비교 결과가 없어", render(meta, rows))
+
     def test_cp21_snapshot_and_export(self):
         # 10 one-second windows. Countdown, one 400 ms gesture, observation, finish.
         head = struct.pack("<4s4BIhhI", b"CP21", 1, 0, 10, 10, 49, 100, 150, 1)
@@ -115,15 +223,17 @@ class Protocol(unittest.TestCase):
         for reason, label in enumerate(PROBE_REASONS[1:], 1):
             self.assertIn(label, render(meta, [{**rows[0], "probe_reason": reason}]))
 
-    def test_cp21_full_gap(self):
+    def test_probe_full_gap(self):
         gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
         for width in (2, 3, 1, 2, 2, 3, 2, 2):
             gap += b"\xff" * width + b"\x01" * (width * 8)
-        pages = Pages()
-        pages.add(one_page(HEAD21 + gap))
-        meta, rows = pages.unpack()
-        self.assertTrue(all(rows[0][k] == -1 for k in PROBE_FIELDS))
-        self.assertIn("유효한 터치 기록이 없어", render(meta, rows))
+        for head, tail in ((HEAD21, b""), (HEAD22, b"\xff" + b"\x01" * 8)):
+            with self.subTest(head=head):
+                pages = Pages()
+                pages.add(one_page(head + gap + tail))
+                meta, rows = pages.unpack()
+                self.assertTrue(all(v == -1 for k, v in rows[0].items() if k.startswith("probe_")))
+                self.assertIn("유효한 터치 기록이 없어", render(meta, rows))
 
     def test_cp21_malformed_snapshots(self):
         auto = bytes.fromhex("13 80 04 06 2c 2c")
@@ -149,26 +259,32 @@ class Protocol(unittest.TestCase):
                 pages.add(one_page(data))
                 pages.unpack()
 
-    def test_cp21_transport_limit(self):
-        self.assertEqual(MAX_BYTES["CP21"], 63666)
-        last = MAX_BYTES["CP21"] - 172 * CHUNK
+    def test_probe_transport_limit(self):
+        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181)):
+            with self.subTest(fmt=fmt):
+                self.check_probe_transport(fmt, size, total)
+
+    def check_probe_transport(self, fmt, size, total):
+        self.assertEqual(MAX_BYTES[fmt], size)
+        last = MAX_BYTES[fmt] - (total - 1) * CHUNK
 
         def page(i, n):
-            return f"CP21:11223344:{i:03}:173:" + base64.b32encode(bytes(n)).decode().rstrip("=")
+            return f"{fmt}:11223344:{i:03}:{total}:" + base64.b32encode(bytes(n)).decode().rstrip("=")
 
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "pages.txt"
-            path.write_bytes(("\r\n".join(page(i, last if i == 173 else CHUNK) for i in range(173, 0, -1))
+            path.write_bytes(("\r\n".join(page(i, last if i == total else CHUNK) for i in range(total, 0, -1))
                               + "\r\n").encode("utf-8-sig"))
             pages = Pages()
             for text in read_file(path):
                 pages.add(text)
             self.assertFalse(pages.missing)
-            self.assertEqual(len(pages.parts), 173)
+            self.assertEqual(len(pages.parts), total)
             path.write_bytes(bytes(112 * 1024 + 1))
             with self.assertRaises(ValueError):
                 read_file(path)
-        for text in (page(173, last + 1), page(1, CHUNK).replace(":173:", ":174:"), "CP21:11223344:01:01:AA"):
+        for text in (page(total, last + 1), page(1, CHUNK).replace(f":{total}:", f":{total + 1}:"),
+                     f"{fmt}:11223344:01:01:AA"):
             with self.assertRaises(ValueError):
                 Pages().add(text)
 
@@ -856,17 +972,23 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("터치 중 첫 요청 → 동기화</th><td>7회</td><td>15ms</td><td>2.1ms", html)
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
-    def test_cp21_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / "recordrecover21/pages"]
+    def test_probe_recordings(self):
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
-            self.skipTest("Earlier build has no CP21 recordings")
+            self.skipTest("Earlier build has no touch probe recordings")
         self.assertTrue(recordings, "Run the ARM touch probe scenarios before this test")
         for name in recordings:
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
-                self.assertEqual((meta["version"], meta["requested_s"]), ("0.1.21", 10))
+                self.assertEqual(meta["requested_s"], 10)
+                if name == "recordrecover21":
+                    self.assertEqual(meta["version"], "0.1.21")
+                elif "SENSUS_TEST_ROOT" in os.environ:
+                    self.assertIn(meta["version"], ("0.1.21", "0.1.22"))
+                else:
+                    self.assertEqual(meta["version"], "0.1.22")
                 html = render(meta, rows)
                 self.assertIn('id="probe"', html)
                 valid = [r for r in rows if r["fps"] >= 0]

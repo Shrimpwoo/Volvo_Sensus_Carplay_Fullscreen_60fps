@@ -15,15 +15,21 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * touch subset (109..111). CP20 adds the profile and request sources
  * (112..121), skip causes and HUD writes (122..127), source wait times
  * and sync thresholds (128..135), and a snapshot of the longest fresh
- * swap interval over 100 ms in each window (136..151). Only the 10 s
- * touch probe uses CP21, appending cumulative input observations
- * (152..167). Windows longer than 2500 ms store -1 for every metric. */
-enum { FPS_FIELDS = 168 };
+ * swap interval over 100 ms in each window (136..151). CP21 adds
+ * cumulative touch probe observations (152..167). CP22 adds API and
+ * target checks, display dimensions and input attempt counts (168..175).
+ * Only 10 s probes use these extensions. Windows longer than 2500 ms
+ * store -1 for every metric. */
+enum { FPS_FIELDS = 176 };
 enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10 }; /* Both wait for Start. */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;
   int elapsed, samples, avg10, low, high, p95, p99, low_ms, high_ms, gaps, pages, partial;
   int probe_mode, probe_state, probe_reason; /* Last valid probe snapshot, otherwise zero. */
+  int probe_sent, probe_up;
+  /* CP22 diagnostics. CP21 summaries use -1 for these eight unavailable fields. */
+  int probe_apis, probe_checks, probe_route, probe_width, probe_height;
+  int probe_attempts, probe_up_attempts, probe_rejected;
 } fps_view;
 
 /* GUI thread only. */

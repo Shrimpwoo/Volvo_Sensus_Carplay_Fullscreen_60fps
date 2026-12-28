@@ -641,9 +641,12 @@ def on_call(_uc, at, _size, _):
     elif n == "GetProcAddressW":
         symbol = wstr(arg(1))
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
-        if symbol in ProbeInput.functions:
+        if symbol.startswith(("?currentThreadId@QThread@@", "?winId@QWindow@@")):
+            if STORY not in PROBE_CASES or symbol not in ProbeInput.qt: r = 0
+            else: assert files[arg(0)].lower() == ProbeInput.qt[symbol]
+        elif symbol in ProbeInput.functions or symbol == "GetCurrentThreadId":
             assert files[arg(0)].lower() == "coredll.dll"
-            if symbol == ProbeInput.missing.get(STORY): r = 0
+        if symbol in ProbeInput.missing.get(STORY, ()): r = 0
         if symbol.startswith(("?installEventFilter@", "?type@QEvent@")):
             assert files[arg(0)].lower() == "qt5core.dll"
             if (STORY == "noeventtype" and symbol.startswith("?type@")) or (
@@ -656,8 +659,8 @@ def on_call(_uc, at, _size, _):
             if STORY == "route_partial_sync" and symbol == "eglClientWaitSyncKHR": r = 0
         if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
     elif n == "GetCurrentThreadId":
-        r = 0x456 if current is gui else 0x567
-    elif n in ProbeInput.functions:
+        r = 0 if STORY == "probe_zero_id" else 0x456 if current is gui else 0x567
+    elif n in ProbeInput.functions or n in ProbeInput.qt:
         r = ProbeInput.call(n)
     elif n == "GetCurrentThread":
         assert current is gui
@@ -1949,7 +1952,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    limit = 173 if STORY in PROBE_CASES else 156
+    limit = 173 if STORY == "recordrecover21" else 181 if STORY in PROBE_CASES else 156
     check("a bounded nonempty result is available", 1 <= total <= limit, props)
     for page in range(1, total + 1):
         press(5, page)
@@ -2014,7 +2017,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21"):
+    if magic in (b"CP20", b"CP21", b"CP22"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2234,7 +2237,7 @@ def recordrecover():
 recordrecover13 = recordrecover14 = recordrecover
 
 
-RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168}
+RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168, b"CP22": 176}
 
 
 def recordrecover16():

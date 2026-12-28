@@ -18,6 +18,7 @@ typedef struct { DWORD type; LONG x, y; DWORD data, flags, time, extra; } probe_
 _Static_assert(sizeof(probe_input) == 28, "ARM32 INPUT");
 
 static struct {
+  HANDLE ce;
   UINT (*send)(UINT, probe_input *, int);
   int (*metric)(int);
   HWND (*foreground)(void);
@@ -46,6 +47,7 @@ static void probe_load(void)
   looked = 1;
   HANDLE ce = LoadLibraryW(L"coredll.dll");
   if (!ce) return;
+  input_api.ce = ce;
   input_api.send = GetProcAddressW(ce, L"SendInput");
   input_api.metric = GetProcAddressW(ce, L"GetSystemMetrics");
   input_api.foreground = GetProcAddressW(ce, L"GetForegroundWindow");
@@ -143,10 +145,109 @@ static POINT probe_point(int step)
   return pt;
 }
 
+/* CP24. Resolve these only on a live Screen check or Manual reference.
+ * The automatic gesture keeps its original raw-pixel checks. */
+static struct {
+  BOOL (*client)(HWND, RECT *);
+  BOOL (*map)(HWND, POINT *);
+  BOOL (*back)(HWND, POINT *);
+  BOOL (*child)(HWND, HWND);
+} path_api;
+
+static void path_load(void)
+{
+  static int looked;
+  HANDLE ce = input_api.ce;
+  if (looked || !ce) return;
+  looked = 1;
+  path_api.client = GetProcAddressW(ce, L"GetClientRect");
+  path_api.map = GetProcAddressW(ce, L"ClientToScreen");
+  path_api.back = GetProcAddressW(ce, L"ScreenToClient");
+  path_api.child = GetProcAddressW(ce, L"IsChild");
+}
+
+enum { WIN_NONE = 1, WIN_OWN, WIN_CHILD, WIN_GUI, WIN_OTHER, WIN_UNKNOWN };
+
+static int path_kind(const probe_identity *id, POINT point)
+{
+  HWND own = id->own_window;
+  if (!own || !input_api.at) return 0;
+  HWND hit = input_api.at(point);
+  if (!hit) return WIN_NONE;
+  if (hit == own) return WIN_OWN;
+  if (path_api.child && path_api.child(own, hit)) return WIN_CHILD;
+  if (!input_api.owner || (id->ce_id && id->qt_id && id->ce_id != id->qt_id)) return WIN_UNKNOWN;
+  u32 gui = id->ce_id ? id->ce_id : id->qt_id;
+  if (!gui) gui = input_api.owner(own, 0);
+  u32 thread = input_api.owner(hit, 0);
+  if (!gui || !thread) return WIN_UNKNOWN;
+  if (thread != gui) return WIN_OTHER;
+  return path_api.child ? WIN_GUI : WIN_UNKNOWN;
+}
+
+/* Run once for each fixed point, and separately for the two local press
+ * observations. A failed conversion may have modified its in/out argument.
+ * Never query that value or substitute the unconverted point for it. */
+void carplay_probe_compare(const probe_identity *id, int x, int y, int *out)
+{
+  POINT point = { x, y };
+  out[0] = 1;
+  out[1] = path_kind(id, point);
+  out[2] = 0;
+  if (!id->own_window || !path_api.map || !path_api.map(id->own_window, &point)) return;
+  out[0] |= 2;
+  out[2] = path_kind(id, point);
+  if (path_api.back && path_api.back(id->own_window, &point)) {
+    out[0] |= 4;
+    if (point.x == x && point.y == y) out[0] |= 8;
+  }
+}
+
+static void display_path(const probe_identity *id, int *p)
+{
+  path_load();
+  /* Preserve the one-shot Start and Manual observations at 18..23. */
+  memset(p, 0, 18 * sizeof *p);
+  p[0] = (path_api.client ? 1 : 0) | (path_api.map ? 2 : 0) |
+         (path_api.back ? 4 : 0) | (path_api.child ? 8 : 0);
+  HWND own = id->own_window;
+  if (!own) return;
+  RECT r = {0};
+  if (path_api.client && path_api.client(own, &r) && !r.left && !r.top &&
+      r.right > 0 && r.right <= 65535 && r.bottom > 0 && r.bottom <= 65535) {
+    p[0] |= 16;
+    p[1] = r.right;
+    p[2] = r.bottom;
+  }
+  POINT origin = {0};
+  if (path_api.map && path_api.map(own, &origin) &&
+      origin.x >= -32768 && origin.x <= 32767 && origin.y >= -32768 && origin.y <= 32767) {
+    p[0] |= 32;
+    p[3] = origin.x + 32768;
+    p[4] = origin.y + 32768;
+  }
+  if (!input_api.at) return;
+  p[0] |= 64;
+  int mapped = 0;
+  for (int i = 0; i <= P_STEPS; ++i) {
+    POINT pt = probe_point(i);
+    int sample[3];
+    carplay_probe_compare(id, pt.x, pt.y, sample);
+    ++p[4 + sample[1]];
+    if (sample[2]) {
+      ++mapped;
+      ++p[10 + sample[2]];
+      if (sample[0] & 8) ++p[17];
+    }
+  }
+  if (mapped == P_STEPS + 1) p[0] |= 128;
+  if (mapped && path_api.back) p[0] |= 256;
+}
+
 /* GUI thread only, outside the input lock. Read the six sources separately.
  * No part of this snapshot approves a target, picks a scale or sends input. */
 void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
-                           const probe_info *preflight, u32 elapsed, int *v)
+                           const probe_info *preflight, u32 elapsed, int *v, int *path)
 {
   enum { HORZ = 8, VERT = 10 }; /* GetDeviceCaps HORZRES / VERTRES */
   memset(v, 0, DISPLAY_FIELDS * sizeof *v);
@@ -196,6 +297,7 @@ void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
    * without moving the pointer, even on a unit reporting 1 x 1. */
   HWND fore = input_api.foreground ? input_api.foreground() : 0;
   if (fore) v[21] |= 1;
+  if (path) display_path(id, path);
   if (!own) return;
   if (fore == own) v[21] |= 2;
   u32 gui = id->ce_id ? id->ce_id : id->qt_id;
@@ -206,7 +308,9 @@ void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
   }
   if (input_api.at) {
     v[21] |= 16;
-    for (int i = 0; i <= P_STEPS; ++i)
+    /* CP23 and CP24 must describe the very same raw queries. */
+    if (path) v[22] = path[4 + WIN_OWN];
+    else for (int i = 0; i <= P_STEPS; ++i)
       if (input_api.at(probe_point(i)) == own) ++v[22];
     if (v[22] == P_STEPS + 1) v[21] |= 32;
   }

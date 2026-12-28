@@ -644,6 +644,9 @@ def on_call(_uc, at, _size, _):
         if symbol.startswith(("?currentThreadId@QThread@@", "?winId@QWindow@@")) or symbol in ProbeInput.qt:
             if STORY not in PROBE_CASES or symbol not in ProbeInput.qt: r = 0
             else: assert files[arg(0)].lower() == ProbeInput.qt[symbol]
+        elif symbol in ProbeInput.path:
+            assert files[arg(0)].lower() == "coredll.dll" and current is gui and Car.phone()
+            assert STORY in (*SCREEN_CASES, *MANUAL_CASES), "Auto must not resolve additional CE APIs"
         elif symbol in ProbeInput.functions or symbol in ProbeInput.display or symbol == "GetCurrentThreadId":
             assert files[arg(0)].lower() == "coredll.dll"
         if symbol in ProbeInput.missing.get(STORY, ()): r = 0
@@ -660,7 +663,7 @@ def on_call(_uc, at, _size, _):
         if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
     elif n == "GetCurrentThreadId":
         r = 0 if STORY == "probe_zero_id" else 0x456 if current is gui else 0x567
-    elif n in ProbeInput.functions or n in ProbeInput.qt or n in ProbeInput.display:
+    elif n in ProbeInput.functions or n in ProbeInput.qt or n in ProbeInput.display or n in ProbeInput.path:
         r = ProbeInput.call(n)
     elif n == "GetCurrentThread":
         assert current is gui
@@ -1956,7 +1959,8 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    limit = {"recordrecover21": 173, "recordrecover22": 181}.get(STORY, 230 if STORY in PROBE_CASES else 156)
+    limit = {"recordrecover21": 173, "recordrecover22": 181, "probe_restore": 230}.get(
+        STORY, 254 if STORY in PROBE_CASES else 156)
     check("a bounded nonempty result is available", 1 <= total <= limit, props)
     for page in range(1, total + 1):
         press(5, page)
@@ -2021,7 +2025,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2242,7 +2246,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
-                b"CP22": 176, b"CP23": 224}
+                b"CP22": 176, b"CP23": 224, b"CP24": 248}
 
 
 def recordrecover16():

@@ -6,9 +6,11 @@ Qt-only cases intentionally produce different feedback for the same drag.
 SCREEN_CASES = (
     "probe_screen_1x1", "probe_screen_change", "probe_screen_absent", "probe_screen_invalid",
     "probe_screen_offset", "probe_screen_stop", "probe_screen_no_dc",
+    "probe_screen_kinds", "probe_screen_partial", "probe_screen_missing", "probe_screen_no_hwnd",
 )
+MANUAL_CASES = ("probe_manual", "probe_manual_1x1")
 PROBE_CASES = (
-    "probe_success", "probe_qt_only", "probe_no_feedback", "probe_manual", "probe_cancel",
+    "probe_success", "probe_qt_only", "probe_no_feedback", *MANUAL_CASES, "probe_cancel",
     "probe_unavailable", "probe_missingcheck", "probe_geometry", "probe_foreign", "probe_covered",
     "probe_focus_lost", "probe_held", "probe_held_zero", "probe_nofilter", "probe_countdown_stop", "probe_stop",
     "probe_stall", "probe_menu", "probe_camera", "probe_extra", "probe_qt_cancel",
@@ -16,7 +18,7 @@ PROBE_CASES = (
     "probe_preflight", "probe_missing_id", "probe_zero_id", "probe_hwnd", "probe_foreign_hwnd",
     "probe_no_id", "probe_no_owner", "probe_no_metrics", "probe_no_key", "probe_no_foreground",
     "probe_dialog", "probe_conflict", "probe_no_qt", "probe_zero_owner", "recordrecover21", "recordrecover22",
-    "probe_reject_all", "probe_1x1", "probe_geometry_change", *SCREEN_CASES,
+    "recordrecover24", "probe_reject_all", "probe_1x1", "probe_geometry_change", *SCREEN_CASES,
 )
 if BUILD_DIRECT:
     EGL_CASES += PROBE_CASES
@@ -31,6 +33,7 @@ class ProbeInput:
     ce_id = "GetCurrentThreadId"
     qt_id, win_id = "?currentThreadId@QThread@@SAPAXXZ", "?winId@QWindow@@QBAIXZ"
     display = ("GetDC", "GetDeviceCaps", "ReleaseDC", "GetWindowRect")
+    path = ("GetClientRect", "ClientToScreen", "ScreenToClient", "IsChild")
     geometry = tuple(f"?{name}@QWindow@@QBAHXZ" for name in ("x", "y", "width", "height"))
     qt = {qt_id: "qt5core.dll", win_id: "qt5gui.dll", **dict.fromkeys(geometry, "qt5gui.dll")}
     missing = {
@@ -39,7 +42,8 @@ class ProbeInput:
         "probe_no_key": ("GetAsyncKeyState",), "probe_no_foreground": ("GetForegroundWindow",),
         "probe_no_qt": (qt_id, win_id), "probe_missing_id": (ce_id,), "probe_hwnd": (ce_id, qt_id),
         "probe_foreign_hwnd": (ce_id, qt_id), "probe_no_id": (ce_id, qt_id, win_id),
-        "probe_1x1": (ce_id,), "probe_screen_1x1": (ce_id,),
+        "probe_1x1": (ce_id,), "probe_screen_1x1": (ce_id,), "probe_manual_1x1": (ce_id,),
+        "probe_screen_missing": path, "probe_screen_no_hwnd": (win_id,),
         "probe_screen_absent": ("GetSystemMetrics", "ReleaseDC", "GetWindowRect", geometry[1],
                                 "SendInput", "GetForegroundWindow", "WindowFromPoint", "GetWindowThreadProcessId"),
     }
@@ -48,12 +52,72 @@ class ProbeInput:
     window = 0x123
     metric_reads = 0
     dc, requests, releases = 0, 0, 0
-    words = [None] * 72
+    words = [None] * 96
+    path_reads, point_reads = 0, 0
     transition = float("inf")
+
+    @classmethod
+    def offset(cls):
+        if STORY == "probe_screen_change" and now >= cls.transition: return 12, 24
+        if STORY in MANUAL_CASES: return 8, 4
+        return {"probe_screen_offset": (-6, 9), "probe_screen_kinds": (11, -17)}.get(STORY, (0, 0))
+
+    @classmethod
+    def path_call(cls, api):
+        assert current is gui and Car.phone() and STORY in (*SCREEN_CASES, *MANUAL_CASES)
+        assert arg(0) == 0x123 and arg(1)
+        cls.path_reads += 1
+        if api == "GetClientRect":
+            w32(arg(1), 0, 0, 65536 if STORY == "probe_screen_invalid" else 768, 1024)
+            return 1
+        if api == "IsChild":
+            assert arg(1) in (0x235, 0x236, 0x237, 0x238)
+            return int(arg(1) == 0x236)
+        dx, dy = cls.offset()
+        x, y = i32(arg(1)), i32(arg(1) + 4)
+        if api == "ClientToScreen":
+            if STORY == "probe_screen_partial" and x in (0, 82, 300):
+                w32(arg(1), 4096, 4096)  # failed conversion must not lead to a query
+                return 0
+            if STORY == "probe_screen_invalid" and not x: dx, dy = -32769, 32768
+            w32(arg(1), x + dx, y + dy)
+            return 1
+        assert api == "ScreenToClient"
+        assert x != 4096 and (x, y) != (dx, dy)
+        if STORY == "probe_screen_partial" and x == 288: return 0
+        wrong = (STORY == "probe_screen_partial" and x == 276) or (STORY == "probe_screen_change" and x == 82)
+        w32(arg(1), x - dx + int(wrong), y - dy)
+        return 1
+
+    @classmethod
+    def window_at(cls, x, y):
+        assert current is gui and Car.phone()
+        cls.point_reads += 1
+        dx, dy = cls.offset()
+        if (x, y) == (82, 88) or (x - dx, y - dy) == (82, 88):
+            assert STORY in (*SCREEN_CASES, *MANUAL_CASES)
+            if STORY == "probe_screen_kinds": return 0x236 if x == 82 else 0x235
+            if STORY == "probe_screen_missing": return 0x235
+            if STORY in (*MANUAL_CASES, "probe_screen_offset"): return 0 if x == 82 else cls.window
+            return cls.window
+        mapped = y != 484
+        if mapped:
+            x, y = x - dx, y - dy
+        assert x in range(264, 505, 12) and y == 484, (x, y)
+        if STORY == "probe_screen_kinds":
+            return (0, cls.window, 0x236, 0x235, 0x237, 0x238)[((504 - x) // 12 + 3 * mapped) % 6]
+        if STORY == "probe_screen_missing": return 0x237 if x == 264 else 0x235
+        if STORY == "probe_screen_1x1": return 0
+        if STORY == "probe_manual_1x1" and not mapped: return 0
+        if STORY in MANUAL_CASES and mapped and x == 504: return 0x236
+        if STORY == "probe_screen_offset" and not mapped and x == 324: return 0x235
+        return 0x235 if STORY in ("probe_foreign_hwnd", "probe_dialog") or (
+            STORY == "probe_covered" and x == 324) else cls.window
 
     @classmethod
     def call(cls, api):
         assert STORY in PROBE_CASES and api not in cls.missing.get(STORY, ())
+        if api in cls.path: return cls.path_call(api)
         if api == cls.qt_id:
             if current is not gui: return 0x567
             return 0x789 if STORY == "probe_conflict" else 0x456
@@ -87,7 +151,7 @@ class ProbeInput:
             return 1
         if api == "GetSystemMetrics":
             cls.metric_reads += 1
-            if STORY in ("probe_1x1", "probe_screen_1x1") or (
+            if STORY in ("probe_1x1", "probe_screen_1x1", "probe_manual_1x1") or (
                     STORY in ("probe_screen_change", "probe_geometry_change") and not Car.phone()):
                 return 1
             if STORY == "probe_screen_invalid": return (0, 65536)[arg(0)]
@@ -96,21 +160,18 @@ class ProbeInput:
             assert Car.phone(), "disconnected preflight must not inspect a map target"
             return 0x235 if STORY in ("probe_foreign_hwnd", "probe_dialog") else cls.window
         if api == "WindowFromPoint":
-            assert Car.phone()
-            assert arg(0) in range(264, 505, 12) and arg(1) == 484
-            return 0x235 if STORY in ("probe_foreign_hwnd", "probe_dialog") or (
-                STORY in ("probe_covered", "probe_screen_offset") and arg(0) == 324) else cls.window
+            return cls.window_at(s32(arg(0)), s32(arg(1)))
         if api == "GetWindowThreadProcessId":
-            assert arg(0) in (0x123, 0x235, cls.window) and not arg(1)
-            if STORY == "probe_zero_owner": return 0
-            return 0x567 if STORY == "probe_foreign" else 0x456
+            assert arg(0) in (0x123, 0x235, 0x237, 0x238, cls.window) and not arg(1)
+            if STORY == "probe_zero_owner" or arg(0) == 0x238: return 0
+            return 0x567 if STORY == "probe_foreign" or arg(0) == 0x237 else 0x456
         if api == "GetAsyncKeyState":
             assert arg(0) == 1
             # Check the high bit of SHORT, regardless of upper register bits.
             return {"probe_held": 0xFFFF8000, "probe_held_zero": 0x8000}.get(STORY, 0)
 
         assert api == "SendInput" and arg(0) == 1 and arg(2) == 28
-        assert STORY not in ("probe_preflight", "probe_1x1", "probe_geometry_change", *SCREEN_CASES)
+        assert STORY not in ("probe_preflight", "probe_1x1", "probe_geometry_change", *SCREEN_CASES, *MANUAL_CASES)
         assert props["testState"] == 2
         kind, x, y, data, flags, tick, extra = struct.unpack("<7I", uc.mem_read(arg(1), 28))
         assert kind == data == tick == extra == 0
@@ -181,9 +242,10 @@ recordrecover21 = recordrecover22
 
 
 def probe_restore():
-    # Keep one CP23 snapshot on each side of a gap and end in a gap.
-    # Reject a CRC-valid newer slot that claims all 21 points with 20 hits.
-    width = RECORD_WIDTH[b"CP23"]
+    # Keep one snapshot on each side of a gap and end in a gap. Reject a
+    # CRC-valid newer slot with an inconsistent raw or mapped point count.
+    magic = b"CP23" if STORY == "probe_restore" else b"CP24"
+    width = RECORD_WIDTH[magic]
     layout = struct.Struct(f"<{width}i")
     block = bytearray(32 + 121 * layout.size)
     row = [0] * width
@@ -193,24 +255,30 @@ def probe_restore():
     window = [32768, 32768, 768, 1024]
     common = [1, 1, 768, 1024, *window, *window, 32778, 32824, 748, 856]
     row[176:200] = [31 * 65, *common, *([0] * 7)]
-    row[200:] = [63 * 65, *common, *window, 63, 21, 1000]
+    row[200:224] = [63 * 65, *common, *window, 63, 21, 1000]
+    if magic == b"CP24":
+        row[224:] = [511, 768, 1024, 32768, 32768, *([0, 21, 0, 0, 0, 0] * 2), 21, 15, 2, 2, 0, 0, 0]
     layout.pack_into(block, 32, *row)
     gap = [3000] + [-1] * (width - 1)
     for i in (1, 3): layout.pack_into(block, 32 + i * layout.size, *gap)
     row[153], row[154], row[223] = 6, 6, 5000
     for seq in (4, 5):
-        struct.pack_into("<4s5I2i", block, 0, b"CP23", seq, 10, 0, 4, 0, -1, -1)
+        struct.pack_into("<4s5I2i", block, 0, magic, seq, 10, 0, 4, 0, -1, -1)
         sample = row.copy()
         if seq == 5:
-            sample[153], sample[154], sample[222] = 4, 0, 20
+            sample[153], sample[154], sample[222 if magic == b"CP23" else 236] = 4, 0, 20
         layout.pack_into(block, 32 + 2 * layout.size, *sample)
         put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check("CP23 recovers the last valid read-only sample without rearming",
+    check(f"{magic.decode()} recovers the last valid read-only sample without rearming",
           now_is("testState", "resultSamples", "resultMs", "resultProbeMode", "resultProbeState",
                  "resultProbeAttempts") == (0, 4, 8000, 3, 6, 0) and not ProbeInput.attempts, props)
-    check("CP23 restores both display snapshots across gaps", ProbeInput.words[24:] == row[176:], ProbeInput.words)
+    check("restore both display snapshots and only available path data across gaps",
+          ProbeInput.words[24:] == row[176:] + [0] * (248 - width), ProbeInput.words)
     export_qr()
+
+
+recordrecover24 = probe_restore
 
 
 def probe_preflight():
@@ -236,7 +304,7 @@ def probe_preflight():
 
 
 def screen_result(rows):
-    before, live = rows[-1][176:200], rows[-1][200:]
+    before, live = rows[-1][176:200], rows[-1][200:224]
     check("screen check has no drag phase, synthetic contacts, calls or retries",
           all(r[153] in (3, 4, 6) and not any(r[156:168] + r[173:176]) for r in rows)
           and not (Car.touches or Car.fingers), rows[-1][152:176])
@@ -250,8 +318,8 @@ def screen_result(rows):
         check("1 x 1 stays visible alongside full-sized GDI, native and Qt readings",
               before[1:13] == live[1:13] == (1, 1, 768, 1024) + (32768, 32768, 768, 1024) * 2
               and live[0] == 4095 and rows[-1][170] == 2, (before, live))
-        check("read-only window and path checks still run when auto is blocked",
-              live[21:23] == (63, 21), live)
+        check("real-like 1 x 1 metrics coexist with an owned foreground and 0 / 21 raw matches",
+              live[21:23] == (31, 0), live)
     elif STORY == "probe_screen_change":
         check("the connected sample and later changes do not reuse the disconnected metrics",
               before[1:5] == (1, 1, 1, 1) and rows[0][201:205] == (768, 1024, 1, 1)
@@ -271,9 +339,65 @@ def screen_result(rows):
               and live[21:23] == (31, 20), live)
 
 
+def path_result(rows, mode):
+    if mode == 2:
+        check("Auto keeps its existing checks and collects no new path or press data",
+              not ProbeInput.path_reads and all(not any(r[224:]) for r in rows), rows[-1][224:])
+        return
+    p = rows[-1][224:]
+    check("raw counts and converted subsets agree with this live display sample",
+          all(sum(r[229:235]) == (21 if r[221] & 16 else 0) and r[230] == r[222]
+              and r[241] <= sum(r[235:241]) <= sum(r[229:235]) for r in rows), p)
+    check("packed press coordinates are absent from the command log",
+          not re.search(r"\[view\] command (?:9|11), \d{3,}", the_log()))
+    own, none, empty = (0, 21, 0, 0, 0, 0), (21, 0, 0, 0, 0, 0), (0,) * 6
+    flags, size, origin, raw, mapped, back = 511, (768, 1024), (32768, 32768), own, own, 21
+    start_point = (15, 2, 2)
+    if STORY in MANUAL_CASES:
+        start_point, origin = (15, 1, 2), (32776, 32772)
+        if STORY == "probe_manual_1x1": raw = none
+        mapped = (0, 20, 1, 0, 0, 0)
+        point = (15, 2 if raw == own else 1, 3)
+        check("the first real manual press is latched independently of the path and Start",
+              not any(rows[0][245:]) and p[21:] == point and
+              all(r[245:] == (point if r[158] else (0, 0, 0)) for r in rows), p)
+        check("manual queries one path, two points and only the existing guard when eligible",
+              ProbeInput.point_reads == 46 + (21 if STORY == "probe_manual" else 0), ProbeInput.point_reads)
+    elif STORY == "probe_screen_1x1":
+        raw = mapped = none
+    elif STORY == "probe_screen_change":
+        start_point, origin = (7, 2, 2), (32780, 32792)
+        check("only the path changes when the window moves", rows[0][227:229] == (32768, 32768), p)
+    elif STORY == "probe_screen_kinds":
+        origin, start_point = (32779, 32751), (15, 3, 4)
+        raw, mapped = (4, 4, 4, 3, 3, 3), (3, 3, 3, 4, 4, 4)
+    elif STORY == "probe_screen_offset":
+        origin, start_point = (32762, 32777), (15, 1, 2)
+        raw = (0, 20, 0, 1, 0, 0)
+    elif STORY == "probe_screen_partial":
+        flags, origin, start_point = 351, (0, 0), (1, 2, 0)
+        mapped, back = (0, 20, 0, 0, 0, 0), 18
+    elif STORY == "probe_screen_missing":
+        flags, size, origin, start_point = 64, (0, 0), (0, 0), (1, 6, 0)
+        raw, mapped, back = (0, 0, 0, 0, 1, 20), empty, 0
+    elif STORY == "probe_screen_absent":
+        flags, start_point, raw, mapped, back = 63, (15, 0, 0), empty, empty, 0
+    elif STORY == "probe_screen_no_hwnd":
+        flags, size, origin, start_point = 15, (0, 0), (0, 0), (1, 0, 0)
+        raw, mapped, back = empty, empty, 0
+    elif STORY == "probe_screen_invalid":
+        flags, size, origin = 463, (0, 0), (0, 0)
+    elif STORY == "probe_screen_no_dc":
+        start_point = (0, 0, 0)
+    check("CP24 records independent client dimensions, origin, six hit classes and exact round trips",
+          p[:18] == (flags, *size, *origin, *raw, *mapped, back), p)
+    check("the original Start result survives refresh, duplicate commands and STOP",
+          all(r[242:245] == start_point and (mode == 1 or not any(r[245:])) for r in rows), p)
+
+
 def probe_run():
     p = ProbeInput
-    mode = 3 if STORY in SCREEN_CASES else 1 if STORY == "probe_manual" else 2
+    mode = 3 if STORY in SCREEN_CASES else 1 if STORY in MANUAL_CASES else 2
     start(); place(4); advance(900)
     if STORY in ("probe_no_owner", "probe_conflict", "probe_hwnd", "probe_missing_id", "probe_dialog",
                  "probe_screen_1x1", "probe_1x1"):
@@ -304,24 +428,40 @@ def probe_run():
     check("a held Start stays local and ordinary Start cannot bypass the probe control",
           now_is("testState", "testElapsed") == (1, 0) and not (Car.touches or Car.fingers or p.attempts), props)
     p.transition = now + 2500
-    press(9, 1); started = now
+    # Reject coordinates outside the local control, or any nonstandard
+    # Start in Auto. A legacy 9,1 command has no point observation.
+    press(9, 2 + 504 + 1024 * 484)
+    if mode == 2: press(9, 2 + 82 + 1024 * 88)
+    check("an invalid Start cannot start a run or query a press", props["testState"] == 1 and not p.path_reads, props)
+    press(9, 1 if mode == 2 or STORY == "probe_screen_no_dc" else 2 + 82 + 1024 * 88)
+    started = now
     advance(1200)
     check("no input in countdown and no Start tap sent to the phone",
           props["testState"] == 2 and not (p.attempts or Car.touches or Car.fingers), props)
 
+    initial_reads = p.path_reads
     if STORY in ("probe_countdown_stop", "probe_screen_stop"):
         press(9, 0)
     elif STORY == "probe_menu":
         Car.menu(0); advance(600); Car.menu(6)
     elif STORY == "probe_extra":
         Car.touch(8, (450, 490), (450, 490)); advance(100)
-    elif STORY == "probe_manual":
+    elif STORY in MANUAL_CASES:
         advance(1200)
+        press(11, 1 + 504 + 1024 * 484)
+        check("manual observation requires an ordinary press first", p.path_reads == initial_reads)
         Car.touch(5, *[(504 - 6 * i, 484) for i in range(41)], (264, 484))
         advance(3); press(3, 1)
+        press(11, 1 + 82 + 1024 * 88)  # reserved Start is not a map point
+        press(11, 1 + 504 + 1024 * 484)
+        after_press = p.path_reads
+        press(11, 1 + 264 + 1024 * 484)
         for _ in range(40):
             advance(10); PictureSignal.event(5)
         advance(10); press(3, 0)
+        press(11, 1 + 264 + 1024 * 484)
+        check("a later observation cannot replace the first map press",
+              after_press > initial_reads and p.path_reads == after_press, (initial_reads, p.path_reads))
     elif STORY in ("probe_stop", "probe_stall", "probe_camera", "probe_qt_cancel", "probe_focus_lost", "probe_layout"):
         check("a single drag is in progress", until(lambda: len(p.attempts) >= 3, 1100), p.attempts)
         count = len(p.attempts)
@@ -347,13 +487,15 @@ def probe_run():
               (STORY == "probe_camera" or len(p.attempts) == count + 1), p.attempts)
 
     advance(started + 4000 - now)
-    press(9, 1); press(6, 1)
+    press(9, 1); press(9, 2 + 82 + 1024 * 88); press(6, 1)
     attempts = len(p.attempts)
     advance(7100)
     check("the one-shot run ends without repeating after another Start",
           props["testState"] == 0 and len(p.attempts) == attempts, props)
     egl_disconnect()
-    rows = record_rows(10, b"CP23")
+    if STORY == "probe_screen_stop":
+        check("STOP freezes all extra CE reads", p.path_reads == initial_reads and initial_reads)
+    rows = record_rows(10, b"CP24")
     valid = [r for r in rows if r[0] <= 2500]
     last = valid[-1]
     expected = {
@@ -370,7 +512,7 @@ def probe_run():
         "probe_no_key": (5, 2), "probe_no_foreground": (5, 2), "probe_zero_owner": (6, 4),
         "probe_1x1": (5, 3), "probe_geometry_change": (5, 3), "probe_screen_stop": (6, 6),
     }.get(STORY, (4, 0))
-    check("CP23 final outcome and the Last result page match the scenario",
+    check("CP24 final outcome and the Last result page match the scenario",
           now_is("resultProbeMode", "resultProbeState", "resultProbeReason") ==
           last[152:155] == (mode, *expected), (props, last[152:]))
     check("Last result preserves acceptance, preconditions, route and rejected calls",
@@ -378,14 +520,14 @@ def probe_run():
           now_is("resultProbeApis", "resultProbeChecks", "resultProbeRoute", "resultProbeWidth",
                  "resultProbeHeight", "resultProbeAttempts", "resultProbeUpAttempts", "resultProbeRejected") ==
           last[168:176], (props, last[152:]))
-    check("Last result displays the same pair as the last valid QR sample",
+    check("Last result displays the same pair and path as the last valid QR sample",
           tuple(p.words[24:]) == last[176:], (p.words, last[176:]))
     check("the arm snapshot is fixed, and live observations advance in order",
           all(r[176:200] == last[176:200] and not any(r[197:200]) for r in valid) and
           all(a[223] <= b[223] for a, b in zip(valid, valid[1:])), [r[176:] for r in valid])
     if mode != 3:
         check("manual and automatic drag tests only use the Start display snapshot",
-              not last[223] and all(r[200:] == last[200:] for r in valid), [r[200:] for r in valid])
+              not last[223] and all(r[200:245] == last[200:245] for r in valid), [r[200:] for r in valid])
     check("every acquired screen DC is released on the GUI thread",
           not p.dc and p.releases == (0 if STORY == "probe_screen_no_dc" else p.requests), (p.requests, p.releases))
     absent = p.missing.get(STORY, ())
@@ -393,12 +535,13 @@ def probe_run():
     mask = sum(1 << bit for bit, api in enumerate(apis) if api not in absent)
     if STORY != "probe_nofilter": mask |= 512
     metric = {"probe_geometry": (768, 960), "probe_no_metrics": (0, 0), "probe_1x1": (1, 1),
-              "probe_screen_1x1": (1, 1), "probe_screen_absent": (0, 0), "probe_screen_invalid": (0, 0)}
+              "probe_screen_1x1": (1, 1), "probe_manual_1x1": (1, 1),
+              "probe_screen_absent": (0, 0), "probe_screen_invalid": (0, 0)}
     check("API availability and measured geometry are distinct from target checks",
           all(r[168] == mask and 0 <= r[169] <= 1023 and r[170] in range(4) for r in valid)
           and last[171:173] == metric.get(STORY, (768, 1024)),
           (mask, last[168:]))
-    if expected == (4, 0) and mode != 3:
+    if expected == (4, 0) and mode != 3 and STORY != "probe_manual_1x1":
         route = {"probe_missing_id": 2, "probe_zero_id": 2, "probe_hwnd": 3}.get(STORY, 1)
         checks = {"probe_missing_id": 766, "probe_zero_id": 766, "probe_hwnd": 756, "probe_no_qt": 761}.get(STORY, 767)
         check("the verified identity source selects the expected route", last[169:171] == (checks, route), last[168:])
@@ -428,7 +571,7 @@ def probe_run():
               and 2000 <= last[164] <= 2020 and last[165] - last[164] == 420
               and all(round(t - p.attempts[0][0]) == 20 * i for i, (t, _, _) in enumerate(p.attempts[:22])),
               (p.attempts, last[152:]))
-    if STORY in ("probe_success", "probe_manual", "probe_qt_only"):
+    if STORY in ("probe_success", *MANUAL_CASES, "probe_qt_only"):
         forwarded = int(STORY != "probe_qt_only")
         check("Qt and DiPO feedback is measured independently of OS acceptance",
               last[158:164] == (1, 40 if mode == 1 else 20, 1, 0, forwarded, forwarded)
@@ -454,14 +597,14 @@ def probe_run():
     elif mode != 2 or expected != (4, 0):
         check("read-only modes and failed preconditions cannot inject", not p.attempts, p.attempts)
     if mode == 3: screen_result(valid)
-    if STORY in ("probe_success", "probe_manual", "probe_qt_only", "probe_no_feedback",
+    path_result(valid, mode)
+    if STORY in ("probe_success", *MANUAL_CASES, "probe_qt_only", "probe_no_feedback",
                  "probe_unavailable", "probe_stop", "probe_reject_up", "probe_hwnd", "probe_missing_id",
                  "probe_no_owner", "probe_conflict", "probe_reject_down", "probe_retry_up",
-                 "probe_1x1", "probe_geometry_change", "probe_screen_1x1", "probe_screen_change", "probe_screen_absent",
-                 "probe_screen_invalid", "probe_screen_offset", "probe_screen_stop"):
+                 "probe_1x1", "probe_geometry_change", *SCREEN_CASES):
         export_qr()
 
 
 for probe_case in PROBE_CASES:
-    if probe_case not in ("probe_restore", "recordrecover21", "recordrecover22", "probe_preflight"):
+    if probe_case not in ("probe_restore", "recordrecover21", "recordrecover22", "recordrecover24", "probe_preflight"):
         globals()[probe_case] = probe_run

@@ -4,8 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, DISPLAY_SOURCES,
-                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
+                        COORD_FIELDS, CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, CP23_FIELDS, DISPLAY_SOURCES,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, MAPPED_FIELDS, RAW_FIELDS,
                         PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
@@ -234,6 +234,8 @@ def _probe_input(r):
     if r["probe_mode"] == 3:
         return "읽기 전용 · SendInput 미시도 · 호출 0회"
     if r["probe_mode"] == 1:
+        if "coord_flags" in r:
+            return "수동 기준 · SendInput 미시도 · 호출 0회"
         return "수동 시험에서는 자동 입력을 보내지 않습니다."
     sent, expected, up = r["probe_sent"], r["probe_expected"], r["probe_up"]
     attempts = r.get("probe_attempts")
@@ -384,6 +386,176 @@ def _display_summary(rows):
         '시간은 시험 시작 기준이며, 첫 유효 조회부터 마지막 유효 조회까지 관측된 변화만 셉니다.</p></div>')
 
 
+_HITS = ("조회 안 됨", "창 없음(NULL)", "앱 창", "자식 창", "같은 GUI 스레드의 다른 창", "다른 스레드의 창", "소유 관계 미확인")
+
+
+def _path_evidence(rows):
+    """Count observations once, even when a later FPS row repeats a frozen snapshot."""
+    samples = list({r["live_ms"]: r for r in rows}.values())
+    n = len(samples)
+    raw_n = 21 * sum(bool(s["coord_flags"] & 64) for s in samples)
+    converted_n = sum(s[key] for s in samples for key in MAPPED_FIELDS)
+
+    def ratio(key, total):
+        return f'{sum(s[key] for s in samples)}/{total}건' if total else "조회 없음"
+
+    counts = (f'서로 다른 {n}개 시점의 앱 창 일치 · 원래 좌표 {ratio("raw_own", raw_n)}'
+              f' · 변환 후 {ratio("mapped_own", converted_n)}')
+    exact = sum(s["coord_round_trips"] == 21 for s in samples)
+    matched = sum(s["live_target_flags"] == 63 for s in samples)
+    return (f'<p>{counts}</p><p>21점 모두 왕복 일치 {exact}/{n}회 · '
+            f'전면 창, GUI 소유자와 원래 경로 21점 모두 일치 {matched}/{n}회</p>')
+
+
+def _coordinate_verdict(rows):
+    """Read-only findings cannot authorize an input or establish phone delivery."""
+    r = rows[-1]
+    auto, screen = r["probe_mode"] == 2, r["probe_mode"] == 3
+    conditions = []
+    if r["before_mask"] & 64 and (r["before_metrics_w"], r["before_metrics_h"]) != (768, 1024):
+        conditions.append(f'연결 전 GetSystemMetrics {r["before_metrics_w"]} × {r["before_metrics_h"]}')
+    if r["live_mask"] & 64 and (r["live_metrics_w"], r["live_metrics_h"]) != (768, 1024):
+        conditions.append(f'연결 후 GetSystemMetrics {r["live_metrics_w"]} × {r["live_metrics_h"]}')
+    if r["live_target_flags"] & 3 == 1 and r["probe_checks"] & 4:
+        conditions.append("전면 창과 앱 창 불일치")
+    if r["live_target_flags"] & 12 == 4:
+        conditions.append("앱 창 소유 스레드와 GUI 스레드 불일치")
+    if r["live_target_flags"] & 16 and r["live_path_matches"] < 21:
+        conditions.append(f'원래 경로에서 앱 창 {r["live_path_matches"]}/21점')
+    if auto and r["probe_attempts"]:
+        guard = "자동 입력을 시도했습니다. 수락과 해제 결과는 아래 운영체제 기록을 확인하세요."
+    elif conditions:
+        guard = "자동 입력 차단 조건이 관측됐습니다. " + " · ".join(conditions)
+    elif auto and r["probe_state"] == 5:
+        guard = "자동 입력이 차단됐습니다. 사전 검사와 중단 사유를 확인하세요."
+    else:
+        guard = "이 기록만으로 자동 입력 가능 여부를 판단할 수 없습니다."
+
+    evidence = "" if auto else _path_evidence(rows)
+    if screen:
+        touch = "화면 진단에서는 자동 입력과 손가락 드래그를 시험하지 않습니다."
+        if r["probe_state"] != 4:
+            next_step = "진단이 끝나기 전에 중단됐습니다. 중단 사유를 확인하세요."
+        elif not all(s["live_target_flags"] == 63 and s["live_mask"] & 64 and
+                     (s["live_metrics_w"], s["live_metrics_h"]) == (768, 1024) for s in rows):
+            next_step = "자동 시험 보류 · 모든 시점에서 원래 경로와 화면 크기를 확인할 수 있어야 합니다."
+        else:
+            next_step = "연결 후 화면 크기와 원래 경로가 모든 관측 시점에서 일치했습니다. 자동 시험은 별도 검사가 필요합니다."
+        next_step += " 실제 드래그와 비교할 때만 주차 중 Manual reference에서 한 번 밀고 지도 이동 여부를 확인하세요."
+    else:
+        if not r["probe_down_n"]:
+            touch = "Qt 눌림이 관측되지 않았습니다."
+        elif not r["probe_move_n"]:
+            touch = "Qt 눌림은 관측됐지만 이동은 확인되지 않았습니다."
+        elif r["probe_cancel_n"] or r["probe_active"] or not r["probe_release_n"]:
+            touch = "Qt 이동은 관측됐지만 취소 또는 해제 상태를 확인해야 합니다."
+        else:
+            touch = "Qt에서 눌림·이동·해제를 관측했습니다."
+        if r["probe_forwarded"]:
+            touch += " DiPO 전달 호출이 있습니다."
+            next_step = "실제 지도 이동을 화면에서 확인하세요."
+        elif r["probe_move_n"]:
+            touch += " DiPO 전달 호출은 없습니다."
+            next_step = "실제 지도 이동을 화면에서 확인하세요. DiPO 새 접촉 수와 창 조회 결과도 확인하세요."
+        elif auto and r["probe_sent"] and not r["probe_up"]:
+            next_step = "해제 수락을 확인할 수 없습니다. 해제 기록과 실제 지도 이동을 화면에서 확인하세요."
+        else:
+            next_step = "주차 상태에서 Manual reference의 Drag left once가 표시되면 한 번 밀고 실제 지도 이동을 화면에서 확인하세요."
+    return (f'<div id="verdict" class="notice"><p><b>{guard}</b></p>{evidence}'
+            f'<p>{touch} 아이폰 수신 여부는 미확인입니다.</p><p>{next_step}</p></div>')
+
+
+def _coordinate_point(r, key, label):
+    flags = r[key + "_flags"]
+    if not flags:
+        return f'<tr><th scope="row">{label}</th><td colspan="4">관측되지 않음</td></tr>'
+    api = r["coord_flags"]
+    forward = "성공" if flags & 2 else "변환 미확인" if api & 2 else "함수 없음"
+    reverse = "일치" if flags & 8 else "불일치" if flags & 4 else (
+        "미실행" if not flags & 2 else "역변환 미확인" if api & 4 else "함수 없음")
+    return (f'<tr><th scope="row">{label}</th><td>{_HITS[r[key + "_raw"]]}</td><td>{forward}</td>'
+            f'<td>{_HITS[r[key + "_mapped"]]}</td><td>{reverse}</td></tr>')
+
+
+def _coordinate_reading(r):
+    """Denominators count actual queries, including NULL returns but not conversion failures."""
+    flags = r["coord_flags"]
+    client = (f'{r["client_w"]} × {r["client_h"]}' if flags & 16 else
+              "측정값 없음" if flags & 1 else "함수 없음")
+    origin = (f'({r["coord_origin_x_bias"] - 32768}, {r["coord_origin_y_bias"] - 32768})' if flags & 32 else
+              "변환값 없음" if flags & 2 else "함수 없음")
+    mapped = sum(r[k] for k in MAPPED_FIELDS)
+    trips = (f'{r["coord_round_trips"]}/{mapped}점 일치' if flags & 256 else
+             "미실행" if flags & 4 else "함수 없음")
+    return f'앱 내부 크기 {client} · 화면에서의 원점 {origin} · 왕복 변환 {trips}'
+
+
+def _coordinate_summary(rows):
+    r = rows[-1]
+    title = '<div id="coordinates" class="transfer"><h3>좌표 변환과 WindowFromPoint 결과</h3>'
+    if r["probe_mode"] == 2:
+        return title + '<p>자동 시험에서는 추가 좌표 진단을 실행하지 않습니다. 원래 경로의 조회 결과는 아래 표에 있습니다.</p></div>'
+    raw, mapped = sum(r[k] for k in RAW_FIELDS), sum(r[k] for k in MAPPED_FIELDS)
+    if not raw:
+        interpretation = "원래 경로를 조회하지 못했습니다. WindowFromPoint 사용 여부와 Qt 창 확인 결과를 살펴보세요."
+    elif not mapped:
+        interpretation = "변환 후 조회된 지점이 없습니다. ClientToScreen 사용 여부와 변환 결과를 확인하세요."
+    elif mapped < 21:
+        interpretation = f"변환 후 {mapped}/21점만 조회했습니다. 나머지 지점은 창 분류와 왕복 일치 수에서 제외합니다."
+    elif r["mapped_own"] > r["raw_own"]:
+        interpretation = "변환 후 앱 창이 더 많이 확인됐습니다. 앱 내부 좌표와 화면 좌표의 차이를 점검하세요."
+    elif r["raw_null"] == r["mapped_null"] == 21:
+        interpretation = "두 경로 모두 21곳에서 창을 찾지 못했습니다."
+        if r["start_raw"] == 2:
+            interpretation += " 시작 버튼에서는 앱 창이 확인됐습니다. 지도 영역에서의 조회 결과와 다릅니다."
+        if r["manual_raw"] == 1 and r["probe_move_n"]:
+            interpretation += " 실제 지도 누름에서도 창을 찾지 못했지만 Qt 이동은 관측됐습니다."
+    elif r["raw_own"] == r["mapped_own"] == 21:
+        interpretation = "두 경로 모두 21곳에서 앱 창을 확인했습니다."
+    else:
+        interpretation = "앱 창이 아닌 지점의 창 종류와 실제 누른 지점의 결과를 비교하세요."
+    if r["mapped_child"] or r["raw_child"]:
+        interpretation += " 자식 창은 앱 창 자체와 구분해 집계합니다."
+    bins = []
+    for label, a, b in zip(_HITS[1:], RAW_FIELDS, MAPPED_FIELDS):
+        bins.append(f'<tr><th scope="row">{label}</th><td>{r[a] if raw else _DASH}</td>'
+                    f'<td>{r[b] if mapped else _DASH}</td></tr>')
+    points = _coordinate_point(r, "start", "시작 버튼")
+    if r["probe_mode"] == 1:
+        points += _coordinate_point(r, "manual", "첫 지도 누름")
+    history = ""
+    readings = []
+    for sample in rows:
+        if not readings or any(sample[k] != readings[-1][k] for k in COORD_FIELDS[:18]):
+            readings.append(sample)
+    if len(readings) > 1:
+        def counts(sample, fields):
+            return ", ".join(f"{label} {sample[k]}점" for label, k in zip(_HITS[1:], fields) if sample[k]) or _DASH
+
+        history = f'<details><summary>좌표 진단 변경 {len(readings)-1}회</summary>'
+        for sample in readings:
+            history += (f'<p><b>{_seconds(sample["live_ms"])}</b> · {_coordinate_reading(sample)}<br>'
+                        f'원래 좌표 · {counts(sample, RAW_FIELDS)}<br>변환 후 · {counts(sample, MAPPED_FIELDS)}</p>')
+        history += '</details>'
+    apis = " · ".join(f'{api} {"있음" if r["coord_flags"] & (1 << bit) else "없음"}'
+                      for bit, api in enumerate(("GetClientRect", "ClientToScreen", "ScreenToClient", "IsChild")))
+    return (
+        f'{title}<p>조회 시점 {_seconds(r["live_ms"])} · {_coordinate_reading(r)}</p>'
+        f'<p>{interpretation}</p>'
+        '<div class="scroll"><table aria-label="드래그 경로 21점의 창 분류">'
+        f'<thead><tr><th>창 분류</th><th>원래 좌표 · {raw}/21점 조회</th>'
+        f'<th>화면 좌표로 변환 후 · {mapped}/21점 조회</th></tr></thead><tbody>{"".join(bins)}</tbody></table></div>'
+        f'{history}<p class="foot">원래 좌표는 경로의 각 지점을 그대로 사용합니다. 변환 후에는 앱 내부 좌표를 화면 좌표로 바꿔 조회합니다. '
+        '왕복 일치는 변환 후 조회한 점 중 역변환으로 원래 좌표를 얻은 수입니다. '
+        '변환 결과나 자식 창 일치는 자동 입력 허용 조건에 쓰지 않습니다.</p>'
+        '<div class="scroll"><table aria-label="실제 누름 지점의 창과 좌표 왕복 확인">'
+        '<thead><tr><th>관측 지점</th><th>원래 좌표</th><th>화면 변환</th><th>변환 후</th><th>왕복</th></tr></thead>'
+        f'<tbody>{points}</tbody></table></div>'
+        '<p class="foot">창 없음(NULL)은 조회했지만 창이 반환되지 않은 경우입니다. 조회 안 됨은 결과가 없음을 뜻합니다. '
+        '실제 누른 위치의 좌표와 창 핸들은 저장하지 않습니다.</p>'
+        f'<p class="foot">{apis}</p></div>')
+
+
 def _probe_summary(rows, incomplete, cp23=False):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
     title = '<section id="probe"><h2>10초 터치 시험'
@@ -393,6 +565,7 @@ def _probe_summary(rows, incomplete, cp23=False):
                     '<p class="notice">유효한 기록이 없어 화면 정보와 입력 여부를 판단할 수 없습니다.</p></section>')
         return title + '</h2><p class="notice">유효한 터치 기록이 없어 입력과 화면 반응을 판정할 수 없습니다.</p></section>'
     r = rows[-1]
+    cp24 = "coord_flags" in r
     auto = r["probe_mode"] == 2
     screen = r["probe_mode"] == 3
     mode = "자동 드래그" if auto else "수동 기준"
@@ -424,27 +597,30 @@ def _probe_summary(rows, incomplete, cp23=False):
         warnings.append("자동 입력의 전체 동작과 해제 기록을 확인하세요.")
     if r["probe_active"] or r["probe_cancel_n"]:
         warnings.append("Qt에서 접촉이 남아 있거나 취소가 관측됐습니다.")
-    if screen:
+    if screen and not cp24:
         warnings.append("화면 진단에서는 자동 드래그를 실행하지 않습니다. 진단이 끝나도 자동 입력 가능 여부는 별도 확인이 필요합니다.")
-    elif not r["probe_move_n"]:
+    elif not cp24 and not r["probe_move_n"]:
         if r["probe_forwarded"]:
             warnings.append("DiPO 전달 호출은 있으나 Qt 이동을 확인하지 못했습니다.")
         elif not auto or r["probe_sent"]:
             warnings.append("Qt 이동을 확인하지 못했습니다. DiPO 전달 호출이 없습니다.")
-    elif not r["probe_forwarded"]:
+    elif not cp24 and not r["probe_forwarded"]:
         warnings.append("Qt 이동은 관측됐지만 DiPO 전달 호출이 없습니다.")
     if auto and r["probe_sent"] and not r["probe_down_n"]:
         warnings.append("운영체제에서 입력을 수락했으나 Qt 눌림이 관측되지 않았습니다.")
-    if not screen:
+    if not screen and not cp24:
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
+    warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
     return (
         f'{title}<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])}{timing}</p>'
+        f'{_coordinate_verdict(rows) if cp24 else ""}'
         f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
         f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
         f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
         f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
         f'<p><b>DiPO</b> · 새 접촉 {r["probe_contacts"]:,}건 · 전달 호출 {r["probe_forwarded"]:,}회</p></div>'
-        f'<p class="notice">{" ".join(warnings)}</p>'
+        f'{warning}'
+        f'{_coordinate_summary(rows) if cp24 else ""}'
         f'{_display_summary(rows) if cp23 else ""}'
         f'{_probe_dependencies(rows)}'
         f'<div class="transfer">{conditions}</div>'
@@ -665,7 +841,8 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp23 = meta.get("version") == VERSIONS["CP23"]
+    cp24 = meta.get("version") == VERSIONS["CP24"]
+    cp23 = cp24 or meta.get("version") == VERSIONS["CP23"]
     cp22 = cp23 or meta.get("version") == VERSIONS["CP22"]
     cp21 = cp22 or meta.get("version") == VERSIONS["CP21"]
     cp20 = cp21 or meta.get("version") == VERSIONS["CP20"]
@@ -675,7 +852,8 @@ def render(meta, rows):
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp23 else CP22_FIELDS if cp22 else CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
+    fields = ["end_ms", *(FIELDS if cp24 else CP23_FIELDS if cp23 else CP22_FIELDS if cp22 else
+                          CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
                           CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
@@ -708,7 +886,7 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
+        version="CP24 · 0.1.24" if cp24 else "CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
                 "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
                 "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else

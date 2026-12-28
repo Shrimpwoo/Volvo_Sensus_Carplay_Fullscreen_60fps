@@ -118,21 +118,24 @@ void carplay_press(void);                              /* a finger has come down
  * never supplies contacts to DiPO or synthesizes Qt's observations. */
 enum { PROBE_PRESS = 1, PROBE_MOVE, PROBE_RELEASE, PROBE_CANCEL };
 /* Identity candidates come only from the GUI thread's own QQuickView.
- * Never accept identifiers or coordinates through QML or export them. */
+ * Never accept identifiers from QML or export them. */
 enum { PROBE_CE_ID = 64, PROBE_QT_ID = 128, PROBE_WIN_ID = 256, PROBE_FILTER = 512 };
 typedef struct {
   unsigned apis, ce_id, qt_id;
   void *own_window;
 } probe_identity;
 typedef struct { int apis, checks, route, width, height, reason; } probe_info;
-enum { DISPLAY_FIELDS = 24, PROBE_SCREEN = 3 };
+enum { DISPLAY_FIELDS = 24, PATH_FIELDS = 24, PROBE_SCREEN = 3 };
 /* Read-only measurements of the app window and the drawing surface.
  * Never feed these observations back into automatic input checks. */
 typedef struct {
   int qt_available, qt[4], layout_available, layout[4];
 } display_boxes;
 void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
-                           const probe_info *preflight, unsigned elapsed, int *out);
+                           const probe_info *preflight, unsigned elapsed, int *out, int *path);
+/* Use a local press only for a read-only comparison. Keep three result
+ * words, never the coordinates. No part of input generation uses these. */
+void carplay_probe_compare(const probe_identity *id, int x, int y, int *out);
 int screen_viewport(int *out, int live);
 void carplay_probe_preflight(const probe_identity *id, probe_info *info);
 void carplay_probe_begin(int mode, unsigned now, const probe_identity *id, int arm_reason);

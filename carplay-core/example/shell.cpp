@@ -225,7 +225,7 @@ public:
     return id;
   }
 
-  void readDisplay(const probe_identity &id, const probe_info *before, unsigned elapsed, int *out)
+  void readDisplay(const probe_identity &id, const probe_info *before, unsigned elapsed, int *out, int *path = 0)
   {
     display_boxes boxes = {};
     if (windowBox[0] && windowBox[1] && windowBox[2] && windowBox[3]) {
@@ -238,7 +238,7 @@ public:
       boxes.layout[0] = last.x; boxes.layout[1] = last.y;
       boxes.layout[2] = last.width; boxes.layout[3] = last.height;
     }
-    carplay_probe_display(&id, &boxes, before, elapsed, out);
+    carplay_probe_display(&id, &boxes, before, elapsed, out, path);
   }
 
   void publishDisplay(int bank, const int *values)
@@ -417,6 +417,8 @@ public:
       if (v->state == FPS_IDLE && (v->probe_mode || publishedDisplay)) {
         publishDisplay(1, v->display);
         publishDisplay(2, v->display + DISPLAY_FIELDS);
+        static_assert(PATH_FIELDS == DISPLAY_FIELDS, "displayWord bank size");
+        publishDisplay(3, v->path);
         publishedDisplay = v->probe_mode != 0;
       }
     }
@@ -447,11 +449,21 @@ public:
   }
 
   /* command(int what, int value) of main.qml */
+  /* The optional press observation is a transient point in the QML
+   * window, encoded as x + 1024*y. Keep Start separate from the map.
+   * No point supplied by QML enters the input path or the log. */
+  static bool localPoint(int point, bool start)
+  {
+    int x = point & 1023, y = point >> 10;
+    if (x < FULL_X || x >= FULL_X + FULL_W || y < FULL_Y || y >= FULL_Y + FULL_H) return false;
+    return start == (x < FULL_X + 144 && y < FULL_Y + 64);
+  }
+
   void onCommand(void **a)
   {
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
-    if (what != 3) LOG("[view] command %d, %d", what, v);
+    if (what != 3 && what != 9 && what != 11) LOG("[view] command %d, %d", what, v);
     if (what == 1 && v == 1) {
       carplay_resize();                                /* worker checks the disconnected state again */
       lastRestore = carplay_restore_status();
@@ -470,6 +482,18 @@ public:
         pressed = false;
         released = true;
         touchEnd = GetTickCount();
+      }
+    }
+    else if (what == 11 && v > 0 && probeMode == 1 && probeActive() && pressed && !livePath[21] &&
+             !changing && allowed && shown && last.layoutState == 4 && !screen_direct_status() &&
+             carplay_link == LINK_PHONE && carplay_live == LIVE_YES && localPoint(v - 1, false)) {
+      /* QML already delivered the ordinary map press. Observe only the
+       * first held press in the manual drag phase, never a later retry. */
+      int sample[24];
+      carplay_probe_snapshot(sample);
+      if (sample[1] == 2 && sample[6] == 1 && sample[14]) {
+        probe_identity id = probeIdentity();
+        carplay_probe_compare(&id, (v - 1) & 1023, (v - 1) >> 10, livePath + 21);
       }
     }
     else if (what == 7 && v >= 0 && v < 16 && open() && carplay_link == LINK_READY &&
@@ -508,7 +532,8 @@ public:
       publishTest();
     }
     else if (((what == 6 && !probeMode) || (what == 9 && probeMode && !pressed && hasProbe)) &&
-             v == 1 && hasStart && counting && allowed && shown && !changing &&
+             (v == 1 || (what == 9 && probeMode != 2 && v > 1 && localPoint(v - 2, true))) &&
+             hasStart && counting && allowed && shown && !changing &&
              last.layoutState == 4 && carplay_link == LINK_PHONE && carplay_live == LIVE_YES &&
              carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() &&
              (!probeMode || !screen_direct_status()) && fps_begin(1)) {
@@ -519,7 +544,11 @@ public:
         probe_identity id = probeIdentity();
         probeSyncId = false;
         carplay_probe_begin(probeMode, testStarted, &id, armReason);
-        readDisplay(id, 0, 0, liveDisplay);
+        readDisplay(id, 0, 0, liveDisplay, probeMode == 2 ? 0 : livePath);
+        if (probeMode != 2) {
+          for (int i = 18; i < PATH_FIELDS; ++i) livePath[i] = 0;
+          if (v > 1) carplay_probe_compare(&id, (v - 2) & 1023, (v - 2) >> 10, livePath + 18);
+        }
         recordedStart = false;
         probeBeat(GetTickCount());
       }
@@ -785,13 +814,15 @@ private:
             (values[153] == 3 || values[153] == 4) && elapsed &&
             !changing && shown && last.layoutState == 4 &&
             carplay_link == LINK_PHONE && carplay_live == LIVE_YES)
-          readDisplay(probeIdentity(), 0, now - testStarted, liveDisplay);
+          readDisplay(probeIdentity(), 0, now - testStarted, liveDisplay, livePath);
         if (elapsed) recordedStart = true;
-        static_assert(FPS_FIELDS == 176 + 2 * DISPLAY_FIELDS, "CP23");
+        static_assert(FPS_FIELDS == 176 + 2 * DISPLAY_FIELDS + PATH_FIELDS, "CP24");
         for (int i = 0; i < DISPLAY_FIELDS; ++i) {
           values[176 + i] = beforeDisplay[i];
           values[176 + DISPLAY_FIELDS + i] = liveDisplay[i];
         }
+        if (probeMode != 2)
+          for (int i = 0; i < PATH_FIELDS; ++i) values[224 + i] = livePath[i];
       }
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
@@ -909,6 +940,7 @@ private:
   typedef int (*WindowInt)(const QWindow *);
   WindowInt windowBox[4] = {};
   int beforeDisplay[DISPLAY_FIELDS] = {}, liveDisplay[DISPLAY_FIELDS] = {};
+  int livePath[PATH_FIELDS] = {};
   int armReason = 0;
   bool publishedDisplay = false, recordedStart = false;
   ThreadId threadId = 0, qtThreadId = 0;

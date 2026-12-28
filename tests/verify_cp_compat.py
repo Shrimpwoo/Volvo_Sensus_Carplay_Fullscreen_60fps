@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.22
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.23
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -39,7 +39,7 @@ def restored_codes(record):
     previous = [0] * len(fields)
     for row in rows:
         for start, width in ((0, 32), (32, 16), (48, 24), (72, 8), (80, 16), (96, 16),
-                             (112, 24), (136, 16), (152, 16), (168, 8), (176, 24), (200, 24)):
+                             (112, 24), (136, 16), (152, 16), (168, 8), (176, 24), (200, 24), (224, 24)):
             if start >= len(fields):
                 break
             mask, changes = 0, bytearray()
@@ -60,7 +60,7 @@ def restored_codes(record):
     key = f"{zlib.crc32(wire):08X}"
     require(key == meta["id"], "Reconstructed wire CRC does not match the original")
     total = (len(wire) + CHUNK - 1) // CHUNK
-    digits = 3 if fmt in ("CP19", "CP20", "CP21", "CP22", "CP23") else 2
+    digits = 3 if "update_n" in fields else 2
     for i in range(total):
         payload = base64.b32encode(wire[i * CHUNK:(i + 1) * CHUNK]).decode().rstrip("=")
         yield f"{fmt}:{key}:{i + 1:0{digits}}:{total:0{digits}}:{payload}"
@@ -90,7 +90,7 @@ def compare_timings(html, valid, fmt):
     stages = [("EGLImage 생성", "egl_create", "egl_create_n"), ("EGLImage 해제", "egl_destroy", "egl_destroy_n"),
               ("glFinish", "finish", "finish_n"), ("터치 중 Qt Q", "touch_queue", "touch_queue_n"),
               ("터치 중 Qt WAIT", "touch_wait", "touch_wait_n")]
-    if fmt in ("CP19", "CP20", "CP21", "CP22", "CP23"):
+    if "update_n" in valid[0]:
         require(f'디코더 알림 병합 {total("notify_merged"):,}회' in html, "Merged notifications")
         for label, key in (("갱신 보류", "held"), ("재요청", "retry")):
             require(f'{label} {total("update_" + key):,}회 (터치 중 {total("touch_" + key):,}회)' in html,
@@ -99,7 +99,7 @@ def compare_timings(html, valid, fmt):
                        ("첫 요청 → 동기화", "sync", "sync_n"), ("동기화 → 그리기", "render", "sync_n"),
                        ("터치 중 첫 요청 → 동기화", "touch_sync", "touch_sync_n"),
                        ("터치 중 동기화 → 그리기", "touch_render", "touch_sync_n")])
-    if fmt in ("CP20", "CP21", "CP22", "CP23"):
+    if "profile" in valid[0]:
         skips = sum(total(key) for key in ("skip_newer", "skip_busy", "skip_layout", "skip_other"))
         require('id="profile"' in html and '터치 시험 조건과 갱신 경로' in html, "Profile missing")
         require(f'조건 {valid[0]["profile"]} · ' in html and f'영상 전달 전 생략 {skips:,}장' in html,
@@ -108,7 +108,7 @@ def compare_timings(html, valid, fmt):
         require('id="gaps"' in html and f'100ms 초과 교환 공백 · {total("swap_long"):,}회' in html,
                 "Gap totals changed")
         require(html.count('data-gap-at="') == sum(row["gap_ms"] > 0 for row in valid), "Gap detail count")
-    if fmt in ("CP21", "CP22", "CP23"):
+    if "probe_mode" in valid[0]:
         last = valid[-1]
         require('id="probe"' in html, "Probe summary")
         require(("실제 지도 이동을 화면에서 확인하세요" in html) == (last["probe_mode"] != 3), "Probe caveat")
@@ -117,14 +117,27 @@ def compare_timings(html, valid, fmt):
         if last["probe_mode"] == 2:
             require(f'입력 수락 {last["probe_sent"]}/22건' in html, "Probe event count")
         elif last["probe_mode"] == 3:
-            require(fmt == "CP23" and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
+            require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
         else:
             require("수동 기준" in html, "Manual probe")
         if fmt == "CP21" and last["probe_reason"] == 2 and last["probe_mode"] == 2:
             require("SendInput 미시도" in html and "해상도와 창 소유권을 검사하지 않았습니다" in html,
                     "Legacy preflight must not imply rejection or a geometry mismatch")
-        if fmt == "CP23":
+        if fmt == "CP24":
+            require('id="coordinates"' in html and 'id="verdict"' in html and
+                    '아이폰 수신 여부는 미확인' in html, "CP24 coordinate diagnosis")
+            if last["probe_mode"] == 2:
+                require("추가 좌표 진단을 실행하지 않습니다" in html, "Auto should not infer coordinate observations")
+            else:
+                pairs = ("null", "own", "child", "gui", "other", "unknown")
+                raw, mapped = [sum(last[prefix + k] for k in pairs) for prefix in ("raw_", "mapped_")]
+                require(f'원래 좌표 · {raw}/21점 조회' in html and
+                        f'화면 좌표로 변환 후 · {mapped}/21점 조회' in html, "CP24 path denominators")
+                if last["coord_flags"] & 256:
+                    require(f'왕복 변환 {last["coord_round_trips"]}/{mapped}점 일치' in html, "Round trips")
+                require(("첫 지도 누름" in html) == (last["probe_mode"] == 1), "Manual point only")
+        if fmt in ("CP23", "CP24"):
             require('id="display"' in html and "연결 전후 화면과 창 비교" in html, "Display comparison")
             if last["live_target_flags"] & 16:
                 require(f'{last["live_path_matches"]}/21점 일치' in html, "Path match count")
@@ -133,7 +146,7 @@ def compare_timings(html, valid, fmt):
             if last["live_mask"] & 256:
                 x, y = last["live_window_x_bias"] - 32768, last["live_window_y_bias"] - 32768
                 require(f'{last["live_window_w"]} × {last["live_window_h"]} · ({x}, {y})' in html, "Window origin")
-        if fmt in ("CP22", "CP23"):
+        if "probe_attempts" in last:
             require("자동 입력 사전 검사" in html and "GetCurrentThreadId" in html and
                     "QThread::currentThreadId" in html and "QWindow::winId" in html, "CP22 dependencies")
             if last["probe_mode"] == 2:
@@ -170,7 +183,7 @@ def compare(baseline, *, scenario=None, historical=None):
             for code in read_file(source):
                 pages.add(code)
         meta, rows = pages.unpack()  # checks wire CRC, masks and semantic ranges
-        digits = 3 if pages.fmt in ("CP19", "CP20", "CP21", "CP22", "CP23") else 2
+        digits = 3 if "update_n" in FORMATS[pages.fmt] else 2
         require(list(restored_codes(dict(meta=meta, rows=rows))) ==
                 [f"{pages.fmt}:{pages.key}:{i:0{digits}}:{pages.total:0{digits}}:" +
                  base64.b32encode(pages.parts[i]).decode().rstrip("=") for i in range(1, pages.total + 1)],
@@ -182,10 +195,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.22 analyzer covers all prior formats. Check CP23 against
+        # The 0.1.23 analyzer covers all prior formats. Check CP24 against
         # the original ARM slot and an independent encoder instead.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP23":
+        if pages.fmt != "CP24":
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -195,9 +208,9 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP23":
+        if pages.fmt != "CP24":
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
-        if pages.fmt in ("CP16", "CP17", "CP18", "CP19", "CP20", "CP21", "CP22", "CP23"):
+        if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
             with (folder / "samples.csv").open(encoding="utf-8-sig", newline="") as csvfile:
                 samples = list(csv.DictReader(csvfile))
@@ -212,13 +225,13 @@ def compare(baseline, *, scenario=None, historical=None):
                 direct = sum(r["egl_direct"] for r in valid)
                 require(f'EGL_SHARED {shared:,}장 · EGL_DIRECT {direct:,}장' in html, "EGL counts")
                 require(("EGL 사용 확인" in html) == bool(shared + direct), "EGL usage")
-                if pages.fmt in ("CP17", "CP18", "CP19", "CP20", "CP21", "CP22", "CP23"):
+                if pages.fmt != "CP16":
                     total = sum(r["swaps"] for r in valid)
                     share = f"{100 * direct / total:.1f}%" if total else "—"
                     require(f"EGL_DIRECT {direct:,}장 / 전체 {total:,}장 ({share})" in html, "DIRECT share")
                     if scenario and scenario.name in ("recordrecover17", "recordrecover18", "recordrecover19", "recordrecover20"):
                         require("제로 카피 검증 · 통과" in html and direct == total == 2790, "DIRECT fixture")
-                if pages.fmt in ("CP18", "CP19", "CP20", "CP21", "CP22", "CP23"):
+                if "egl_cached" in FORMATS[pages.fmt]:
                     compare_timings(html, valid, pages.fmt)
             else:
                 require("EGL 사용 여부를 확인할 유효 구간이 없습니다." in html, "EGL gaps")
@@ -242,7 +255,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

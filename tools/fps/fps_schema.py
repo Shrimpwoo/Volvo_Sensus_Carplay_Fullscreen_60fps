@@ -54,6 +54,15 @@ for source in DISPLAY_SOURCES:
 DISPLAY_FIELDS.extend(("target_flags", "path_matches", "ms"))
 BEFORE_FIELDS = ["before_" + name for name in DISPLAY_FIELDS]
 LIVE_FIELDS = ["live_" + name for name in DISPLAY_FIELDS]
+# CP24. The six mutually exclusive bins also define point kinds 1 to 6.
+# A point kind of zero means no query, distinct from WindowFromPoint returning NULL.
+HIT_KINDS = ("null", "own", "child", "gui", "other", "unknown")
+RAW_FIELDS = ["raw_" + k for k in HIT_KINDS]
+MAPPED_FIELDS = ["mapped_" + k for k in HIT_KINDS]
+START_FIELDS = ["start_flags", "start_raw", "start_mapped"]
+MANUAL_FIELDS = ["manual_flags", "manual_raw", "manual_mapped"]
+COORD_FIELDS = (["coord_flags", "client_w", "client_h", "coord_origin_x_bias", "coord_origin_y_bias"]
+                + RAW_FIELDS + MAPPED_FIELDS + ["coord_round_trips"] + START_FIELDS + MANUAL_FIELDS)
 PROBE_COUNTERS = PROBE_FIELDS[4:12] + PROBE_DETAIL_FIELDS[5:]
 PROBE_APIS = ("SendInput", "GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
               "GetWindowThreadProcessId", "GetAsyncKeyState", "GetCurrentThreadId",
@@ -78,10 +87,11 @@ CP19_FIELDS = CP18_FIELDS + UPDATE_FIELDS
 CP20_FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
 CP21_FIELDS = CP20_FIELDS + PROBE_FIELDS
 CP22_FIELDS = CP21_FIELDS + PROBE_DETAIL_FIELDS
-FIELDS = CP22_FIELDS + BEFORE_FIELDS + LIVE_FIELDS
+CP23_FIELDS = CP22_FIELDS + BEFORE_FIELDS + LIVE_FIELDS
+FIELDS = CP23_FIELDS + COORD_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
-           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": FIELDS}
+           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": CP23_FIELDS, "CP24": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

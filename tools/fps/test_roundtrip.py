@@ -10,12 +10,12 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import (BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
+from fps_schema import (BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, COORD_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
                         GAP_FIELDS, LIVE_FIELDS,
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
-from report import _route_summary, _unassigned, render
+from report import _path_evidence, _route_summary, _unassigned, render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
 
@@ -34,7 +34,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -57,6 +57,7 @@ HEAD20 = HEADER.replace(b"CP13", b"CP20")
 HEAD21 = struct.pack("<4s4BIhhI", b"CP21", 1, 1, 10, 1, 4, 100, 150, 1)
 HEAD22 = HEAD21.replace(b"CP21", b"CP22")
 HEAD23 = HEAD21.replace(b"CP21", b"CP23")
+HEAD24 = HEAD21.replace(b"CP21", b"CP24")
 # CP20 with a 150ms gap closed by a newer frame published after the first
 # request. The closing frame's WAIT is 30 - 10 ms (before/after sync 17/3).
 WINDOW20 = bytes.fromhex(
@@ -76,9 +77,136 @@ SCREEN = WINDOW20 + bytes.fromhex(
     "e7 ff 01 be 1d 02 02 ec ff 03 f0 80 04 80 0c 80 10 80 80 04 80 80 04 80 0c 80 10 94 80 04 f0 80 04 d8 0b b0 0d "
     "ff ff 7f fe 3f 02 02 80 0c 80 10 ec ff 03 f0 80 04 80 0c 80 10 80 80 04 80 80 04 80 0c 80 10 94 80 04 f0 80 04 "
     "d8 0b b0 0d 80 80 04 80 80 04 80 0c 80 10 7e 2a")
+# Same display, but zero raw matches. All 21 raw queries return NULL.
+# Converting the fixed points finds the app on every query, with 21 exact
+# round trips. Start also maps from NULL to app. No real touches yet.
+BLIND = SCREEN[:-2].replace(bytes.fromhex("ff ff 7f fe 3f"), bytes.fromhex("ff ff 3f fe 3f")) + b"\x3e"
+COORD = bytes.fromhex("3f 10 1e fe 07 80 0c 80 10 ec ff 03 f0 80 04 2a 2a 2a 1e 02 04")
+# Manual mode instead of Screen check. The second snapshot includes Qt
+# press, move, release and DiPO counts and the first manual point.
+MANUAL = BLIND.replace(bytes.fromhex("0b 00 06 06 d6 03"), bytes.fromhex("0b 00 02 06 d6 03")) + COORD
+PRESS = bytes(19) + bytes.fromhex("c0 0d 02 08 02 02 0c") + bytes(7) + bytes.fromhex("00 00 e0 0e 0a 08")
 
 
 class Protocol(unittest.TestCase):
+    def test_cp24_frozen_and_unavailable_lookups(self):
+        head = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 1, 14, 100, 150, 1)
+        pages = Pages()
+        pages.add(one_page(head + BLIND + COORD))
+        _, (first,) = pages.unpack()
+        repeated = dict(first, end_ms=2000)
+        html = _path_evidence([first, repeated])
+        self.assertIn("원래 좌표 0/21건 · 변환 후 21/21건", html)
+        self.assertIn("21점 모두 왕복 일치 1/1회", html)
+        unavailable = dict(first, live_ms=3000, coord_flags=0, live_target_flags=0,
+                           mapped_own=0, raw_null=0, coord_round_trips=0)
+        self.assertIn("원래 좌표 조회 없음 · 변환 후 조회 없음", _path_evidence([unavailable]))
+        self.assertIn("21점 모두 왕복 일치 1/2회", _path_evidence([first, repeated, unavailable]))
+
+    def test_cp24_coordinates_and_export(self):
+        head = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 3, 14, 100, 150, 1)
+        # One conversion failed in the middle snapshot, 17 of the remaining
+        # 20 round-tripped correctly. Return to the initial snapshot at 2s.
+        changed = bytes(27) + bytes.fromhex("80 d0 0f a1 ff 03 ff 01 27 04 06 08 16 02 25 06 08 0a 0a 07")
+        end = bytes(19) + bytes.fromhex("02 00 02") + bytes(6) + bytes.fromhex(
+            "80 d0 0f a1 ff 03 80 02 28 03 05 07 15 01 26 05 07 09 09 08")
+        pages = Pages()
+        pages.add(one_page(head + BLIND + COORD + changed + end))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP24"])), ("0.1.24", 248))
+        self.assertEqual(FORMATS["CP24"][:224], FORMATS["CP23"])
+        self.assertEqual([r["live_ms"] for r in rows], [0, 1000, 2000])
+        self.assertEqual([rows[1][k] for k in COORD_FIELDS],
+                         [383, 768, 1024, 32758, 32824, 1, 0, 2, 3, 4, 11, 1, 2, 3, 4, 5, 5, 17, 15, 1, 2, 0, 0, 0])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf-8")
+            for label in ("CP24 · 0.1.24", "10초 화면 진단", "SendInput 미시도 · 호출 0회",
+                          "원래 좌표 0/63건 · 변환 후 44/62건", "21점 모두 왕복 일치 2/3회", "자동 시험 보류",
+                          "자동 입력 차단 조건", "GetSystemMetrics 1 × 1", "원래 경로에서 앱 창 0/21점",
+                          "연결 전후 화면과 창 비교", "좌표 변환과 WindowFromPoint", "화면에서의 원점 (-10, 56)",
+                          "왕복 변환 21/21점 일치", "왕복 변환 17/20점 일치", "좌표 진단 변경 2회",
+                          '창 없음(NULL)</th><td>21</td><td>0</td>', '앱 창</th><td>0</td><td>21</td>',
+                          '시작 버튼</th><td>창 없음(NULL)</td><td>성공</td><td>앱 창</td><td>일치</td>',
+                          "아이폰 수신 여부는 미확인", "Manual reference"):
+                self.assertIn(label, html)
+            self.assertNotIn("첫 지도 누름", html)
+            samples = list(csv.DictReader(report.with_name("samples.csv").read_text(encoding="utf-8-sig").splitlines()))
+            self.assertEqual(len(samples), 3)
+            self.assertTrue(all(int(s[k]) == r[k] for s, r in zip(samples, rows) for k in COORD_FIELDS))
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+        self.assertIn("변환 후 20/21점만 조회", render(meta, rows[:2]))
+
+    def test_cp24_manual_and_auto(self):
+        head = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 3, 14, 100, 150, 1)
+        pages = Pages()
+        pages.add(one_page(head + MANUAL + PRESS + bytes(31)))
+        meta, rows = pages.unpack()
+        self.assertEqual([r["manual_flags"] for r in rows], [0, 7, 7])
+        html = render(meta, rows)
+        for label in ("10초 터치 시험 · 수동 기준", "Qt에서 눌림·이동·해제를 관측",
+                      "새 접촉 1건 · 전달 호출 6회", "아이폰 수신 여부는 미확인", "실제 지도 이동을 화면에서 확인하세요",
+                      "첫 지도 누름</th><td>다른 스레드의 창</td><td>성공</td><td>같은 GUI 스레드의 다른 창</td><td>불일치"):
+            self.assertIn(label, html)
+        self.assertIn("관측되지 않음", render(meta, rows[:1]))
+        self.assertIn("DiPO 전달 호출은 없습니다", render(meta, [dict(rows[-1], probe_forwarded=0)]))
+        pages = Pages()
+        auto = WINDOW20 + bytes.fromhex("03 80 04 0a 2c 00") + bytes(9)
+        pages.add(one_page(HEAD24 + auto))
+        meta, rows = pages.unpack()
+        html = render(meta, rows)
+        self.assertIn("자동 입력이 차단됐습니다", html)
+        self.assertIn("추가 좌표 진단을 실행하지 않습니다", html)
+        self.assertNotIn("좌표 · 0/21점 조회", html)
+        with self.assertRaises(ValueError):
+            validate_row(dict(rows[0], coord_flags=1), "CP24")
+
+    def test_cp24_missing_apis_and_null(self):
+        pages = Pages()
+        pages.add(one_page(HEAD24 + BLIND + COORD))
+        meta, rows = pages.unpack()
+        base = dict(rows[0], **dict.fromkeys(COORD_FIELDS, 0))
+        row = dict(base, live_target_flags=0, start_flags=1, probe_apis=0)
+        validate_row(row, "CP24")
+        html = render(meta, [row])
+        self.assertIn("원래 경로를 조회하지 못했습니다", html)
+        self.assertIn("시작 버튼</th><td>조회 안 됨</td><td>함수 없음", html)
+        self.assertNotIn("원래 경로에서 앱 창 0/21점", html)
+        # A successful point round trip is independent of WindowFromPoint.
+        validate_row(dict(row, coord_flags=6, start_flags=15), "CP24")
+        raw_only = dict(base, coord_flags=64, raw_null=21)
+        validate_row(raw_only, "CP24")
+        self.assertIn("변환 후 조회된 지점이 없습니다", render(meta, [raw_only]))
+        nulls = dict(rows[0], mapped_own=0, mapped_null=21)
+        validate_row(nulls, "CP24")
+        self.assertIn("두 경로 모두 21곳에서 창을 찾지 못했습니다", render(meta, [nulls]))
+
+    def test_cp24_invalid_snapshots(self):
+        pages = Pages()
+        pages.add(one_page(HEAD24 + BLIND + COORD))
+        row = pages.unpack()[1][0]
+        for change in (dict(coord_flags=512), dict(client_w=0), dict(client_h=65536), dict(coord_origin_x_bias=-1),
+                       dict(coord_origin_y_bias=65536), dict(raw_null=20), dict(raw_null=22), dict(raw_null=20, raw_own=1),
+                       dict(mapped_own=22), dict(mapped_own=20), dict(coord_round_trips=22), dict(probe_apis=0),
+                       dict(start_flags=2), dict(start_flags=5), dict(start_flags=11), dict(start_flags=16),
+                       dict(start_raw=7), dict(start_mapped=7), dict(start_raw=0), dict(start_mapped=0),
+                       dict(start_flags=1), dict(manual_flags=1), dict(probe_mode=1, manual_flags=1),
+                       dict(manual_raw=1), dict(manual_mapped=1), dict(start_raw=3, coord_flags=503),
+                       dict(raw_null=20, raw_gui=1, coord_flags=503), dict(mapped_own=20, mapped_other=1, probe_apis=8),
+                       dict(live_target_flags=15), *(dict(coord_flags=511 ^ bit) for bit in (1, 2, 4, 16, 32, 64, 128, 256))):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**row, **change}, "CP24")
+        two = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 2, 9, 100, 150, 1)
+        three = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 3, 9, 100, 150, 1)
+        for data in (HEAD24 + BLIND + COORD[:-1], HEAD24 + BLIND + COORD + b"\x00",
+                     two + BLIND + COORD + bytes(28) + bytes.fromhex("00 00 10 01"),
+                     two + MANUAL + bytes(28) + bytes.fromhex("02 00 00 02"),
+                     three + MANUAL + PRESS + bytes(28) + bytes.fromhex("00 00 e0 0d 09 07")):
+            with self.assertRaises(ValueError):
+                bad = Pages()
+                bad.add(one_page(data))
+                bad.unpack()
+
     def test_cp23_screen_and_export(self):
         head = struct.pack("<4s4BIhhI", b"CP23", 1, 1, 10, 3, 14, 100, 150, 1)
         # A temporary change to 768 x 1024 and 0/21, then back. Test
@@ -309,13 +437,15 @@ class Protocol(unittest.TestCase):
         for width in (2, 3, 1, 2, 2, 3, 2, 2):
             gap += b"\xff" * width + b"\x01" * (width * 8)
         detail = b"\xff" + b"\x01" * 8
-        for head, tail in ((HEAD21, b""), (HEAD22, detail), (HEAD23, detail + (b"\xff" * 3 + b"\x01" * 24) * 2)):
+        group = b"\xff" * 3 + b"\x01" * 24
+        for head, tail in ((HEAD21, b""), (HEAD22, detail), (HEAD23, detail + group * 2), (HEAD24, detail + group * 3)):
             with self.subTest(head=head):
                 pages = Pages()
                 pages.add(one_page(head + gap + tail))
                 meta, rows = pages.unpack()
                 self.assertTrue(all(v == -1 for k, v in rows[0].items() if k.startswith("probe_")))
-                self.assertIn("유효한 기록이 없어" if head == HEAD23 else "유효한 터치 기록이 없어", render(meta, rows))
+                self.assertIn("유효한 기록이 없어" if head in (HEAD23, HEAD24) else "유효한 터치 기록이 없어",
+                              render(meta, rows))
 
     def test_cp21_malformed_snapshots(self):
         auto = bytes.fromhex("13 80 04 06 2c 2c")
@@ -342,7 +472,7 @@ class Protocol(unittest.TestCase):
                 pages.unpack()
 
     def test_probe_transport_limit(self):
-        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230)):
+        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -362,7 +492,7 @@ class Protocol(unittest.TestCase):
                 pages.add(text)
             self.assertFalse(pages.missing)
             self.assertEqual(len(pages.parts), total)
-            path.write_bytes(bytes(144 * 1024 + 1))
+            path.write_bytes(bytes(160 * 1024 + 1))
             with self.assertRaises(ValueError):
                 read_file(path)
         for text in (page(total, last + 1), page(1, CHUNK).replace(f":{total}:", f":{total + 1}:"),
@@ -1055,7 +1185,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1068,9 +1198,9 @@ class RoundTrip(unittest.TestCase):
                 if name.startswith("recordrecover"):
                     self.assertEqual(meta["version"], "0.1." + name[-2:])
                 elif "SENSUS_TEST_ROOT" in os.environ:
-                    self.assertIn(meta["version"], ("0.1.21", "0.1.22", "0.1.23"))
+                    self.assertIn(meta["version"], ("0.1.21", "0.1.22", "0.1.23", "0.1.24"))
                 else:
-                    self.assertEqual(meta["version"], "0.1.23")
+                    self.assertEqual(meta["version"], "0.1.23" if name == "probe_restore" else "0.1.24")
                 html = render(meta, rows)
                 self.assertIn('id="probe"', html)
                 valid = [r for r in rows if r["fps"] >= 0]
@@ -1082,8 +1212,22 @@ class RoundTrip(unittest.TestCase):
                         self.assertIn("SendInput 미시도 · 호출 0회", html)
                     else:
                         self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
-                    if meta["version"] == "0.1.23":
+                    if meta["version"] in ("0.1.23", "0.1.24"):
                         self.assertIn("연결 전후 화면과 창 비교", html)
+                    if meta["version"] == "0.1.24":
+                        self.assertIn('id="coordinates"', html)
+                        self.assertIn("아이폰 수신 여부는 미확인", html)
+                        if name == "probe_screen_1x1":
+                            self.assertIn("두 경로 모두 21곳에서 창을 찾지 못했습니다", html)
+                            self.assertIn("시작 버튼에서는 앱 창이 확인됐습니다", html)
+                        elif name == "probe_screen_partial":
+                            self.assertIn("변환 후 20/21점만 조회", html)
+                            self.assertIn("왕복 변환 18/20점 일치", html)
+                        elif name == "probe_manual_1x1":
+                            self.assertIn("자동 입력 차단 조건", html)
+                            self.assertIn("SendInput 미시도 · 호출 0회", html)
+                            self.assertIn("DiPO 전달 호출이 있습니다", html)
+                            self.assertIn("첫 지도 누름</th><td>창 없음(NULL)</td><td>성공</td><td>자식 창", html)
 
     def test_cp20_backup(self):
         if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover20").is_dir():

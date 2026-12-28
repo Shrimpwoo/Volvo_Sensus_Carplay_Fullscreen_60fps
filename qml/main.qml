@@ -71,10 +71,11 @@ Item {
     property int preflightWidth: 0
     property int preflightHeight: 0
     property int preflightReason: -1
-    // CP23 only. Empty strings mean no snapshot, including pre-CP23 records.
+    // CP23 display readings and CP24 window checks. Empty means no snapshot.
     property string preflightDisplay: ""
     property string resultBeforeDisplay: ""
     property string resultLiveDisplay: ""
+    property string resultPath: ""
     // Keep the existing integer-only Qt bridge. Publish a complete bank
     // in one update so a refresh never mixes rows from different checks.
     property int displayWord: 0
@@ -89,6 +90,7 @@ Item {
         if (tag === 23) preflightDisplay = snapshot
         else if (tag === 47) resultBeforeDisplay = snapshot
         else if (tag === 71) resultLiveDisplay = snapshot
+        else if (tag === 95) resultPath = snapshot
     }
     onPreflightReasonChanged: {
         if (preflightReason < 0 || !tests.planning || !tests.firstCheck) return
@@ -153,6 +155,14 @@ Item {
     Timer { id: asked; interval: 1000 }           // until the answer is here, there is no button to press
     function toFull() { opening = false; fullScreenAsked() }
     function show() { asked.restart(); command(2, 1) }
+    // Use the original press in Qt window pixels. Keep the local Start
+    // control and map disjoint. Only the shell's classifications are saved.
+    function probePoint(area, localX, localY, start) {
+        var point = area.mapToItem(plane, localX, localY)
+        var x = Math.floor(point.x), y = Math.floor(point.y)
+        if (!(x >= 10 && x < 758 && y >= 56 && y < 912) || (x < 154 && y < 120) !== start) return -1
+        return x + 1024 * y
+    }
     function probeName(mode) { return mode === 3 ? "Screen check" : mode === 2 ? "Auto" : "Manual" }
     function probeStatus(state) {
         return ["No data", "Countdown", "Drag", "Observe", "Recorded", "Unavailable", "Stopped", "Input error"][state] || "Unknown"
@@ -290,7 +300,7 @@ Item {
             property bool canArm: plane.testState === 0 && plane.videoFps >= -1 && plane.large && !plane.checkingSize && plane.testError !== 4
             property bool planning: false
             property bool details: false
-            property bool displayDetails: false
+            property int detailPage: 0           // 0 input, 1 display, 2 path
             property bool firstCheck: false
             property int probeChoice: 1
             property bool parked: false
@@ -306,7 +316,7 @@ Item {
                 plane.preflightDisplay = ""
                 plane.command(10, 1)
             }
-            function leaveProbe() { details = false; displayDetails = false; planning = false; probeChoice = 1; parked = false }
+            function leaveProbe() { details = false; detailPage = 0; planning = false; probeChoice = 1; parked = false }
             onCanArmChanged: if (!canArm) leaveProbe()
             function close() { leaveProbe(); open = false; page = 0; cleared = false }
             function requestPage(number) {
@@ -320,9 +330,9 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : displayView.visible ? "Display" : tests.details ? (tests.planning ? "Auto checks" : "Test checks")
+                text: tests.page ? "Test results" : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? (tests.planning ? "Auto checks" : "Test checks")
                       : tests.planning ? "Touch test" : "FPS test"
-                color: T.text; font.pixelSize: 44; font.bold: true
+                color: T.text; font.pixelSize: pathSwitch.visible ? 34 : 44; font.bold: true
             }
             Rectangle {
                 objectName: "probeEntry"
@@ -339,12 +349,23 @@ Item {
             Rectangle {
                 objectName: "probeSwitch"
                 visible: tests.details && displayView.available
-                anchors.right: back.left; anchors.rightMargin: 14
-                width: 190; height: 72; radius: 18
+                anchors.right: pathSwitch.visible ? pathSwitch.left : back.left; anchors.rightMargin: 14
+                width: pathSwitch.visible ? 132 : 190; height: 72; radius: 18
                 color: switchView.pressed ? T.primaryDown : "#322959"
                 border.color: "#a998ff"; border.width: 2
                 Text { anchors.centerIn: parent; text: displayView.visible ? "Input" : "Display"; color: T.text; font.pixelSize: 28 }
-                MouseArea { id: switchView; anchors.fill: parent; onClicked: tests.displayDetails = !tests.displayDetails }
+                MouseArea { id: switchView; anchors.fill: parent; onClicked: tests.detailPage = displayView.visible ? 0 : 1 }
+            }
+            Rectangle {
+                id: pathSwitch
+                objectName: "probePathSwitch"
+                visible: tests.details && pathView.available
+                anchors.right: back.left; anchors.rightMargin: 14
+                width: 132; height: 72; radius: 18
+                color: switchPath.pressed ? T.primaryDown : "#322959"
+                border.color: "#a998ff"; border.width: 2
+                Text { anchors.centerIn: parent; text: pathView.visible ? "Input" : "Path"; color: T.text; font.pixelSize: 28 }
+                MouseArea { id: switchPath; anchors.fill: parent; onClicked: tests.detailPage = pathView.visible ? 0 : 2 }
             }
             Key {
                 id: back
@@ -377,6 +398,8 @@ Item {
                                           ? screenW + " × " + screenH : "Unknown"
                 property bool fullDrag: plane.resultProbeMode === 2 && plane.resultProbeSent === 22 && plane.resultProbeUp === 1
                 property string resultMessage: {
+                    if (pathView.available && !plane.resultProbeReason)
+                        return tests.details ? "Open Path to compare raw and converted points." : "Open Details to compare raw and converted points."
                     if (plane.resultProbeMode === 3 && !plane.resultProbeReason)
                         return tests.details ? "Tap Display to compare readings." : "Open Details to compare display readings."
                     if (!plane.resultProbeReason) return "Only a visual check can confirm map movement."
@@ -441,7 +464,8 @@ Item {
                             tests.parked = false
                             if (tests.details) tests.preflight()
                             else {
-                                tests.displayDetails = (tests.planning ? tests.probeChoice : plane.resultProbeMode) === 3
+                                tests.detailPage = pathView.available ? 2
+                                    : (tests.planning ? tests.probeChoice : plane.resultProbeMode) === 3 ? 1 : 0
                                 tests.details = true
                             }
                         }
@@ -451,7 +475,7 @@ Item {
             Item {
                 id: checksView
                 objectName: "probeChecks"
-                visible: tests.details && !displayView.visible
+                visible: tests.details && !displayView.visible && !pathView.visible
                 anchors.fill: parent
                 // Row index is the bit position in the native API mask. The
                 // checks mask contains outcomes, not raw thread/window handles.
@@ -561,7 +585,7 @@ Item {
                 id: displayView
                 objectName: "probeDisplay"
                 anchors.fill: parent
-                visible: tests.details && tests.displayDetails && available
+                visible: tests.details && tests.detailPage === 1 && available
                 property var before: (tests.planning ? plane.preflightDisplay : plane.resultBeforeDisplay).split(",")
                 property var live: (tests.planning ? "" : plane.resultLiveDisplay).split(",")
                 property bool available: before.length === 24 || live.length === 24
@@ -653,6 +677,166 @@ Item {
                     text: "Display readings alone cannot verify touch coordinates."
                 }
             }
+            // CP24 contains window classes only. Neither the comparison nor a
+            // successful round trip changes the automatic input checks.
+            Item {
+                id: pathView
+                objectName: "probePath"
+                anchors.fill: parent
+                visible: tests.details && tests.detailPage === 2 && available
+                property var dataSet: plane.resultPath.split(",")
+                property bool available: !tests.planning && dataSet.length === 24 &&
+                                         (plane.resultProbeMode === 1 || plane.resultProbeMode === 3)
+                property int flags: Number(dataSet[0])
+                property int converted: {
+                    var count = 0
+                    if (available) for (var i = 11; i <= 16; ++i) count += Number(dataSet[i])
+                    return count
+                }
+                function geometry(index) {
+                    if (index === 0) return flags & 16 ? dataSet[1] + " × " + dataSet[2] : flags & 1 ? "No reading" : "No API"
+                    if (index === 1) return flags & 32 ? "(" + (dataSet[3] - 32768) + ", " + (dataSet[4] - 32768) + ")"
+                                                       : flags & 2 ? "No reading" : "No API"
+                    return flags & 256 ? dataSet[17] + " / " + converted : flags & 4 ? "Not checked" : "No API"
+                }
+                function hits(kind, mapped) {
+                    var total = mapped ? converted : (flags & 64 ? 21 : 0)
+                    if (!total) return "—"
+                    if ((kind === 3 || kind === 4) && !(flags & 8)) return "No IsChild"
+                    if ((kind === 4 || kind === 5) && !(plane.resultProbeApis & 16)) return "No thread ID"
+                    return dataSet[(mapped ? 10 : 4) + kind] + " / " + total
+                }
+                function point(row, column) {
+                    var offset = 18 + 3 * row, state = Number(dataSet[offset])
+                    if (!(state & 1)) return "No data"
+                    if (column && !(state & 2)) return flags & 2 ? "Failed" : "No API"
+                    if (column < 2)
+                        return ["No lookup", "None", "Main", "Child", "Same GUI", "Other thread", "Unknown"][dataSet[offset + 1 + column]]
+                    if (!(state & 4)) return flags & 4 ? "Failed" : "No API"
+                    return state & 8 ? "Exact" : "Changed"
+                }
+                function verdict() {
+                    if (!(flags & 64)) return "Raw window lookup unavailable."
+                    if (!(flags & 2)) return "ClientToScreen unavailable."
+                    if (!(flags & 128)) return "Only " + converted + " of 21 points converted and checked."
+                    var raw = Number(dataSet[6]), mapped = Number(dataSet[12])
+                    if (raw === 21 && mapped === 21) return "Both paths hit the main window at all 21 points."
+                    if (mapped === 21) return "Only the converted path hits the main window 21/21."
+                    if (raw === 21) return "Only the raw path hits the main window 21/21."
+                    if (!raw && !mapped) return "Neither path hits the main window."
+                    return "Both paths miss the main window at some points."
+                }
+                function guard() {
+                    var setup = displayView.reading(displayView.before, 0)
+                    var live = displayView.reading(displayView.live, 0)
+                    if ((displayView.before[0] & 64) && setup !== "768 × 1024")
+                        return "Auto blocked · Setup metrics " + setup
+                    if ((displayView.live[0] & 64) && live !== "768 × 1024")
+                        return "Auto blocked · Live metrics " + live
+                    return "Auto requires separate safety checks."
+                }
+                Row {
+                    x: 14; y: 202
+                    Repeater {
+                        model: 3
+                        Item {
+                            width: 216; height: 68
+                            Text { text: ["Client size", "Screen origin", "Exact round trips"][index]; font.pixelSize: 21; color: T.text2 }
+                            Text {
+                                objectName: "probeGeometry" + index
+                                y: 28; text: pathView.geometry(index)
+                                font.pixelSize: 23; font.bold: true; color: T.text
+                            }
+                        }
+                    }
+                }
+                Row {
+                    x: 14; y: 276
+                    Repeater {
+                        model: 3
+                        Text {
+                            objectName: "probePathHeading" + index
+                            width: 216
+                            text: index ? (index === 1 ? "Raw" : "Converted") : "Window hit" +
+                                  (displayView.live.length === 24 ? " · " + tests.time(Number(displayView.live[23])) : "")
+                            font.pixelSize: 21; font.bold: true; color: T.text2
+                        }
+                    }
+                }
+                Repeater {
+                    model: [2, 3, 4, 5, 1, 6]
+                    Rectangle {
+                        id: hitRow
+                        property int kind: modelData
+                        y: 310 + index * 35; width: parent.width; height: 35
+                        color: index % 2 ? "transparent" : "#222227"
+                        Text {
+                            x: 14; anchors.verticalCenter: parent.verticalCenter
+                            text: ["", "None", "Main window", "Child", "Same GUI thread", "Other thread", "Unknown"][hitRow.kind]
+                            color: T.text; font.pixelSize: 21
+                        }
+                        Repeater {
+                            model: 2
+                            Text {
+                                objectName: (index ? "probeConverted" : "probeRaw") + hitRow.kind
+                                x: 230 + index * 216; anchors.verticalCenter: parent.verticalCenter
+                                text: pathView.hits(hitRow.kind, index === 1)
+                                color: hitRow.kind === 2 && text !== "21 / 21" ? "#ffbe55" : T.text
+                                font.pixelSize: 21; font.bold: hitRow.kind === 2
+                            }
+                        }
+                    }
+                }
+                Rectangle { y: 523; width: parent.width; height: 1; color: "#39393e" }
+                Row {
+                    x: 14; y: 534
+                    Repeater {
+                        model: 4
+                        Text {
+                            width: 162; text: ["Press", "Raw", "Converted", "Round trip"][index]
+                            font.pixelSize: 21; font.bold: true; color: T.text2
+                        }
+                    }
+                }
+                Repeater {
+                    model: 2
+                    Row {
+                        id: pressRow
+                        property int sample: index
+                        visible: !index || plane.resultProbeMode === 1
+                        x: 14; y: 571 + index * 37
+                        Text { width: 162; text: pressRow.sample ? "First on map" : "Start hold"; color: T.text; font.pixelSize: 21 }
+                        Repeater {
+                            model: 3
+                            Text {
+                                objectName: (pressRow.sample ? "probeDrag" : "probeHold") + index
+                                width: 162; text: pathView.point(pressRow.sample, index)
+                                color: T.text; font.pixelSize: 21
+                            }
+                        }
+                    }
+                }
+                Text {
+                    x: 14; y: 608; visible: plane.resultProbeMode === 3
+                    text: "Converted points use the client-to-screen mapping."
+                    color: T.text2; font.pixelSize: 21
+                }
+                Rectangle { y: 648; width: parent.width; height: 1; color: "#39393e" }
+                Text {
+                    objectName: "probeVerdict"
+                    x: 14; y: 661; text: pathView.verdict()
+                    color: T.text; font.pixelSize: 22; font.bold: true
+                }
+                Text {
+                    objectName: "probeGuard"
+                    x: 14; y: 704; text: pathView.guard()
+                    color: "#ffbe55"; font.pixelSize: 22
+                }
+                Text {
+                    x: 14; y: 749; text: "Conversion cannot enable Auto or confirm iPhone delivery."
+                    color: T.text2; font.pixelSize: 21
+                }
+            }
             Item {
                 objectName: "probePanel"
                 visible: tests.planning && !tests.details
@@ -706,7 +890,7 @@ Item {
                     objectName: "probeGuide"
                     y: 427; width: parent.width; color: T.text; font.pixelSize: 25
                     wrapMode: Text.WordWrap; lineHeight: 1.15
-                    text: tests.probeChoice === 3 ? "Arm, connect and open a map.\nHold at top left for 1.2 s, then release.\nKeep hands off for 10 s. Press STOP to end early.\nUnplug and open FPS test → Details to compare\ndisplay sizes before and after connecting."
+                    text: tests.probeChoice === 3 ? "Arm, connect and open a map.\nHold at top left for 1.2 s, then release.\nKeep hands off for 10 s. Press STOP to end early.\nUnplug and open FPS test → Details to compare\nwindow hits and display sizes."
                          : tests.blocked ? "Auto cannot be armed. Open Details to review\nthe checks or select Screen check.\nNo touches were sent during the check."
                          : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\n" +
                           (tests.probeChoice === 1 ? "Wait for the cue, then drag once and release."
@@ -1055,11 +1239,15 @@ Item {
             }
         }
         MouseArea {
+            id: touch
             objectName: "touch"
             anchors.fill: parent
             enabled: plane.showing
             property bool tracking: false
             property bool probeContact: false
+            property bool manualRecording: plane.testState === 2 && plane.probeMode === 1
+            property bool mapChecked: false
+            onManualRecordingChanged: mapChecked = false
             function endContact(cancelled) {
                 if (tracking) plane.command(3, cancelled && probeContact ? 2 : 0)
                 tracking = false
@@ -1067,7 +1255,14 @@ Item {
             onPressed: {
                 tracking = plane.full && !plane.directStatus
                 probeContact = box.probe && plane.testState === 2
-                if (tracking) plane.command(3, 1)
+                if (tracking) {
+                    plane.command(3, 1)
+                    if (probeContact && manualRecording && plane.probeState === 2 && !mapChecked) {
+                        mapChecked = true
+                        var point = plane.probePoint(touch, mouse.x, mouse.y, false)
+                        if (point >= 0) plane.command(11, 1 + point)
+                    }
+                }
             }
             onReleased: endContact(false)
             onCanceled: endContact(true)
@@ -1130,12 +1325,15 @@ Item {
                 property bool holding: false
                 property bool ready: false
                 property double began: 0
-                function reset() { holdTime.stop(); holding = false; ready = false }
+                property int pressPoint: -1
+                function reset() { holdTime.stop(); holding = false; ready = false; pressPoint = -1 }
                 onPressed: {
                     reset()
                     if (probeButton.canStop) plane.command(9, 0)
                     else if (probeButton.canStart) {
                         began = Date.now()
+                        if (plane.probeMode === 1 || plane.probeMode === 3)
+                            pressPoint = plane.probePoint(hold, mouse.x, mouse.y, true)
                         holding = true
                         holdTime.start()
                     }
@@ -1145,8 +1343,9 @@ Item {
                 onReleased: {
                     var start = ready && holding && probeButton.canStart && Date.now() - began >= holdTime.interval &&
                                 mouse.x >= 0 && mouse.y >= 0 && mouse.x < width && mouse.y < height
+                    var value = (plane.probeMode === 1 || plane.probeMode === 3) && pressPoint >= 0 ? 2 + pressPoint : 1
                     reset()
-                    if (start) plane.command(9, 1)
+                    if (start) plane.command(9, value)
                 }
             }
         }

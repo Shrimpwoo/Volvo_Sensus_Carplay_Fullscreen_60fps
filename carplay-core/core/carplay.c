@@ -1001,7 +1001,7 @@ static DWORD fingers(void *unused)
     /* shortcut: of a touch during which the 16 bits begin anew, what came after that and before this call is left out; matters once in thousands */
     int e = name_finger(1, &t[from].finger, t[from].time);
     if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) probe_forward(whole(t[from].time));
-    LOGD("[touch] finger %u from %u at %u,%u: %d; %d kept%s", t[from].finger, t[from].time, t[from].x, t[from].y, e, n, swipe ? "; a swipe that the page was not told of" : "");
+    LOGD("[touch] forward result %d; %d kept%s", e, n, swipe ? "; a swipe that the page was not told of" : "");
   }
   return 0;
 }

@@ -8,11 +8,11 @@ import re
 import struct
 import zlib
 
-from fps_schema import (BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, DISPLAY_SOURCES,
-                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, LIVE_FIELDS,
-                        FORMATS, GAP_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
-                        PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, REASONS, ROUNDS, SOURCES, STOPS,
-                        UPDATE_FIELDS, VERSIONS)
+from fps_schema import (BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS, COORD_FIELDS, CP17_FLAGS, DISPLAY_SOURCES,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
+                        MANUAL_FIELDS, MAPPED_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
+                        PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
+                        START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
@@ -127,11 +127,56 @@ def validate_display(row, fields):
     require(bool(flags & 32) == (matches == 21))
 
 
+def validate_coordinates(row):
+    """Validate CP24 path histograms and the two one-time observations."""
+    if row["probe_mode"] == 2:
+        # Auto retains CP23's live lookup but never runs the extended diagnostic.
+        require(not any(row[k] for k in COORD_FIELDS))
+        return
+    require(all(row[k] >= 0 for k in COORD_FIELDS))
+    flags = row["coord_flags"]
+    require(flags <= 511)
+    w, h = row["client_w"], row["client_h"]
+    x, y = row["coord_origin_x_bias"], row["coord_origin_y_bias"]
+    require((flags & 1 and 1 <= w <= 65535 and 1 <= h <= 65535) if flags & 16 else not (w or h))
+    require((flags & 2 and max(x, y) <= 65535) if flags & 32 else not (x or y))
+
+    raw = sum(row[k] for k in RAW_FIELDS)
+    mapped = sum(row[k] for k in MAPPED_FIELDS)
+    require(bool(flags & 64) == bool(row["live_target_flags"] & 16))
+    require(raw == (21 if flags & 64 else 0) and row["raw_own"] == row["live_path_matches"])
+    require(mapped <= raw and (not mapped or flags & 2))
+    require(bool(flags & 128) == (mapped == 21))
+    require(bool(flags & 256) == bool(mapped and flags & 4))
+    require(row["coord_round_trips"] <= (mapped if flags & 256 else 0))
+
+    def check_kind(kind):
+        require(0 <= kind <= len(HIT_KINDS))
+        require(not kind or row["probe_apis"] & 8)
+        require(kind not in (3, 4) or flags & 8)
+        require(kind not in (4, 5) or row["probe_apis"] & 16)
+
+    for fields in (RAW_FIELDS, MAPPED_FIELDS):
+        for kind, key in enumerate(fields, 1):
+            if row[key]:
+                check_kind(kind)
+    for fields in (START_FIELDS, MANUAL_FIELDS):
+        point, original, converted = (row[k] for k in fields)
+        check_kind(original)
+        check_kind(converted)
+        require(point in (0, 1, 3, 7, 15))
+        require(not point & 2 or flags & 2)
+        require(not point & 4 or flags & 4)
+        require(not original or point & 1)
+        require(bool(converted) == bool(original and point & 2))
+    require(not row["manual_flags"] or (row["probe_mode"] == 1 and row["probe_down_n"]))
+
+
 def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
     require(row["probe_mode"] in (1, 2) or
-            (fmt == "CP23" and row["probe_mode"] == 3 and row["probe_state"] in (3, 4, 6)))
+            (fmt in ("CP23", "CP24") and row["probe_mode"] == 3 and row["probe_state"] in (3, 4, 6)))
     require(1 <= row["probe_state"] < len(PROBE_STATES))
     require(row["probe_reason"] < len(PROBE_REASONS) and row["probe_caps"] < 1 << len(PROBE_CAPS))
     require(row["probe_sent"] <= 32 and row["probe_up"] <= 1 and row["probe_active"] <= 1)
@@ -149,9 +194,11 @@ def validate_probe(row, fmt):
         require(not ups or sent > up)
         # Only UP can be retried. A failed DOWN or MOVE ends the drag.
         require(0 <= rejected - (ups - up) <= 1)
-    if fmt == "CP23":
+    if fmt in ("CP23", "CP24"):
         validate_display(row, BEFORE_FIELDS)
         validate_display(row, LIVE_FIELDS)
+    if fmt == "CP24":
+        validate_coordinates(row)
 
 
 def validate_row(row, fmt):
@@ -247,7 +294,7 @@ class Pages:
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
             for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2),
-                                 (112, 3), (136, 2), (152, 2), (168, 1), (176, 3), (200, 3)):
+                                 (112, 3), (136, 2), (152, 2), (168, 1), (176, 3), (200, 3), (224, 3)):
                 if start == len(fields):
                     break
                 pos = read_group(data, pos, last, start, width)
@@ -265,10 +312,17 @@ class Pages:
                         require(row["probe_mode"] == last_probe["probe_mode"], "기록 중 터치 시험 방식이 바뀌었습니다.")
                         require(all(row[k] >= last_probe[k] for k in PROBE_COUNTERS if k in row),
                                 "터치 시험의 누적 횟수가 감소했습니다.")
-                        if self.fmt == "CP23":
+                        if self.fmt in ("CP23", "CP24"):
                             require(all(row[k] == last_probe[k] for k in BEFORE_FIELDS),
                                     "연결 전에 기록한 화면 정보가 바뀌었습니다.")
                             require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
+                        if self.fmt == "CP24":
+                            fixed = COORD_FIELDS[:21] if row["probe_mode"] == 1 else START_FIELDS
+                            require(all(row[k] == last_probe[k] for k in fixed),
+                                    "시험 시작 시점의 좌표 진단 결과가 바뀌었습니다.")
+                            if last_probe["manual_flags"]:
+                                require(all(row[k] == last_probe[k] for k in MANUAL_FIELDS),
+                                        "첫 지도 터치의 진단 결과가 바뀌었습니다.")
                     last_probe = row
             require(end < seconds * 1000)
             end += row["span_ms"]
@@ -305,8 +359,8 @@ def scan_image(image):
 def read_file(name):
     path = Path(name)
     if path.suffix.lower() == ".txt":
-        # CP23 can use 230 lines of 614 characters plus CRLF and a UTF-8 BOM.
-        require(path.stat().st_size <= 144 * 1024, "텍스트 파일이 너무 큽니다.")
+        # CP24 can use 254 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        require(path.stat().st_size <= 160 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image
     if path.suffix.lower() in (".heic", ".heif"):

@@ -3,8 +3,9 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (BUFFER_RESULTS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
-                        FIELDS, REASONS, ROUNDS, STOPS, TRIAL_FIELDS, VERSIONS)
+from fps_schema import (BUFFER_RESULTS, CP17_FLAGS, CP17_REASONS, CP17_STATES, DIRECT_ONLY,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
+                        ROUNDS, ROUTE_STOP, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
 _FIELDS = ["end_ms", *FIELDS]
 _DASH = "—"
@@ -52,23 +53,66 @@ def _unassigned(row):
     return total - direct - packed
 
 
-def _egl_summary(rows):
+def _direct_summary(rows, direct, total, last, incomplete):
+    """Verify the app's decoder-to-display path, including work discarded before a swap."""
+    policy = all(r["egl_flags"] & DIRECT_ONLY for r in rows)
+    copy_counts = [r[k] for r in rows for k in ("all_copies", "aborted", "overlap_copies")]
+    if any(r["egl_state"] == 4 or r["egl_flags"] & ROUTE_STOP for r in rows):
+        result = "실패 · 직접 참조 중단 기록"
+    elif total != direct:
+        result = "실패 · EGL_SHARED 또는 기존 GL 경로 사용"
+    elif any(n > 0 for n in copy_counts):
+        result = "실패 · CPU 복사 작업 기록"
+    elif not total:
+        result = "판정 보류 · 새 영상 교환 없음"
+    elif not policy:
+        result = "판정 보류 · 전체화면 전용 설정 미확인"
+    elif any(n < 0 for n in copy_counts):
+        result = "판정 보류 · CPU 복사 계측 누락"
+    elif incomplete:
+        result = "판정 보류 · 일부 기록 또는 측정 공백"
+    else:
+        result = "통과 · 모든 새 영상 직접 참조, CPU 복사 0장"
+    features = " · ".join(f'{CP17_FLAGS[i]} {"확인" if last & (1 << i) else "미확인"}'
+                          for i in range(8, 12))
+    finish = "확인" if last & SYNC_FINISH else "미확인"
+    return (
+        f'<p><b>EGL_DIRECT {direct:,}장 / 전체 {total:,}장 ({_percent(direct, total)})</b> &nbsp; '
+        f'전체화면 전용 설정 {"확인" if policy else "미확인"}</p>'
+        f'<p><b>제로 카피 검증 · {result}</b></p>'
+        f'<p>마지막 동기화 정보 · glFinish 방식 선택 {finish} · {features}</p>'
+        '<p class="muted">디코더 출력부터 화면 교환까지 앱이 기록한 경로와 CPU 복사만 검사합니다. '
+        '드라이버 내부 복사는 측정할 수 없습니다. 화면 밖 이미지 검사는 공유 재생 장수에서 제외합니다.</p>')
+
+
+def _egl_summary(rows, cp17=False, incomplete=False):
     """Only completed fresh swaps count. Pre-recording totals are frozen snapshots."""
     if not rows:
         return '<p class="notice">EGL 사용 여부를 확인할 유효 구간이 없습니다.</p>'
     last = rows[-1]
+    # Unplugging may clear the stream before the final capture. Retain that
+    # window's swaps, but show the most recent observed stream diagnostics.
+    if cp17:
+        last = next((r for r in reversed(rows) if r["egl_state"] or r["egl_reason"]
+                     or r["egl_flags"] & 4), last)
     shared = sum(r["egl_shared"] for r in rows)
     direct = sum(r["egl_direct"] for r in rows)
     total = sum(r["swaps"] for r in rows)
     count = shared + direct
     status = "EGL 사용 확인" if count else "EGL 사용 기록 없음" if total else "새 영상 교환 없음"
+    states = CP17_STATES if cp17 else EGL_STATES
+    reason = _lookup(CP17_REASONS if cp17 else EGL_REASONS, last["egl_reason"])
+    if cp17 and last["egl_reason"] == 5 and last["egl_flags"] & SYNC_FINISH:
+        reason = "펜스 미지원 · glFinish 동기화 선택"
+    check = _direct_summary(rows, direct, total, last["egl_flags"], incomplete) if cp17 else ""
     return (
         f'<div class="transfer" id="egl-summary"><h2>{status}</h2>'
         f'<p><b>측정 중 EGL {count:,}장 / 전체 {total:,}장 ({_percent(count, total)})</b> &nbsp; '
         f'EGL_SHARED {shared:,}장 · EGL_DIRECT {direct:,}장</p>'
+        f'{check}'
         f'<p>측정 시작 전 공유 {last["egl_pre_shared"]:,}장 · 직접 참조 {last["egl_pre_direct"]:,}장</p>'
-        f'<p>마지막 상태 · {_lookup(EGL_STATES, last["egl_state"])} &nbsp; '
-        f'최근 문제 · {_lookup(EGL_REASONS, last["egl_reason"])} &nbsp; '
+        f'<p>마지막 상태 · {_lookup(states, last["egl_state"])} &nbsp; '
+        f'최근 문제 · {reason} &nbsp; '
         f'버퍼 · {_lookup(EGL_POOLS, last["egl_pool"])}</p>'
         '<p class="muted">사용 여부는 유효 구간에 새 영상이 실제로 교환된 경로로 판정합니다. '
         '측정 전 교환과 준비·바인딩 시도는 집계에서 제외합니다. 구간별 상태와 전환 이력은 아래 그래프에서 확인하세요.</p></div>')
@@ -235,7 +279,8 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    egl = meta.get("version") == VERSIONS["CP16"]
+    cp17 = meta.get("version") == VERSIONS["CP17"]
+    egl = cp17 or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
     data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
@@ -269,7 +314,8 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP16 · 0.1.16" if egl else "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
+        version="CP17 · 0.1.17" if cp17 else "CP16 · 0.1.16" if egl else
+                "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
@@ -283,9 +329,11 @@ def render(meta, rows):
                              ("IN 50 이상", [r for r in valid if r["in"] >= 50])]),
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
-        egl_summary=_egl_summary(valid) if egl else "",
-        egl=json.dumps(egl), egl_states=json.dumps(EGL_STATES), egl_reasons=json.dumps(EGL_REASONS),
-        egl_pools=json.dumps(EGL_POOLS), egl_flags=json.dumps(EGL_FLAGS),
+        egl_summary=_egl_summary(valid, cp17, gap_ms or meta.get("partial")) if egl else "",
+        egl=json.dumps(egl), sync_finish=SYNC_FINISH if cp17 else 0,
+        egl_states=json.dumps(CP17_STATES if cp17 else EGL_STATES),
+        egl_reasons=json.dumps(CP17_REASONS if cp17 else EGL_REASONS),
+        egl_pools=json.dumps(EGL_POOLS), egl_flags=json.dumps(CP17_FLAGS if cp17 else EGL_FLAGS),
         route_summary=_route_summary(valid, egl) if trials and valid else "",
         copy_summary=_copy_summary(valid) if trials and valid else "",
         trial_section=_trial_section(data) if trials else "", trials=json.dumps(trials),
@@ -462,7 +510,7 @@ $trial_section
   <p><b>SKIP · REPL</b>은 복사 전 생략과 그리기 전 교체 횟수입니다. <b>BEAT</b>는 Qt 보조 타이머의 최대 간격, <b>CPU · WALL</b>은 같은 업로드 표본의 렌더 스레드 실행 시간과 실제 경과 시간입니다. GPU 사용률은 포함되지 않습니다.</p>
   <p><b>0.1.13 이후의 최대 간격</b>은 입력 또는 새 영상 교환 사이의 시간입니다. 간격이 끝나는 구간에 기록되며 구간 길이보다 길 수 있습니다. 두 그래프의 값은 같은 영상 한 장의 처리 지연을 뜻하지 않습니다. 출력 버퍼 여유는 설정 개수에서 최소 개수를 뺀 값입니다. 실제 빈 버퍼 수와 다를 수 있습니다.</p>
   <p><b>CP14 이후의 작업자 스레드 복사</b>에는 완료 뒤 다른 영상으로 교체된 복사본도 포함합니다. 도중에 중단한 복사는 별도로 셉니다. 렌더링 스레드에서 공유 표면으로 복사한 장수는 이 항목에서 제외됩니다. 업로드와 겹친 복사는 완료 건수에 포함되며 겹친 시간과 CPU 사용률을 나타내지 않습니다. 장당 시간은 복사 장수와 소요 시간이 모두 기록된 구간에서 계산합니다.</p>
-  <p><b>CP16의 EGL_SHARED · EGL_DIRECT</b>는 공유 표면과 디코더 버퍼 직접 참조로 각각 교환한 새 영상 장수입니다. DIR은 기존 GL 직접 업로드입니다. 여러 경로를 사용한 구간은 경로별로 따로 셉니다. 최근 문제는 전환 후에도 남을 수 있어 현재 경로와 다를 수 있습니다.</p>
+  <p><b>CP16 이후의 EGL_SHARED · EGL_DIRECT</b>는 공유 표면과 디코더 버퍼 직접 참조로 각각 교환한 새 영상 장수입니다. DIR은 기존 GL 직접 업로드입니다. 여러 경로를 사용한 구간은 경로별로 따로 셉니다. 최근 문제는 전환 후에도 남을 수 있어 현재 경로와 다를 수 있습니다.</p>
   <p>0은 실제 횟수가 없거나 시간이 반올림된 결과입니다. 유효 표본이 없으면 — 로 표시합니다. 긴 공백을 가로질러 값을 보간하지 않습니다.</p>
  </details>
 </section>
@@ -486,6 +534,8 @@ if (rows.length) {
   const extended=$extended;
   const trials=$trials;
   const egl=$egl,eglStates=$egl_states,eglReasons=$egl_reasons,eglPools=$egl_pools,eglFlags=$egl_flags;
+  const eglReason=r=>r.egl_reason===5 && (r.egl_flags & $sync_finish)
+    ? "펜스 미지원 · glFinish 동기화 선택" : eglReasons[r.egl_reason];
   const events=[...document.querySelectorAll(".event")];
   const buffers=$buffer_results,rounds=$rounds,stops=$stops;
   const paths=$reasons;
@@ -570,7 +620,7 @@ if (rows.length) {
       const flags=eglFlags.filter((_,i)=>r.egl_flags & (1<<i));
       info.unshift(
         ["EGL 교환 장수","공유 "+unit(r.egl_shared,"장"),"직접 참조 "+unit(r.egl_direct,"장")],
-        ["구간 말 상태",eglStates[r.egl_state],"최근 문제 · "+eglReasons[r.egl_reason]],
+        ["구간 말 상태",eglStates[r.egl_state],"최근 문제 · "+eglReason(r)],
         ["직접 참조 버퍼",eglPools[r.egl_pool],"플래그 "+fmt(r.egl_flags)],
         ["EGL 기능과 처리 이력",flags.join(" · ")||"기록된 항목 없음",""]
       );
@@ -631,7 +681,7 @@ if (rows.length) {
     else if(trials) counters.push("미분류 "+fmt(residual));
     byId("extras").textContent=counters.join("  ·  ");
     byId("path").textContent=egl
-      ? "선택 상태 · "+eglStates[r.egl_state]+"   /   최근 문제 · "+eglReasons[r.egl_reason]+
+      ? "선택 상태 · "+eglStates[r.egl_state]+"   /   최근 문제 · "+eglReason(r)+
         (r.packed+r.direct>0?"   /   기존 GL 상태 · "+legacy:"")
       : residual>0
       ? "EXT · 미분류 "+residual+"장 · 기존 GL 상태 "+legacy+" · 텍스처 쌍 "+fmt(r.pairs)+" · 세부 경로는 QR만으로 확인할 수 없습니다."

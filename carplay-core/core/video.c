@@ -942,18 +942,44 @@ static int offer_image(omx_buffer *b, video_frame *f)
       f->rows < FULL_H || f->rows > 1024 || f->rows % 2 || (u32)f->y % 16 ||
       f->extent < pitch * (f->rows + FULL_H / 2)) return 0;
   lock_in(&lk);
-  if (!egl_mode || reading || finished || f->stream != live_stream || gpu_count == LEND_SLOTS) {
+  if ((!S90_DIRECT && !egl_mode) || reading || finished || f->stream != live_stream || gpu_count == LEND_SLOTS) {
     lock_out(&lk); return 0;
   }
+#if S90_DIRECT
+  /* Full allocation backs the pixmap. Only visible UV rows must be
+   * initialized. The shader clamps UV coordinates before sampling. */
+  if (!lendable || pitch != 768 || f->allocated < pitch * f->rows * 3 / 2) {
+    lock_out(&lk); return 0;
+  }
+  f->route = EGL_DIRECT;
+#else
   f->route = EGL_SHARED;
-  if (egl_mode == EGL_DIRECT && lendable && pitch == 768 &&
-      f->extent >= pitch * f->rows * 3 / 2) f->route = EGL_DIRECT;
+#endif
   if (++lease == 0) ++lease;
   f->token = lease;
   publish(b, f, -1);
   return 1;
 }
 
+#if S90_DIRECT
+/* Wake the renderer for fence polling and diagnostics without exposing a
+ * pointer or retaining a buffer. Do not displace an existing valid loan. */
+static int skip_direct(const receipt *stamp)
+{
+  lock_in(&lk);
+  skipped_picture();
+  if (offered || reading || finished) {
+    lock_out(&lk);
+    ++video_pictures;
+    return 0;
+  }
+  video_frame notice = { .w = FULL_W, .h = FULL_H, .route = EGL_DIRECT,
+      .stream = video_stream_id(), .number = stamp->number, .decoded = stamp->decoded,
+      .path = !lendable ? BAD_LAYOUT : gpu_count == LEND_SLOTS ? LOAN_BUSY : PAD_BOUNDS };
+  publish(0,&notice,-1);
+  return 0;
+}
+#else
 /* The screen can disappear while a new picture is waiting. Give back even
  * the last loan on a 3/3 port by preserving it in a private slot. This is
  * exclusively for untaken offers. It never revokes a client or GPU read.
@@ -987,6 +1013,7 @@ static int pack_if_hidden(u32 *wait)
   return 1;
 }
 #endif
+#endif
 
 /* True transfers ownership of b until replacement or upload completion. */
 static int keep(omx_buffer *b, const receipt *stamp)
@@ -997,6 +1024,9 @@ static int keep(omx_buffer *b, const receipt *stamp)
   int to;
   if (!complete(b) || w > FULL_W || h > FULL_H) {
     LOGE("[video] short NV12 buffer: %u bytes, row %u, rows %u", b->room, row, rows);
+#if S90_DIRECT
+    if (w == FULL_W && h == FULL_H) return skip_direct(stamp);
+#endif
     return 0;
   }
   const u8 *y = b->data + b->offset + row * (u32)now.y + (u32)now.x;
@@ -1006,8 +1036,16 @@ static int keep(omx_buffer *b, const receipt *stamp)
                     .stream = video_stream_id(), .number = stamp->number, .received = stamp->received,
                     .decoded = stamp->decoded, .valid = stamp->valid, .rows = rows,
                     .extent = b->filled, .allocated = b->room ? b->room - b->offset : 0 };
+#if S90_DIRECT
+  /* From the very first full-size output, including after a reconnect,
+   * never reserve or fill a packed slot, even while EGL is warming up. */
+  if (w == FULL_W && h == FULL_H) {
+    if (offer_image(b, &f)) return 1;
+    return skip_direct(stamp);
+  }
+#endif
   if (!reserve_pictures()) return 0;
-#if S90_SHARED
+#if S90_SHARED && !S90_DIRECT
   if (offer_image(b, &f)) return 1;
 #endif
   u32 mode = __atomic_load_n(&direct_mode, __ATOMIC_ACQUIRE);
@@ -1106,7 +1144,7 @@ static omx_buffer *next_output(u32 *wait, int *newer, receipt *stamp)
   omx_buffer *b = out_full[out_got % 64];
   if (b->filled) {
     *newer = newer_output(out_got + 1);
-    if (!*newer && !offered && !reading && !finished &&
+    if (!(S90_DIRECT && full_picture()) && !*newer && !offered && !reading && !finished &&
         next_gap >= 32 && out_put - out_got == 1 &&
         port[1][4] >= 3 && port[1][5] && port[1][4] > port[1][5]) {
       u32 t = GetTickCount(), age = t - published_at, since = t - taken_at;
@@ -1168,7 +1206,7 @@ static DWORD taker(void *unused)
       lock_out(&handoff);
       continue;
     }
-#if S90_SHARED
+#if S90_SHARED && !S90_DIRECT
     if (picture_mode && pack_if_hidden(&wait)) { lock_out(&handoff); continue; }
 #endif
     omx_buffer *b = next_output(&wait, &newer, &stamp);

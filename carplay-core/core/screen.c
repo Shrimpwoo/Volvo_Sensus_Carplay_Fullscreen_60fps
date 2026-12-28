@@ -88,11 +88,27 @@ static u32 measurement, began, last_gl_path;
 #include "screen_trace.h"
 static int probed, interval_seen;
 
+int screen_direct_status(void)
+{
+  if (!S90_DIRECT || carplay_w != FULL_W || carplay_h != FULL_H) return 0;
+  lock_in(&timing_lock);
+  int status = -1;
+  if (route_info.stream && route_info.stream == video_stream_id()) {
+    if (route_info.state == 4) status = (int)route_info.reason;
+#if S90_DIRECT
+    else if (route_info.state == 3 && (route_info.flags & 32) &&
+             egl_pending() && !needs_close()) status = 0;
+#endif
+  }
+  lock_out(&timing_lock);
+  return status;
+}
+
 void screen_read_timing(screen_timing *out, int review_window)
 {
   lock_in(&timing_lock);
   *out = times;
-  out->egl_flags = S90_SHARED | (S90_DIRECT << 1);
+  out->egl_flags = S90_SHARED | (S90_DIRECT << 1) | (S90_DIRECT << 12);
   if (route_info.stream && route_info.stream == video_stream_id()) {
     out->egl_state = route_info.state;
     out->egl_reason = route_info.reason;
@@ -812,7 +828,7 @@ void screen_draw(void)
   void *ctx = current_context ? current_context() : 0;
   if (owner && owner != ctx) screen_release();
 #if S90_SHARED
-  if (egl_pending() && (needs_close() || !w || !h || rows || !video_stream_id() ||
+  if (egl_pending() && (needs_close() || !w || !h || (rows && !S90_DIRECT) || !video_stream_id() ||
                         (pick.stream && pick.stream != video_stream_id()))) {
     video_egl(0);
     if (egl_close()) {
@@ -822,8 +838,11 @@ void screen_draw(void)
     } else __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
   } else if (egl_pending()) egl_poll();
   else __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
+  /* Pending close may just be a fence timeout during a layout transition.
+   * Do not claim a new loan or permanently reject the stream while draining. */
+  if (S90_DIRECT && needs_close()) return;
 #endif
-  if (state < 0 || w <= 0 || h <= 0 || __atomic_load_n(&ended, __ATOMIC_ACQUIRE)) return;
+  if ((!S90_DIRECT && state < 0) || w <= 0 || h <= 0 || __atomic_load_n(&ended, __ATOMIC_ACQUIRE)) return;
   owner = ctx;
   pending.measurement = __atomic_load_n(&measurement,__ATOMIC_ACQUIRE);
   if (!video_take(&f)) return;
@@ -849,20 +868,26 @@ void screen_draw(void)
 #endif
   for (int i = 0; i < 5; i++) if ((on[i] = glIsEnabled(switches[i]))) glDisable(switches[i]);
 
+  int strict = S90_DIRECT && cw == FULL_W && ch == FULL_H;
   int first = !state;
-  if (first) {
+  if (strict && !probed) probe_extensions();
+  if (first && !strict) {
     probe_extensions();
     state = make(&plain, fragment_text) || make(&masked, hole_text) ? 1 : -1;
     LOG("[screen] set up, OpenGL error %u", glGetError());
   }
-  if (state > 0) {
+  if (strict || state > 0) {
     int radius = hr;
     int native = !radius && !rows && cw == FULL_W && ch == FULL_H && w == cw && h == ch &&
                  px == FULL_X && py == FULL_Y;
     int route = 0, texture_w = cw;
 #if S90_SHARED
     start_route(stream);
-    route = select_image(&f,native);
+    if (strict || !S90_DIRECT) {
+      int tile = strict && !radius && rows > 0 && rows <= ch;
+      route = select_image(&f,native || tile,tile ? rows : FULL_H);
+      fresh = f.fresh;
+    }
     if (route < 0) {
       pick.denied = 1;
       video_egl(0);
@@ -874,6 +899,7 @@ void screen_draw(void)
       pending.cpu = -1;
       goto draw_quad;
     }
+    if (strict) goto restore;
     /* A failed import can still use this same live loan. Never feed an
      * unvalidated stride to GL or count it as a legacy DIR experiment. */
     if (fresh && f.route >= EGL_SHARED && !repack(&f)) goto restore;
@@ -976,7 +1002,7 @@ draw_quad:
         if (textures[i].w == texture_w && textures[i].h == ch) ++pending.pairs;
       pending.ready = 1;
     }
-    if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, view[2], view[3], glGetError());
+    if (first && !strict) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, view[2], view[3], glGetError());
   }
 
 restore:
@@ -1014,7 +1040,7 @@ int carplay_place(int place, int x, int y, int w, int h)
   int cw = carplay_w, ch = carplay_h;                  /* the other thread takes carplay_w away first */
   carplay_on(place);
 #if S90_SHARED
-  if (place != PLACE_FULL || carplay_live != LIVE_YES || !cw || !w || !h) {
+  if ((place != PLACE_FULL && !(S90_DIRECT && place == PLACE_TILE)) || carplay_live != LIVE_YES || !cw || !w || !h) {
     video_egl(0);
     if (egl_pending()) __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
   }

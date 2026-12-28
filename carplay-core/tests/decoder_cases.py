@@ -7,6 +7,8 @@ REORDER_CASES = {
     "reorder_start": (6, 1), "reorder_inverted": (7, 1), "reorder_stall": (8, 1),
     "reorder_small": (0, 0), "reorder_wrap": (2, 0),
 } if BUILD_REORDER else {"reorder_disabled": (0, 0)}
+if BUILD_DIRECT and BUILD_REORDER:
+    REORDER_CASES.update(reorder_start_expanded=(6, 1), reorder_stall_expanded=(8, 1))
 STORIES.extend(REORDER_CASES)
 STORIES.append("decoder_callbacks")
 if BUILD_DIRECT:
@@ -47,7 +49,7 @@ def reorder_case():
     original_decode = decode
 
     def decode_with_fault(d):
-        if STORY == "reorder_stall":
+        if STORY in ("reorder_stall", "reorder_stall_expanded"):
             d.deaf = not d.freed
         if STORY == "reorder_inverted" and d.made == 8 and not d.freed:
             if len(d.inputs) < 2:
@@ -57,8 +59,9 @@ def reorder_case():
 
     decode = decode_with_fault
     small = STORY == "reorder_small"
+    expanded_failure = STORY.endswith("_expanded")
     connected(first_size=not small)
-    live((10, 244, 748, 480) if small else (10, 56, 748, 856))
+    live((10, 244, 748, 480) if small else (10, 56, 748, 856), expect_picture=not expanded_failure)
     advance(1800)
     Car.paused = True
     advance(1700)
@@ -70,11 +73,16 @@ def reorder_case():
     check("initial SPS, PPS and first key picture delivered intact", Decoder.given and
           Decoder.given[0] == Car.sent[0] and all(bytes((0, 0, 0, 1, nal)) in Decoder.given[0]
                                                for nal in (0x27, 0x28, 0x25)))
-    if STORY != "reorder_stall":
+    if expanded_failure:
+        check("recovery on the original minimum pool blocks import and leaves video blank",
+              Decoder.allocated_pools == [6, 3] and props.get("directStatus") == 12
+              and not (Share.imports or Share.visible or Share.copies or Share.uploads),
+              (Decoder.allocated_pools, props))
+    elif STORY != "reorder_stall":
         check_last_picture()
     else:
         check("final picture after recovery survives a pause", 0 < Decoder.made < len(Car.sent)
-              and Textures.fresh[-1][1] == bytes((7 * i + Decoder.made - 1) % 251 for i in range(748)))
+              and last_visible_row() == bytes((7 * i + Decoder.made - 1) % 251 for i in range(748)))
     Car.unplug()
     advance(1600)
     check("all OMX buffers returned on unplug", Decoder.freed == opens + 1
@@ -108,7 +116,7 @@ def decoder_callbacks():
     Car.paused = True
     advance(200)
     check("each submitted header consumed exactly once despite duplicate callbacks",
-          injected > 100 and Decoder.given == Car.sent and len(Textures.fresh) <= Decoder.made)
+          injected > 100 and Decoder.given == Car.sent and len(fresh_frames()) <= Decoder.made)
     check_last_picture()
     Car.unplug()
     advance(1500)

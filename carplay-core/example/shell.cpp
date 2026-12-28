@@ -260,7 +260,7 @@ public:
       set("restoreStatus", lastRestore);
     }
     else if (what == 2) carplay_show(v);
-    else if (what == 3) carplay_press();
+    else if (what == 3 && !screen_direct_status()) carplay_press();
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
       bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
       fps_command(what, v, hasCounter && (!manual || hasStart) && (carplay_size == 1 || carplay_size == 2));
@@ -455,7 +455,7 @@ private:
       for (int i = 0; i < 11; ++i)
         values[48 + i] = i >= 3 && i < 7 ? (int)(transfer[i] - priorTransfer[i - 3]) : (int)transfer[i];
       for (int i = 0; i < 13; ++i) values[59 + i] = s.trial[i];
-      /* CP16: only the first two values are per-window EGL counts. */
+      /* CP17 keeps CP16's per-window EGL counts and extends the flags. */
       values[72] = (int)s.shared;     values[73] = (int)s.imported;
       values[74] = (int)s.egl_state;  values[75] = (int)s.egl_reason;
       values[76] = (int)transfer[11]; values[77] = (int)s.egl_flags;
@@ -528,6 +528,7 @@ private:
     updateProperty("size", carplay_size, lastSize);
     updateProperty("live", carplay_live, lastLive);
     updateProperty("restoreStatus", carplay_restore_status(), lastRestore);
+    updateProperty("directStatus", shown ? screen_direct_status() : 0, lastDirectStatus);
   }
 
   void watch()
@@ -567,6 +568,7 @@ private:
   int lastLoad[5] = { -2, -2, -2, -2, -2 }, lastReason = -1;
   int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
   int lastCar = -99, lastSize = -99, lastLive = -99, lastRestore = -99;
+  int lastDirectStatus = 0;
   int beat;                                            /* the timer of onBeat */
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
   unsigned beats, seen;

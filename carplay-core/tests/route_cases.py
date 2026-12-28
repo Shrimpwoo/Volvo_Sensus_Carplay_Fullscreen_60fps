@@ -1,35 +1,44 @@
 """Recording, interruptions and counters with real ARM EGL paths selected."""
-SHARED_ROUTES = ("route_shared", "route_automatic", "route_camera", "route_bad_clock", "route_nosync", "route_missing",
-                 "route_gl_pause", "route_shared_call", "route_shared_popup", "route_input28")
-ROUTE_CASES = SHARED_ROUTES + ("route_direct", "route_home", "route_exit",
-                               "route_direct_call", "route_direct_popup")
+COMMON_ROUTES = ("route_automatic", "route_camera", "route_bad_clock", "route_nosync", "route_missing",
+                 "route_gl_pause", "route_input28")
+BLOCKED_ROUTES = {"route_missing": 5, "route_bad_import": 11, "route_no_pool": 12}
+SHARED_ROUTES = ("route_shared", "route_shared_call", "route_shared_popup")
+DIRECT_ROUTES = ("route_direct", "route_home", "route_exit", "route_direct_call", "route_direct_popup",
+                 "route_export_sync", "route_partial_sync", "route_mixed", "route_bad_import", "route_no_pool",
+                 "route_finish60")
+ROUTE_CASES = COMMON_ROUTES + (DIRECT_ROUTES if BUILD_DIRECT else SHARED_ROUTES)
 EGL_CASES += ROUTE_CASES
 WIDE += ROUTE_CASES
 NATIVE += ROUTE_CASES
 if BUILD_SHARED:
-    STORIES.extend(ROUTE_CASES if BUILD_DIRECT else SHARED_ROUTES)
+    STORIES.extend(ROUTE_CASES)
 
 
-def route_start(direct, seconds):
-    if not direct and BUILD_DIRECT and STORY != "route_nosync":
-        put(egl_mark("direct-bad16"))
+def route_start(seconds):
     arm(seconds)
     advance(1600)
     check("requested transfer active before manual measurement",
-          Share.fresh and all(d == direct for _, d in Share.fresh[-12:]), Share.fresh[-4:])
+          Share.fresh and all(d == BUILD_DIRECT for _, d in Share.fresh), Share.fresh[-4:])
     if abs(seconds) == 60:
         check_overlay("Start and FPS over imported texture", 144, 288, 64)
         start_manual(seconds < 0)
 
 
+def direct_rows(rows):
+    valid = [r for r in rows if r[0] <= 2500]
+    check("CP17 confirms direct-only policy and zero worker copies in every interval",
+          valid and all(r[77] & 4096 and r[31] == r[73] and r[17] == r[18] == r[72] == r[78] == 0
+                        and r[37] == r[38] == r[52] == r[54] == 0 for r in valid),
+          [(r[31], r[37:39], r[52:55], r[72:]) for r in valid[:3]])
+
+
 def route_record():
-    direct = STORY == "route_direct"
-    seconds = -60 if direct else 30 if STORY == "route_automatic" else 60
-    route_start(direct, seconds)
+    seconds = -60 if STORY == "route_direct" else 30 if STORY == "route_automatic" else 60
+    route_start(seconds)
     if STORY == "route_gl_pause": Textures.rate = 28
     advance(2200)
     if abs(seconds) == 60:
-        check_overlay("TIME over imported texture", 88, 0 if direct else 288)
+        check_overlay("TIME over imported texture", 88, 0 if seconds < 0 else 288)
     check("EGL badge tracks imported images regardless of display cadence",
           props.get("otherFrames", 0) > 0 and "cost-cadence-or-delay" not in the_log(), props)
     Car.paused = True
@@ -53,24 +62,39 @@ def route_record():
         check("low input cannot turn into duplicate display frames",
               all(r[1] < 34 and r[6] < 34 for r in rows if r[0] >= 900), [r[:7] for r in rows])
     pure = [r for r in rows if r[31] > 0 and r[17] + r[18] == 0]
+    # A partial interval can finish after unplug cleared the live EGL state.
+    active = [r for r in rows[:-1] if r[31] > 0 and r[17] + r[18] == 0]
     check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
           pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
                        for r in pure), pure[:1])
-    check("CP16 attributes each fresh swap exactly once, including idle windows",
+    check("CP17 attributes each fresh swap exactly once, including idle windows",
           any(r[31] == 0 for r in rows) and all(r[17]+r[18]+r[72]+r[73] == r[31] for r in rows))
-    check("CP16 records the presented EGL path separately from legacy GL",
-          any(r[73 if direct else 72] > 0 for r in pure) and (direct or all(r[73] == 0 for r in rows)),
+    check("CP17 records the presented EGL path separately from legacy GL",
+          any(r[73 if BUILD_DIRECT else 72] > 0 for r in pure) and (BUILD_DIRECT or all(r[73] == 0 for r in rows)),
           [r[72:] for r in rows])
     if abs(seconds) == 60:
         check("pre-Start EGL counts are snapshots and never added to current swaps",
-              rows[0][78] > 0 and (rows[0][79] > 0) == direct
+              (rows[0][78] > 0) != BUILD_DIRECT and (rows[0][79] > 0) == BUILD_DIRECT
               and all(r[78:80] == rows[0][78:80] for r in rows), [r[72:] for r in rows])
-    if STORY == "route_nosync":
-        check("CP16 reports synchronous shared presentation when fences are missing",
-              any(r[74] == 2 and r[75] == 5 and r[77] & 128 for r in pure), [r[72:] for r in rows])
+    if BUILD_DIRECT:
+        direct_rows(rows)
+        capability = {"route_nosync": 0, "route_partial_sync": 0xB00}.get(STORY, 0xF00)
+        check("a verified direct import and the actual fence capabilities reach CP17",
+              active and all(r[74] == 3 and r[77] & 0xF3F == capability | 0x3F for r in active), [r[72:] for r in rows])
+        if STORY in ("route_partial_sync", "route_export_sync"):
+            check("advertised fence functions tried as DLL exports", Share.exports == set(SYNC_FUNCTIONS))
+        if STORY == "route_mixed":
+            check("short inputs are skipped while the next valid input still gets through",
+                  any(0 < r[73] < r[2] and r[20] > 0 for r in rows), [r[:32] for r in rows])
+    if STORY in FINISH_ROUTES:
+        check("CP17 reports synchronous completion when fences are unavailable",
+              active and all(r[74] == (3 if BUILD_DIRECT else 2) and r[75] == 5 and r[77] & 128 for r in active),
+              [r[72:] for r in rows])
+    elif BUILD_DIRECT:
+        check("fence path uses no synchronous completion", all(not r[77] & 128 for r in pure))
     if STORY == "route_gl_pause":
         check("a lower draw rate alone does not retire EGL", all(r[17]+r[18] == 0 for r in rows))
-    if seconds == 30:
+    if seconds == 30 and not BUILD_DIRECT:
         check("one real recording interval mixes GL and EGL",
               any(r[31] > r[17]+r[18] > 0 and r[9] > 0 for r in rows), rows[:1])
     if BUILD_TRACE:
@@ -82,7 +106,7 @@ def route_record():
         for i, (row, counts, lag) in enumerate(zip(rows, batches, delays), 1):
             j, a,b,c,d,e,n,match,invalid = map(int, counts)
             k, nd,md,xd,ng,mg,xg,nq,mq,xq = map(int, lag)
-            check("CP16 and log route totals agree", i == j == k and match == 1 and
+            check("CP17 and log route totals agree", i == j == k and match == 1 and
                   (a+b,c,d,e,n) == (row[18],row[17],row[72],row[73],row[31]))
             check("same valid samples at decoder output, submission, Qt swap",
                   nd == ng == nq == n-invalid and md <= mg <= mq and xd <= xg <= xq)
@@ -95,23 +119,52 @@ def route_record():
     export_qr()
 
 
+def route_finish60():
+    """One connection, manual Start and continuous video without fence support."""
+    route_start(60)
+    advance(61000)
+    check("full minute saved before unplug", now_is("testState", "resultPartial", "resultGaps", "testError")
+          == (0, 0, 0, 0) and 60000 <= props["resultMs"] <= 61500, props)
+    egl_disconnect()
+    rows = record_rows(60)
+    direct_rows(rows)
+    check("continuous synchronous direct swaps from a single decoder",
+          Decoder.allocated_pools == [6] and rows[0][79] > 0 and
+          all(r[73] > 0 and r[74:78] == (3, 5, 1, 4096 + 128 + 63) for r in rows),
+          [r[72:] for r in rows[:2]])
+    export_qr()
+
+
 def route_missing():
-    arm(60)
+    arm(60, expect_picture=not BUILD_DIRECT)
     advance(1200)
-    start_manual(False)
+    if BUILD_DIRECT:
+        check("QML reports the specific rejection before Start",
+              props.get("directStatus") == BLOCKED_ROUTES[STORY], props)
+        Car.touch(2, *[(500 - 8 * i, 430) for i in range(22)])
+        advance(600)
+        check("a swipe over the unavailable picture never reaches the phone",
+              not Car.fingers and not Car.touches, (Car.fingers, Car.touches))
+    start_manual(False, expect_picture=not BUILD_DIRECT)
     advance(2200)
     egl_disconnect()
     rows = record_rows(60)
-    check("CP16 retains pre-Start image support failure and no false EGL usage",
-          not Share.fresh and any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows)
+    if BUILD_DIRECT:
+        direct_rows(rows)
+        check("failure leaves diagnostics available with no visible video",
+              not Share.visible and len(rows) >= 2 and all(r[31] == 0 for r in rows)
+              and all(r[74] == 4 and r[75] == BLOCKED_ROUTES[STORY] for r in rows[:-1]), [r[72:] for r in rows])
+    else:
+        check("legacy profile retains the reason with GL fallback",
+              any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows))
+    check("CP17 never reports EGL use after rejection", not Share.fresh
           and all(r[72:74] == r[78:80] == (0, 0) and r[31] == r[17] + r[18] for r in rows),
           [r[72:] for r in rows])
     export_qr()
 
 
 def route_camera():
-    direct = STORY == "route_home"
-    route_start(direct, 60)
+    route_start(60)
     advance(1250)
     Car.menu(0)
     advance(1000)
@@ -121,15 +174,23 @@ def route_camera():
     Car.menu(6)
     check("one restore request after camera clears", until(lambda: full_requests, 5000)
           and len(full_requests) == 1, full_requests)
+    advance(500)
+    if BUILD_DIRECT:
+        check("tile uses a cropped direct image",
+              drawn.get("at") == place_of(8, 320, 748, 576) and abs(drawn["part"][1] - 576 / 856) < 1e-6, drawn)
+    before = len(Share.fresh)
     place(4)
     advance(2600)
     check("home return is full resolution", now_is("pictureWidth", "pictureHeight") == (748,856))
+    if BUILD_DIRECT:
+        check("fresh imports resume without a legacy frame after camera",
+              len(Share.fresh) > before + 60 and drawn.get("at") == place_of(10, 56, 748, 856))
     check("the interrupted measurement is preserved", props["resultPartial"] == 1, props)
     egl_disconnect()
 
 
 def route_exit():
-    route_start(True, 60)
+    route_start(60)
     # Qt teardown with the correct render context followed by GUI exit.
     emit("sceneGraphInvalidated()")
     timers.clear()
@@ -141,7 +202,7 @@ def route_exit():
 
 
 def route_interrupt():
-    route_start("direct" in STORY, 60)
+    route_start(60)
     advance(1300)
     Car.menu(0)
     advance(250)
@@ -159,4 +220,6 @@ def route_interrupt():
 
 route_direct_call = route_direct_popup = route_shared_call = route_shared_popup = route_interrupt
 route_shared = route_direct = route_automatic = route_gl_pause = route_bad_clock = route_input28 = route_nosync = route_record
+route_export_sync = route_partial_sync = route_mixed = route_record
+route_bad_import = route_no_pool = route_missing
 route_home = route_camera

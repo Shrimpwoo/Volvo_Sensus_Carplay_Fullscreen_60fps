@@ -21,7 +21,7 @@ STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale",
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14",
-                "recordrecover16", "recorderror"))
+                "recordrecover16", "recordrecover17", "recordflags16", "recordflags17", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -58,6 +58,20 @@ load_cases("route")
 NEW_CONNECT_STORIES = ("connect_three_four", "connect_initial_four", "connect_timeout", "connect_cancel",
                        "connect_replug", "connect_overlay", "connect_idle", "recordmixed14")
 STORIES.extend(NEW_CONNECT_STORIES)
+if BUILD_DIRECT:
+    # The GL transfer trials are still exercised by the non-direct build.
+    # Reuse the same decoder, camera, touch and recording stories on release,
+    # giving them an EGL-capable decoder instead of relying on GL fallback.
+    gl_only = {*DIRECT, *CLOCKS, *POOLS, "show", "texturefallback", "renderthrottle", "render8", "pacechange",
+               "extprefix", "bulkcadence"}
+    STORIES = [s for s in STORIES if s not in gl_only and not s.startswith("wide")]
+    native_stories = tuple(s for s in STORIES if s not in EGL_CASES and s not in
+                           ("smalltile", "jam", "reorder_small"))
+    EGL_CASES += native_stories
+    WIDE += native_stories
+    NATIVE += native_stories
+if len(sys.argv) >= 2 and not sys.argv[1].startswith("-") and sys.argv[1] not in STORIES:
+    sys.exit("Unknown story for S90_FEATURES=%s: %s" % (",".join(sorted(FEATURES)), sys.argv[1]))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -79,8 +93,12 @@ FPS_KEYS = ("inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "vide
 TIMING_KEYS = ("queueMs", "waitMs", "uploadMs", "submitMs", "swapMs")
 TRANSFER_KEYS = ("ageMs", "copyMs", "yMs", "uvMs", "pairCount", "directFrames")
 with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
-    INT_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+)\b", page.read(), re.M))
+    qml = page.read()
+    INT_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+)\b", qml, re.M))
     FPS_PROPS = {name for name in INT_PROPS if name.endswith("Fps")}
+    TIMING_DEFAULTS = {name: int(default) for name, default in
+                       re.findall(r"^\s*property\s+int\s+(\w+):\s*(-?\d+)\b", qml, re.M)
+                       if name in TIMING_KEYS}
 HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
@@ -347,7 +365,7 @@ class Textures:
             if len(cls.planes) == 2:
                 cls.reading = None
                 cls.planes.clear()
-        elif STORY in DIRECT + NATIVE:
+        elif STORY in DIRECT + NATIVE and height << cls.active == 856:
             staging = data - (width_bytes * 856 if uv else 0)
             assert sizes.get(staging) in (748 * 856 * 3 // 2, 832 * 856 * 3 // 2), "unknown staging plane"
             assert sizes[staging] >= width_bytes * 856 * 3 // 2
@@ -356,7 +374,7 @@ class Textures:
             assert cls.unpack == {0x0CF2: pixels, 0x0CF3: 0, 0x0CF4: 0}, (cls.unpack, pixels)
         pitch = PITCH if owner is not None else width_bytes
         row = bytes(uc.mem_read(data + pitch * 3, 748))
-        if STORY in DIRECT + WIDE:
+        if STORY in DIRECT + WIDE and height << cls.active == 856:
             raw = bytes(uc.mem_read(data, pitch * height))
             image = raw if pitch == 748 else b"".join(raw[i:i+748] for i in range(0, len(raw), pitch))
             base = visible_planes[cls.active]
@@ -484,6 +502,10 @@ if EGL_MOCK:
 def on_call(_uc, at, _size, _):
     global updates, last_error, out_at, now
     n = names[(at - STUBS) // 4]
+    if BUILD_DIRECT and EGL_MOCK and n == "memcpy" and Decoder.client and Decoder.ports[1][15] == 864:
+        src, length = arg(1), arg(2)
+        assert not any(a <= src < a + 768 * 1296 for a in Decoder.client.values()), (
+            "CPU copy from a full decoder image", hex(src), length)
     if EGL_MOCK and (n.startswith(("egl", "gl", "NGFX_")) or n in ("memcpy", "VirtualQuery")):
         result = Share.call(n)
         if result is not None:
@@ -606,6 +628,11 @@ def on_call(_uc, at, _size, _):
         symbol = wstr(arg(1))
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
         if STORY == "egl_shared_noquery" and symbol == "VirtualQuery": r = 0
+        if EGL_MOCK and symbol in SYNC_FUNCTIONS:
+            assert files[arg(0)].lower() == "libegl.dll"
+            Share.exports.add(symbol)
+            if STORY == "route_partial_sync" and symbol == "eglClientWaitSyncKHR": r = 0
+        if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
     elif n == "GetCurrentThread":
         assert current is gui
         r = 1234
@@ -647,12 +674,14 @@ def on_call(_uc, at, _size, _):
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
         if STORY in POOLS: dec.ports[1][4:6] = [POOLS[STORY][0], 3]
         if STORY in EGL_CASES: dec.ports[1][4:6] = [3, 3]
+        if BUILD_DIRECT and STORY in ("reorder_start", "reorder_stall"):
+            dec.ports[1][4:6] = [6, 3]  # isolate reorder recovery from optional pool expansion
         if STORY == "tightpool": dec.ports[1][5] = 5
         if STORY in ("widebulk", "widerow", "bulkcadence"): dec.ports[1][5] = 6
         for off, f in ((0x14, "omx.command"), (0x18, "omx.get"), (0x1C, "omx.set"), (0x38, "omx.allocate"), (0x3C, "omx.free"), (0x40, "omx.empty"), (0x44, "omx.fill")): w32(c + off, stub(f))
         w32(arg(0), c)
     elif n in ("omx.get", "omx.set") and arg(1) == 0x7F004000: r = decoder_reorder(n, arg(2))
-    elif n == "omx.command" and STORY == "reorder_start" and arg(2) == 3 and not dec.freed: r = 0x80001005
+    elif n == "omx.command" and STORY in ("reorder_start", "reorder_start_expanded") and arg(2) == 3 and not dec.freed: r = 0x80001005
     elif n == "omx.command": omx_state(dec, arg(2)) if arg(2) != 2 or dec.state == 3 else setattr(dec, "want_idle", True)
     elif n in ("omx.get", "omx.set"):
         what, a = arg(1), arg(2)
@@ -660,12 +689,12 @@ def on_call(_uc, at, _size, _):
         elif what == 0x02000001:
             p = dec.ports[u32(a + 8)]
             if n == "omx.get": w32(a, *p)
-            elif p[2] and STORY in EGL_CASES and u32(a + 16) in (5, 6):
+            elif p[2] and STORY in EGL_CASES and u32(a + 16) in (5, 6) and u32(a + 16) != p[4]:
                 want = u32(a + 16)
                 assert dec.state == 1 and not dec.buffers[1]
-                assert want == POOL_TARGET, "expanded pool must be requested on first and subsequent opens"
+                assert want == (5 if STORY == "noswapsignal" else POOL_TARGET), "unexpected pool expansion"
                 dec.pool_requests.append((dec.freed, want))
-                if want == 6 and STORY == "egl_direct_reject": r = 0x80001005
+                if want == 6 and STORY in ("egl_direct_reject", "route_no_pool"): r = 0x80001005
                 elif want == 6 and STORY == "egl_direct_clamp": p[4] = 5
                 else: p[4] = want
             elif p[2] and STORY in POOLS and u32(a + 16) == POOL_TARGET:
@@ -715,6 +744,8 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?setSource"):
         props["source"] = wstr(u32(arg(1)))
         for key in FPS_PROPS: props[key] = -2 if key == "videoFps" else -1
+        # The direct build never updates uploadMs. Model QML's initial value.
+        props.update(TIMING_DEFAULTS)
     elif n == "??0QVariant@@QAA@H@Z": w32(arg(0), arg(1)); r = arg(0)
     elif n == "??0QVariant@@QAA@ABVQString@@@Z": w32(arg(0), u32(arg(1))); r = arg(0)
     # the unit's network framework
@@ -1021,7 +1052,7 @@ def decode(d_):
         out, p = d_.free_out.pop(0), d_.ports[1]
         assert out not in d_.client
         d_.client[out] = u32(out + 8)
-        if STORY in DIRECT + WIDE:
+        if STORY in DIRECT + WIDE and p[15] == 864:
             assert p[14:16] == [PITCH, 864] and p[6] == len(padded_picture)
             uc.mem_write(u32(out + 8), padded_picture)
         else:
@@ -1038,11 +1069,16 @@ def decode(d_):
         if STORY in ("widebounds", "widefilled"):
             filled = PITCH * (864 + 428) - 1    # visible chroma fits, final byte of padding does not
             if STORY == "widebounds": w32(out + 12, filled)
-        # The first automatic recording window spans short then complete padding.
-        # Verify both GL and EGL accounting without relying on any warm-up time.
+        # Start with short rows. A direct-only build must wait for a valid
+        # picture; a non-direct build can present via GL before switching.
         if STORY == "egl_shared_short" or (STORY == "route_automatic" and d_.made < 8):
             filled = PITCH * (864 + 428) - 1
-        if STORY == "egl_direct_short": filled -= 1
+        if STORY == "egl_direct_short": filled = PITCH * (864 + 428) - 1
+        if STORY == "egl_direct_alloc_short":
+            filled = PITCH * (864 + 428)
+            w32(out + 12, PITCH * 1296 - 1)
+        if STORY == "egl_direct_visible": filled = PITCH * (864 + 428)
+        if STORY == "route_mixed" and d_.made % 4 == 2: filled = PITCH * (864 + 428) - 1
         w32(out + 0x10, filled); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
         if STORY == "route_bad_clock" and props.get("testState") == 2 and d_.made % 5 == 0:
             w32(out + 0x38, 0x12345678, 0x87654321)
@@ -1090,7 +1126,7 @@ def advance(ms):
         if updates and now >= Textures.next_render:
             updates = 0
             emit("afterRendering()")
-            if "frameSwapped()" in links and (STORY != "missingswaps" or len(Textures.fresh) % 2 == 0):
+            if "frameSwapped()" in links and (STORY != "missingswaps" or len(fresh_frames()) % 2 == 0):
                 emit("frameSwapped()")
             if STORY == "renderthrottle": Textures.next_render = now + 33
             if Textures.rate: Textures.next_render = now + 1000 / Textures.rate
@@ -1153,9 +1189,13 @@ def connected(first_size=True):
     if first_size: check("the size is set", now_is("car", "size") == (1, 2) and picture_size() == Car.OURS, (props, picture_size())); Car.connect(); advance(1200)
 
 
-def live(where=(10, 56, 748, 856)):
+def live(where=(10, 56, 748, 856), expect_picture=True):
     drawn.pop("at", None); press(2, 1); advance(250)
     check("the page says that it asks", props["live"] == 1, props)
+    if not expect_picture:
+        check("input can be diagnosed even when no picture is eligible",
+              until(lambda: Decoder.made >= 12, 5000) and "at" not in drawn, (drawn, props))
+        return
     check("the picture comes, in its place", until(lambda: "at" in drawn, 5000) and drawn["at"] == place_of(*where) and now_is("live", "pictureWidth", "pictureHeight") == (2, where[2], where[3]), (drawn, props))
 
 
@@ -1215,12 +1255,20 @@ def check_slow_render(rate):
           submitted - 1 <= requested <= copied + 1 and submitted - 1 <= copied <= decoded + 1, values)
 
 
+def fresh_frames():
+    return Share.fresh if BUILD_DIRECT and EGL_MOCK else Textures.fresh
+
+
+def last_visible_row():
+    return Share.last_row if BUILD_DIRECT and EGL_MOCK else Textures.fresh[-1][1]
+
+
 def check_last_picture():
     # The nonuniform row is unique within 251 frames. Check the whole row including its 44-byte tail.
     last = bytes((7 * i + Decoder.made - 1) % 251 for i in range(748))
     complete = Decoder.made == len(Car.sent) if STORY != "bufstall" else 0 < Decoder.made < len(Car.sent) - 20
     check("after input pauses the last decoded picture reaches the screen",
-          complete and Textures.fresh[-1][1] == last, (Decoder.made, len(Car.sent)))
+          complete and last_visible_row() == last, (Decoder.made, len(Car.sent)))
 
 
 def show():
@@ -1308,14 +1356,14 @@ def renderthrottle():
 def input28():
     connected(); live(); advance(3500)
     check("the phone sends fewer pictures than requested and includes separate settings",
-          Car.get(Car.TOLD + 0x10) == 60 and 90 <= len(Textures.fresh) <= 105 and the_log().count("the stream's settings") >= 20)
+          Car.get(Car.TOLD + 0x10) == 60 and 90 <= len(fresh_frames()) <= 105 and the_log().count("the stream's settings") >= 20)
     if HAS_FPS: check_fps("28 fps input propagates through all six stages, excluding setup records", 28, 1)
 
 
 def render28():
     connected(); live(); advance(3500)
     check("rendering at 28 fps coalesces updates from a 60 fps source",
-          len(Decoder.given) >= 200 and 90 <= len(Textures.fresh) <= 105, (len(Decoder.given), len(Textures.fresh)))
+          len(Decoder.given) >= 200 and 90 <= len(fresh_frames()) <= 105, (len(Decoder.given), len(fresh_frames())))
     check_slow_render(28)
     if HAS_FPS:
         check("one outstanding Qt request covers replacements until the next render slot",
@@ -1325,9 +1373,9 @@ def render28():
 def latecallback():
     """Signal delivery is delayed 77 ms, while the 20 ms GUI timer can still run."""
     connected(); live(); advance(800)
-    first, delivered, requested = len(Textures.fresh), PictureSignal.delivered, PictureSignal.requests
+    first, delivered, requested = len(fresh_frames()), PictureSignal.delivered, PictureSignal.requests
     advance(3000)
-    times = Textures.fresh_at[first:]
+    times = [t for t, _ in Share.fresh[first:]] if BUILD_DIRECT else Textures.fresh_at[first:]
     signals = PictureSignal.delivered - delivered
     requests = PictureSignal.requests - requested
     check("the GUI timer continues to show fresh frames while the queued callback waits",
@@ -1388,7 +1436,7 @@ def render8():
 
 def missingswaps():
     connected(); live(); advance(3500)
-    check("all fresh pictures reach GL despite intermittent swap callbacks", len(Textures.fresh) >= 200)
+    check("all fresh pictures reach GL despite intermittent swap callbacks", len(fresh_frames()) >= 200)
     if HAS_FPS: check_fps("a missing swap callback reduces only the last counter", (60, 60, 60, 60, 60, 30), 1)
 
 
@@ -1417,10 +1465,10 @@ def fpsidle():
     check_fps("the first complete samples reflect the incoming video", 60, 1)
     Car.paused = True
     advance(150)    # drain pictures already in the queue
-    fresh, count = len(Textures.fresh), drawn["n"]
+    fresh, count = len(fresh_frames()), drawn["n"]
     for _ in range(120):
         emit("afterRendering()"); emit("frameSwapped()"); advance(20)
-    check("QML-only swaps keep the current image", len(Textures.fresh) == fresh and drawn["n"] >= count + 120)
+    check("QML-only swaps keep the current image", len(fresh_frames()) == fresh and drawn["n"] >= count + 120)
     check_fps("a connected but idle stream reads zero despite QML repaints", 0)
     check("no timing sample on an idle stream",
           all(props.get(key) == -1 for key in ("queueMs", "waitMs", "uploadMs", "submitMs", "swapMs")), props)
@@ -1430,11 +1478,18 @@ def fpsidle():
 
 
 def noswapsignal():
-    connected(); live(); advance(2400)
-    check("rendering continues without frameSwapped", "frameSwapped()" not in links and len(Textures.fresh) > 120)
-    check_strip("without frameSwapped", False)
+    connected(); live(expect_picture=not BUILD_DIRECT); advance(2400)
+    if BUILD_DIRECT:
+        check("missing lifecycle signal prevents direct loans and reports the reason",
+              "frameSwapped()" not in links and Decoder.pool_requests == [(0, 5)]
+              and not Share.visible and not Share.imports and props.get("directStatus") == 2,
+              (Decoder.pool_requests, props))
+    else:
+        check("rendering continues without frameSwapped", "frameSwapped()" not in links and len(Textures.fresh) > 120)
+        check_strip("without frameSwapped", False)
     if HAS_FPS: check_fps("without frameSwapped all counters remain hidden", (-1, -1, -1, -1, -1, -2))
     check("no synthetic rate was published", not fps_writes, fps_writes[:6])
+    if BUILD_DIRECT: egl_disconnect()
 
 
 def extprefix():
@@ -1561,7 +1616,7 @@ def widecadence():
     check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
     Car.unplug(); advance(1500)
     rows = record_rows(30)
-    check("CP16 distinguishes a cadence loss from a slow transfer",
+    check("CP17 distinguishes a cadence loss from a slow transfer",
           any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
               and row[68] > 0 and row[69:72] == (-1, 1, 0) for row in rows), rows[-1:])
 
@@ -1814,7 +1869,7 @@ def export_qr():
           and open(real(HOME + "data\\fps-qr.png"), "rb").read() == open(os.path.join(out, "01.png"), "rb").read())
 
 
-def arm(seconds):
+def arm(seconds, expect_picture=True):
     start(); place(4); advance(900)
     press(4, 17); check("ignore unsupported duration", props["testState"] == 0)
     press(4, -60); press(4, 0)
@@ -1824,11 +1879,11 @@ def arm(seconds):
     if abs(seconds) == 60:
         press(6, 1)
         check("Start before connection cannot begin a test", props["testState"] == 1)
-    advance(1300); Car.connect(); advance(1200); live(); advance(300)
+    advance(1300); Car.connect(); advance(1200); live(expect_picture=expect_picture); advance(300)
     if abs(seconds) == 60:
         check("a live picture still waits for Start",
               now_is("testState", "testRemaining", "testElapsed") == (1, 60, 0), props)
-        check_overlay("Start at top left and the FPS strip at top right", 144, 288, 64)
+        if expect_picture: check_overlay("Start at top left and the FPS strip at top right", 144, 288, 64)
         return
     check("only full live video starts recording",
           now_is("testState", "testHidden") == (2, int(seconds < 0)), props)
@@ -1841,19 +1896,19 @@ def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
     assert len(data) == 32 + 121 * 80 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
-    check("CP16 header, CRC and 80-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x36315043, 1, abs(seconds), int(seconds < 0))
-          and 1 <= n <= 121 and intervals > 0
+    check("CP17 header, CRC and 80-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (0x37315043, 1, abs(seconds), int(seconds < 0))
+          and 1 <= n <= 121 and (intervals > 0 or (BUILD_DIRECT and STORY in BLOCKED_ROUTES))
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
     rows = list(struct.iter_unpack("<80i", data[32:32 + n * 80 * 4]))
     valid = [row for row in rows if row[0] <= 2500]
-    check("each swap has one route and pre-Start counts stay fixed",
-          all(min(row[72:]) >= 0 and row[17] + row[18] + row[72] + row[73] == row[31]
+    check("each swap has one route, flags fit 13 bits and pre-Start counts stay fixed",
+          all(min(row[72:]) >= 0 and row[77] <= 8191 and row[17] + row[18] + row[72] + row[73] == row[31]
               for row in valid) and len({row[78:] for row in valid}) <= 1, valid[:2])
     return rows
 
 
-def start_manual(hidden):
+def start_manual(hidden, expect_picture=True):
     # A click reaches QML on release. The vehicle touch queue also saw the
     # contact independently, but the CarPlay view did not receive a press.
     Car.touches.clear()
@@ -1864,7 +1919,7 @@ def start_manual(hidden):
           len(Car.fingers) == fingers and not Car.touches, (Car.fingers, Car.touches))
     check("capture starts at zero on click",
           now_is("testState", "testElapsed", "testHidden") == (2, 0, int(hidden)), props)
-    check_overlay("elapsed time at top left, optional FPS at top right", 88, 0 if hidden else 288)
+    if expect_picture: check_overlay("elapsed time at top left, optional FPS at top right", 88, 0 if hidden else 288)
     return started
 
 
@@ -1956,16 +2011,22 @@ def recording():
     Car.unplug(); advance(1600)
     check("saved under data", os.path.isfile(real(HOME + "data\\fps-1.bin")))
     samples = record_rows(-30)
-    check("captured pitch, slice height, buffers, minimum and spares",
-          any(row[32:37] == (768, 864, 6, 4, 2) for row in samples), samples[:1])
-    check("an already sufficient output pool stays unchanged",
-          all(row[48:51] == (6, 0, 0) for row in samples), samples[:1])
-    check("the full-resolution row and direct trials are preserved in later samples",
-          any(row[59] == row[62] == 16 and row[64] == row[67] == 0 and row[68:72] == (-1, -1, 1, 0)
-              for row in samples), samples[-1:])
-    check("wide direct frames, zero-cost mocked upload, no copies or unsupported CPU estimate",
-          any(row[37] == row[31] > 0 and row[38:41] == (0, -1, -1)
-              and row[45:48] == (0, 0, 0) for row in samples), samples[1:3])
+    if BUILD_DIRECT:
+        direct_rows(samples)
+        check("direct imports retain three spare buffers at every render rate",
+              all(r[32:37] == (768, 864, 6, 3, 3) and r[48:51] == (3, 6, 1)
+                  and r[73] > 0 and r[74] == 3 for r in samples), samples[:1])
+    else:
+        check("captured pitch, slice height, buffers, minimum and spares",
+              any(row[32:37] == (768, 864, 6, 4, 2) for row in samples), samples[:1])
+        check("an already sufficient output pool stays unchanged",
+              all(row[48:51] == (6, 0, 0) for row in samples), samples[:1])
+        check("the full-resolution row and direct trials are preserved in later samples",
+              any(row[59] == row[62] == 16 and row[64] == row[67] == 0 and row[68:72] == (-1, -1, 1, 0)
+                  for row in samples), samples[-1:])
+        check("wide direct frames, zero-cost mocked upload, no copies or unsupported CPU estimate",
+              any(row[37] == row[31] > 0 and row[38:41] == (0, -1, -1)
+                  and row[45:48] == (0, 0, 0) for row in samples), samples[1:3])
     check("a slow renderer produces long fresh-swap gaps without long input gaps",
           any(0 < row[41] < 100 < row[42] and row[43] == 0 < row[44] for row in samples), samples[:2])
     check("multiple QR pages", props["resultPages"] >= 2, props)
@@ -2026,21 +2087,26 @@ recordrecover13 = recordrecover14 = recordrecover
 
 def recordrecover16():
     # A full-size valid record and a newer, CRC-correct but impossible record.
-    # The first window mixes all four routes. Later windows alternate direct
-    # imports and idle periods, keeping both pre-Start counts frozen.
+    # CP16 mixes four routes at first. CP17 uses direct imports exclusively.
+    magic = b"CP16" if STORY == "recordrecover16" else b"CP17"
     block = bytearray(32 + 121 * 80 * 4)
-    struct.pack_into("<4s5I2i", block, 0, b"CP16", 4, 120, 0, 121, 2789, 55, 66)
+    struct.pack_into("<4s5I2i", block, 0, magic, 4, 120, 0, 121, 2789, 55, 66)
     for i in range(121):
         row = [-1] * 80
         row[0] = 990 if i < 120 else 1200
         row[1] = 60
-        row[17:20] = [3, 5, 9] if not i else [0, 0, 0]
+        mixed = magic == b"CP16" and not i
+        row[17:20] = [3, 5, 9] if mixed else [0, 0, 0]
         row[32:39] = [768, 864, 6, 3, 3, row[17], 0]
         row[48:51] = [3, 6, 1]
-        row[72:] = [10 if not i else 0, 12 if not i else 46 * (i % 2), 3, 0, 1, 63, 64, 13]
+        if magic == b"CP16":
+            row[72:] = [10 if mixed else 0, 12 if mixed else 46 * (i % 2), 3, 0, 1, 63, 64, 13]
+        else:
+            row[51:55] = [0, 0, 0, 0]
+            row[72:] = [0, 30 if not i else 46 * (i % 2), 3, 0, 1, 4096 | 3840 | 63, 0, 13]
         row[31] = row[17] + row[18] + row[72] + row[73]
         row[6] = round(row[31] * 1000 / row[0])
-        if not i:
+        if mixed:
             row[9], row[13], row[16], row[40], row[47] = 18, 8, 2, 8, 18
         struct.pack_into("<80i", block, 32 + i * 320, *row)
     put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
@@ -2049,10 +2115,39 @@ def recordrecover16():
     struct.pack_into("<I", block, 32 + 120 * 320 + 79 * 4, 14)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check("restore all 121 CP16 rows and reject a changed pre-Start snapshot",
+    check(f"restore all 121 {magic.decode()} rows and reject a changed pre-Start snapshot",
           now_is("resultSamples", "resultMs", "resultAvg10", "resultPartial", "resultP99") ==
           (121, 120000, 233, 0, 66), props)
     export_qr()
+    if magic == b"CP16":
+        digest = hashlib.sha256()
+        for page in range(1, props["resultPages"] + 1):
+            with open(os.path.join(UNIT, "pages", "%02d.png" % page), "rb") as f:
+                digest.update(f.read())
+        check("all CP16 pages match the original release",
+              digest.hexdigest() == "eb95c9e2c25b93bb52f9c8099cf9af8627869cc6f3bc869d8cb697ac83a7e443",
+              digest.hexdigest())
+
+
+recordrecover17 = recordrecover16
+
+
+def recordflags16():
+    # Same slot size, different highest valid flag bits. Both CRCs are valid.
+    magic, limit = (b"CP16", 255) if STORY == "recordflags16" else (b"CP17", 8191)
+    block = bytearray(32 + 121 * 80 * 4)
+    for seq in (1, 2):
+        struct.pack_into("<4s5I2i", block, 0, magic, seq, 60, 0, 1, 0, -1, -1)
+        struct.pack_into("<I", block, 32, 999 + seq)
+        struct.pack_into("<2i", block, 32 + 68 * 4, -1, -1)
+        struct.pack_into("<I", block, 32 + 77 * 4, limit + seq - 1)
+        put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
+    start(); place(4); advance(1000)
+    check(f"{magic.decode()} accepts flag mask {limit} and rejects {limit + 1}",
+          now_is("resultSamples", "resultMs") == (1, 1000), props)
+
+
+recordflags17 = recordflags16
 
 
 def recorderror():
@@ -2087,7 +2182,11 @@ def small():
     Car.unplug(); advance(1500)
     check("the iPhone is pulled out: now the size is set", now_is("car", "size", "live") == (1, 2, 0) and picture_size() == Car.OURS and Decoder.freed == 1 and Car.says == [3], (props, Car.says))
     Car.connect(); check("and comes back with the full size, shown at once", until(lambda: props["pictureHeight"] == 856, 6000) and drawn["at"] == place_of(10, 56, 748, 856), props)
-    advance(200); check_textures(856)
+    advance(200)
+    if BUILD_DIRECT:
+        check("reconnect switches the stock image to imported decoder buffers",
+              Share.fresh and all(d for _, d in Share.fresh))
+    else: check_textures(856)
     check_strip("reconnection at 748x856", HAS_FPS)
     check_fps("reconnection starts with a fresh sample window", -1)
 

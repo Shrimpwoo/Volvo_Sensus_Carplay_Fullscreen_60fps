@@ -67,6 +67,7 @@ void screen_lifecycle(int available);
 void screen_release(void);                            /* sceneGraphInvalidated, render thread */
 void screen_end(void);                                /* GUI teardown, never assumes a current context */
 int screen_cleanup_requested(void);
+int screen_direct_status(void);                       /* -1 waiting, 0 ready/other size, >0 stopped reason */
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 int screen_requested(void);                            /* GUI thread, false if a recent draw is pending */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */

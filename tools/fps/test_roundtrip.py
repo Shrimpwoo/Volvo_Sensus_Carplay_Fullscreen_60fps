@@ -45,6 +45,59 @@ SNAPSHOT = [3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176, 0, 0, 16, 161, 2
 
 
 class Protocol(unittest.TestCase):
+    def test_cp17_direct_sync_and_failures(self):
+        # 30 complete 1000 ms windows with five swaps each, no CPU copies.
+        # A successful offscreen probe and 13 swaps before Start do not count.
+        head = struct.pack("<4s4BIhhI", b"CP17", 1, 0, 30, 30, 149, 200, 200, 1)
+        base = struct.pack("<I", 0x80000041) + bytes.fromhex("d0 0f 0a 0a")
+        trial = bytes.fromhex("00 00 00 00 30 01 01")
+        egl = bytes.fromhex("be 0a 06 0a 02 fe 42 1a")
+        pages = Pages()
+        pages.add(one_page(head + base + trial + egl + bytes(29 * 10)))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP17"]), MAX_BYTES["CP17"]), ("0.1.17", 80, 30391))
+        self.assertEqual([rows[-1][k] for k in EGL_FIELDS], [0, 5, 3, 5, 1, 4287, 0, 13])
+        html = render(meta, rows)
+        self.assertIn("EGL_DIRECT 150장 / 전체 150장 (100.0%)", html)
+        self.assertIn("제로 카피 검증 · 통과", html)
+        self.assertIn("최근 문제 · 펜스 미지원 · glFinish 동기화 선택", html)
+        self.assertIn("EGL_KHR_fence_sync 확장 미확인", html)
+        self.assertIn("eglCreateSyncKHR 미확인", html)
+        cleared = dict(rows[-1], egl_flags=4099, egl_state=0, egl_pool=0, egl_reason=0)
+        html = render(dict(meta, partial=True), [*rows[:-1], cleared])
+        self.assertIn("EGL_DIRECT 150장 / 전체 150장 (100.0%)", html)
+        self.assertIn("최근 문제 · 펜스 미지원 · glFinish 동기화 선택", html)
+        self.assertIn("마지막 상태 · EGL_DIRECT 선택", html)
+        for change, expected in (
+                (dict(egl_state=4), "직접 참조 중단 기록"),
+                (dict(egl_flags=4287 | 64), "직접 참조 중단 기록"),
+                (dict(egl_direct=4, egl_shared=1), "EGL_DIRECT 149장 / 전체 150장 (99.3%)"),
+                (dict(egl_direct=0, direct=5), "기존 GL 경로 사용"),
+                (dict(egl_direct=0, packed=5), "기존 GL 경로 사용"),
+                (dict(egl_flags=191), "전용 설정 미확인"),
+                (dict(aborted=1), "CPU 복사 작업 기록"),
+                (dict(all_copies=1), "CPU 복사 작업 기록"),
+                (dict(all_copies=-1), "CPU 복사 계측 누락")):
+            with self.subTest(change=change):
+                html = render(meta, [dict(rows[0], **change), *rows[1:]])
+                self.assertNotIn("제로 카피 검증 · 통과", html)
+                self.assertIn(expected, html)
+        html = render(meta, [dict(r, swaps=0, egl_direct=0, fps=0) for r in rows])
+        self.assertIn("판정 보류 · 새 영상 교환 없음", html)
+        self.assertIn("판정 보류", render(dict(meta, partial=True), rows))
+        self.assertIn("판정 보류", render(meta, [dict(rows[0], fps=-1, span_ms=3000), *rows[1:]]))
+
+    def test_cp17_flag_range(self):
+        data = HEAD14.replace(b"CP14", b"CP17") + BASE + EXTRA + TRIAL
+        pages = Pages()
+        pages.add(one_page(data + bytes.fromhex("20 fe 7f")))
+        self.assertEqual(pages.unpack()[1][0]["egl_flags"], 8191)
+        for tail in ("20 80 80 01", "20 01", "01 02", "02 02", "04 0a", "08 1e", "10 0c"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(data + bytes.fromhex(tail)))
+                pages.unpack()
+
     def test_cp16_mixed_egl_and_snapshot(self):
         head = struct.pack("<4s4BIhhI", b"CP16", 1, 1, 60, 2, 19, 34, 50, 1)
         # 10 fresh swaps per window. 5 GL + 2 shared + 3 direct. All eight
@@ -310,10 +363,15 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.16")
-        if meta["version"] in ("0.1.13", "0.1.14", "0.1.16"):
-            self.assertTrue(any([r[k] for k in EXTRA_FIELDS[:5]] == [768, 864, 6, 4, 2] for r in rows))
-            self.assertTrue(any(r["wide_direct"] == r["direct"] == r["swaps"] > 0 for r in rows))
+            self.assertEqual(meta["version"], "0.1.17")
+        if meta["version"] in ("0.1.13", "0.1.14", "0.1.16", "0.1.17"):
+            direct_only = any(r.get("egl_flags", 0) & 4096 for r in rows)
+            layout = [768, 864, 6, 3, 3] if direct_only else [768, 864, 6, 4, 2]
+            self.assertTrue(any([r[k] for k in EXTRA_FIELDS[:5]] == layout for r in rows))
+            if direct_only:
+                self.assertIn("제로 카피 검증 · 통과", render(meta, rows))
+            else:
+                self.assertTrue(any(r["wide_direct"] == r["direct"] == r["swaps"] > 0 for r in rows))
             self.assertTrue(any(r["in_long"] == 0 < r["swap_long"] and
                                 0 < r["max_in_ms"] < 100 < r["max_swap_ms"] for r in rows))
 
@@ -361,6 +419,19 @@ class RoundTrip(unittest.TestCase):
         html = render(meta, rows)
         self.assertIn("EGL_SHARED 10장 · EGL_DIRECT 2,772장", html)
         self.assertIn("측정 시작 전 공유 64장 · 직접 참조 13장", html)
+
+    def test_cp17_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover17").is_dir():
+            self.skipTest("Earlier build has no CP17 backup scenario")
+        meta, rows = self.check_record("recordrecover17")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.17", 120000, 121))
+        self.assertTrue(all(r["egl_flags"] == 7999 for r in rows))
+        html = render(meta, rows)
+        self.assertIn("제로 카피 검증 · 통과", html)
+        self.assertIn("EGL_DIRECT 2,790장 / 전체 2,790장 (100.0%)", html)
+        self.assertIn("측정 시작 전 공유 0장 · 직접 참조 13장", html)
+        for feature in ("EGL_KHR_fence_sync 확장", "eglCreateSyncKHR", "eglClientWaitSyncKHR", "eglDestroySyncKHR"):
+            self.assertIn(feature + " 확인", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

@@ -1,6 +1,5 @@
-/* The first native frame prepares EGL. The first presented shared image
- * unlocks direct import in the SAME decoder when it already has headroom.
- * Never rank these paths using elapsed time, motion or input rate. */
+/* Direct builds use the private synthetic pattern only for validation.
+ * The first real 748x856 image must itself be a checked decoder loan. */
 #if S90_SHARED
 enum { PREPARED_TRY = 4, SHARED_READY = 8, IMPORT_TRY = 16, IMPORT_OK = 32,
        FELL_BACK = 64, SYNC_ONLY = 128 };
@@ -32,21 +31,10 @@ static void publish_route(void)
 
 static void sample_route(void)
 {
-  if (pick.denied || pending.stream != pick.stream || !pending.native) return;
+  if (pick.denied || pending.stream != pick.stream) return;
   if (pending.route == EGL_SHARED && !pick.accepted) {
     pick.accepted = 1;
     egl_result(EGL_SHARED,1);
-#if S90_DIRECT
-    if (!egl_sync_only()) {
-      u32 info[6]; video_options(info);
-      if (egl_can_direct() && info[2] && info[1] >= info[2]+3)
-        choose_route(EGL_DIRECT,E_OK);
-      else if (!egl_can_direct()) {
-        pick.reason = E_BLOCKED;
-        pick.flags |= FELL_BACK;
-      }
-    }
-#endif
     publish_route();
   } else if (pending.route == EGL_DIRECT && !pick.direct_ok) {
     pick.direct_ok = 1;
@@ -61,46 +49,71 @@ static void start_route(u32 stream)
   pick.stream = stream;
 }
 
-static int select_image(video_frame *f, int native)
+static int select_image(video_frame *f, int eligible, int height)
 {
   if (pick.denied) return 0;
-  if (!native || !lifecycle || !owner || needs_close()) {
-    pick.reason = !native ? E_GEOMETRY : E_CONTEXT;
-    if (pick.route) choose_route(0,pick.reason);
+  if (!eligible || !lifecycle || !owner || needs_close()) {
+    pick.reason = !eligible ? E_GEOMETRY : E_CONTEXT;
+    if (S90_DIRECT || pick.route) choose_route(0,pick.reason);
     return 0;
   }
-  if (!f->fresh) return pick.presented >= EGL_SHARED ? egl_repaint() : 0;
+#if S90_DIRECT
+  if (f->fresh && (!f->direct || !f->token)) {
+    if (f->path == BAD_LAYOUT) { choose_route(0,E_SOURCE); return 0; }
+    pick.reason = f->path == LOAN_BUSY ? E_BIND : E_SOURCE;
+    /* A short output or a busy decoder sends a pointer-free notification.
+     * Redraw the current loan if available, without counting a new picture. */
+    f->fresh = 0;
+  }
+#endif
+  if (!f->fresh) {
+    if (pick.presented < EGL_SHARED) return 0;
+    int route = egl_repaint(height);
+    if (!route && S90_DIRECT) {
+      choose_route(0,E_BIND);
+      __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+    }
+    return route;
+  }
   if (!pick.route) {
     pick.flags |= PREPARED_TRY;
-    if (!egl_prepare()) choose_route(0,egl_issue());
-    else {
-      pick.flags |= SHARED_READY | (egl_sync_only() ? SYNC_ONLY : 0);
-      pick.reason = egl_issue();
-      choose_route(EGL_SHARED,E_OK);
+    int ready = egl_prepare();
+    pick.flags |= egl_sync_flags();
+    if (!ready) {
+      choose_route(0,egl_issue());
+      if (egl_pending()) __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+      return 0;
     }
-    return 0;  /* current frame was already prepared for ordinary GL */
+    pick.flags |= SHARED_READY | (egl_sync_only() ? SYNC_ONLY : 0);
+    pick.reason = egl_issue();
+#if S90_DIRECT
+    egl_result(EGL_SHARED,1); /* offscreen probe only, no shared swap */
+    u32 info[6]; video_options(info);
+    if (!egl_can_direct() || !info[2] || info[1] < info[2]+3) {
+      choose_route(0,egl_can_direct() ? E_SOURCE : E_BLOCKED);
+      __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
+      return 0;
+    }
+    choose_route(EGL_DIRECT,E_OK);
+#else
+    choose_route(EGL_SHARED,E_OK);
+    return 0;
+#endif
   }
   if (f->route < EGL_SHARED) return 0;
-  int attempt = pick.route == EGL_DIRECT && f->route == EGL_DIRECT;
-  if (attempt) pick.flags |= IMPORT_TRY;
-  int route = egl_bind(f,attempt);
+  if (S90_DIRECT) pick.flags |= IMPORT_TRY;
+  int route = egl_bind(f,height);
   if (route == EGL_BUSY) {
-    /* Keep all fences intact and retry EGL on the next fresh image. */
-    pick.reason = E_BIND;
-    pick.flags |= FELL_BACK;
+    pick.reason = egl_issue();
+    if (!S90_DIRECT) pick.flags |= FELL_BACK;
     return 0;
   }
   if (route <= 0) {
-    choose_route(0,route < 0 ? E_IMPORT : E_BIND);
+    choose_route(0,egl_issue());
     __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
   } else if (route == EGL_DIRECT) {
     pick.flags |= IMPORT_OK;
-  } else if (pick.route == EGL_DIRECT) {
-    /* Uninformative content can be shown shared while waiting for a sample.
-     * No decoder allocation is referenced directly without a valid extent. */
-    if (!egl_can_direct())
-      choose_route(EGL_SHARED,egl_issue() == E_JOURNAL ? E_JOURNAL : E_IMPORT);
-    else pick.reason = E_SOURCE;
+    pick.reason = egl_sync_only() ? E_EXTENSION : E_OK;
   }
   return route;
 }

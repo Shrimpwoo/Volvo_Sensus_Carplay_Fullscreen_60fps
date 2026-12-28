@@ -918,7 +918,8 @@ static DWORD fingers(void *unused)
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
     int n = 0, i, from = -1;
-    if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE)) {
+    if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE) ||
+        (S90_DIRECT && carplay_live == LIVE_YES && full == PLACE_FULL && screen_direct_status())) {
       mode = PLACE_NONE; done = presses; waits = 0; continue;  /* discard contacts under an overlay, even if the layout stayed full */
     }
     if (full != mode) { mode = full; done = presses; waits = 0; before = now | 1; }      /* what was touched in the other place is not for this one */

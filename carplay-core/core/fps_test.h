@@ -6,7 +6,8 @@ extern "C" {
 
 enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
 /* CP16 appends shared and direct swap counts, state, reason, pool, flags,
- * and the two pre-Start swap counts in that order. */
+ * and the two pre-Start swap counts. CP17 keeps this layout and extends
+ * the flags at index 77 from eight to thirteen bits. */
 enum { FPS_FIELDS = 80 };
 enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {

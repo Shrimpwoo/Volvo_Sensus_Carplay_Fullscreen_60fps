@@ -1,4 +1,4 @@
-"""CP12, CP13, CP14 and CP16 v1 fields, in the order written by fps_test.c."""
+"""CarPlay v1 diagnostic fields, in the order written by fps_test.c."""
 BASE_FIELDS = (
     "span_ms in dec buf ui gl fps queue wait upload submit swap age copy y uv "
     "pairs direct packed reason skip replaced beatmax cpu wall samples stalls timer "
@@ -20,8 +20,8 @@ EGL_FIELDS = (
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
 CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
 FIELDS = CP14_FIELDS + EGL_FIELDS
-FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS, "CP16": FIELDS}
-VERSIONS = {"CP12": "0.1.12", "CP13": "0.1.13", "CP14": "0.1.14", "CP16": "0.1.16"}
+FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS, "CP16": FIELDS, "CP17": FIELDS}
+VERSIONS = {"CP12": "0.1.12", "CP13": "0.1.13", "CP14": "0.1.14", "CP16": "0.1.16", "CP17": "0.1.17"}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (
     "기록된 문제 없음", "화면 크기 또는 배치", "화면 수명 주기 또는 컨텍스트",
@@ -39,6 +39,17 @@ EGL_FLAGS = (
     "공유 기능 빌드", "직접 참조 기능 빌드", "준비 시도", "공유 준비 완료",
     "직접 바인딩 시도", "직접 바인딩 확인", "대체 경로 전환", "공유 표면 동기 완료",
 )
+CP17_FLAGS = (
+    "공유 표면 검사 기능 빌드", "직접 참조 기능 빌드", "준비 시도", "화면 밖 이미지 검사 성공",
+    "직접 바인딩 시도", "직접 바인딩 확인", "경로 중단 또는 전환", "직접 참조 동기화 방식 선택(glFinish)",
+    "EGL_KHR_fence_sync 확장", "eglCreateSyncKHR", "eglClientWaitSyncKHR", "eglDestroySyncKHR",
+    "전체화면 EGL_DIRECT 전용",
+)
+CP17_STATES = (*EGL_STATES[:4], "직접 참조 실패·중단")
+CP17_REASONS = (*EGL_REASONS[:5], "필수 확장 또는 펜스 기능 미지원", *EGL_REASONS[6:])
+DIRECT_ONLY = 4096
+SYNC_FINISH = 128
+ROUTE_STOP = 64
 REASONS = ("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND")
 BUFFER_RESULTS = ("기본값 유지", "요청 수락", "개수 조정", "요청 거절", "설정 실패 후 기본값 복귀", "정체 후 기본값 복귀")
 ROUNDS = ("시작 전", "초기 시험", "화면 움직임 감지 후 재시험")

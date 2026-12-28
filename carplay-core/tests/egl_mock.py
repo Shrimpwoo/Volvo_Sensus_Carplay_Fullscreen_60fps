@@ -1,6 +1,11 @@
 """EGL/GraphicsLib stand-ins for the same ARM binary. Executed by test_unit.py.
 Adapted from tests/test_unit.py of nis057489/Sensus-CarPlay-Core@460f10a (GPL-2.0).
 The real shader still has to pass the app's on-device pixel test."""
+SYNC_FUNCTIONS = ("eglCreateSyncKHR", "eglClientWaitSyncKHR", "eglDestroySyncKHR")
+NO_SYNC_EXT = ("egl_shared_nosync", "route_nosync", "route_finish60", "egl_direct_finish_error")
+FINISH_ROUTES = NO_SYNC_EXT + ("route_partial_sync",)
+
+
 class Share:
     AT, STEP, SIZE = 0x94000000, 0x200000, 0x800000
     pieces, images, textures, pending, high, uniform = {}, {}, {}, {}, {}, {}
@@ -12,6 +17,11 @@ class Share:
     extension = 0
     order = ""
     attempted = 0
+    exports = set()
+    imports = 0
+    finish_errors = 0
+    visible = 0
+    last_row = None
 
     @classmethod
     def make(cls):
@@ -40,10 +50,16 @@ class Share:
             else: assert attributes
         else:
             assert attributes, "a live OMX image must never be imported without PRESERVED"
-            if STORY == "egl_direct_preserve": return 0
+            if STORY in FINISH_ROUTES:
+                assert sum(a < cls.AT for a in cls.images.values()) <= 1, "stale loan after glFinish"
+            if STORY in ("egl_direct_preserve", "route_bad_import"): return 0
             owner = next(b for b, a in Decoder.client.items() if a == at)
             assert h == 1296 and owner in Decoder.buffers[1]
-            assert h * 768 <= min(u32(owner + 0x10), u32(owner + 12))
+            # OMX can omit the last four rows of alignment padding from
+            # nFilledLen. The allocation still has to cover the entire pixmap.
+            assert h * 768 <= u32(owner + 12) - u32(owner + 0x14)
+            assert 768 * (864 + 428) <= u32(owner + 0x10)
+            cls.imports += 1
             cls.dirty.add(at)
         assert at not in cls.images.values(), "same buffer imported twice before release"
         cls.serial += 1
@@ -122,15 +138,19 @@ class Share:
         if cls.frame:
             assert (arg(2), drawn["last"]) == (4, (0, 0, 748, 16))
             return
-        assert drawn["last"][2:] == (748, 856) and cls.uniform[1] == (1., 1.)
+        width, height = drawn["last"][2:]
+        assert width == 748 and (height == 856 or BUILD_DIRECT and height == 576)
+        assert cls.uniform[1][0] == 1. and abs(cls.uniform[1][1] - height / 856) < 1e-6
         assert cls.uniform[2] == (748., 856.) and cls.uniform[3] == (cls.high[a] * 2 // 3, cls.high[a])
         assert arg(0) == 5 and arg(1) == 0 and arg(2) in (4, 6, 12)
         drawn["vertices"] = struct.unpack("<%df" % (2 * arg(2)), uc.mem_read(drawn["vertex_ptr"], 8 * arg(2)))
         direct = a < cls.AT
         if direct: assert a in Decoder.client.values()
-        if STORY in ("egl_shared_nosync", "route_nosync"):
-            assert not direct, "synchronous mode must not lend live decoder buffers"
-            cls.busy[a] = NEVER
+        assert direct == BUILD_DIRECT, "a visible frame used the wrong EGL route"
+        cls.visible += 1
+        # No swap or HUD repaint authorizes recycle. Each draw needs a new
+        # fence or a successful glFinish, including when fence creation fails.
+        cls.busy[a] = NEVER
         if a in cls.dirty:
             cls.dirty.remove(a)
             cls.seen.append(a)
@@ -139,6 +159,7 @@ class Share:
             y = bytes(uc.mem_read(a + 3 * 768, 748))
             uv = bytes(uc.mem_read(a + (cls.high[a] * 2 // 3 + 3) * 768, 748))
             assert y == uv
+            cls.last_row = y
             if STORY == "egl_direct_flat": assert y == bytes([y[0]]) * 748
             else: assert y == bytes((7 * i + y[0]) % 251 for i in range(748))
         if STORY == "egl_shared_slow": now += 25
@@ -170,13 +191,14 @@ class Share:
         elif n == "eglQueryString":
             if not cls.extension:
                 value = b"" if STORY == "route_missing" else b"EGL_KHR_image_base EGL_KHR_image_pixmap"
-                if STORY not in ("egl_shared_nosync", "route_nosync"): value += b" EGL_KHR_fence_sync"
+                if STORY not in NO_SYNC_EXT: value += b" EGL_KHR_fence_sync"
                 cls.extension = alloc(len(value) + 1)
                 uc.mem_write(cls.extension, value + b"\0")
             return cls.extension
         elif n == "eglGetProcAddress":
             name = cstr(arg(0))
             if name == "eglCreateImageKHR" and STORY == "egl_shared_missing": return 0
+            if name in SYNC_FUNCTIONS and STORY in ("route_nosync", "route_finish60", "route_export_sync", "route_partial_sync"): return 0
             return stub(name)
         elif n == "eglCreateImageKHR": return cls.import_image()
         elif n == "eglDestroyImageKHR":
@@ -185,10 +207,12 @@ class Share:
             assert a not in cls.textures.values(), "texture was not detached first"
             return 1
         elif n == "eglCreateSyncKHR":
-            assert STORY not in ("egl_shared_nosync", "route_nosync")
+            assert STORY not in FINISH_ROUTES
             assert arg(1) == 0x30F9 and not arg(2) and cls.last
+            if STORY == "egl_direct_fence_error" and len(cls.fresh) >= 12: return 0
             cls.serial += 1
-            due = now + (40 if STORY in ("egl_direct_fence", "egl_shared_fence") else 0)
+            delay = 150 if STORY == "egl_direct_busy" else 40 if STORY in ("egl_direct_fence", "egl_shared_fence") else 0
+            due = now + delay
             cls.pending[cls.serial] = (cls.last, due)
             cls.busy[cls.last] = due
             return cls.serial
@@ -203,6 +227,10 @@ class Share:
             return 1
         elif n == "glFinish":
             cls.finishes += 1
+            if STORY == "egl_direct_finish_error" and cls.finishes == 12:
+                cls.finish_errors += 1
+                Textures.error = 0x0502
+                return 0  # still in use until completion is actually verified
             cls.busy.clear()
         elif n == "glGetVertexAttribiv":
             w32(arg(2), {0x8623: 2, 0x8625: 0x1406}.get(arg(1), 0))
@@ -243,6 +271,7 @@ class Share:
             if arg(6) == 0x1908:
                 assert n == "glTexImage2D" and not arg(8) and (arg(3), arg(4)) == (748, 16)
             else:
+                assert not BUILD_DIRECT or Decoder.ports[1][15] != 864, "full video fell back to a GL plane upload"
                 cls.uploads += 1
                 now += 4
                 return None

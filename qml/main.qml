@@ -26,6 +26,7 @@ Item {
     property int live: 0                          // 0: no, 1: the iPhone is asked, 2: its picture is there, below 0: why it ended
     property int pictureWidth: 0                  // dimensions of the iPhone's picture while it is on the screen
     property int pictureHeight: 0
+    property int directStatus: 0               // -1 waiting, >0 rejected with CP17 reason
     property int videoFps: -2                    // -2: no swap signal, -1: waiting for the first sample
     property int inputFps: -1
     property int decodeFps: -1
@@ -138,7 +139,7 @@ Item {
         property bool covered: plane.full && plane.showing && x === 10 && y === 56
                                && width === 748 && height === 856
                                && plane.pictureWidth === width && plane.pictureHeight === height
-        color: covered ? "transparent" : T.surface
+        color: covered && !plane.directStatus ? "transparent" : T.surface
         property int freeHeight: height + y - plane.freeY
         property int keyHeight: freeHeight < 375 ? 60 : 84
 
@@ -420,6 +421,16 @@ Item {
             color: T.text2; font.pixelSize: 24; wrapMode: Text.WordWrap
             text: "Unplug the iPhone, tap Restore Full Screen and wait for confirmation before reconnecting."
         }
+        Text {
+            objectName: "directNotice"
+            visible: plane.showing && plane.directStatus !== 0 && plane.pictureHeight === 856
+            anchors.centerIn: parent
+            width: parent.width - 80
+            color: T.text; font.pixelSize: 26; wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+            text: plane.directStatus < 0 ? "Waiting for EGL_DIRECT"
+                 : "EGL_DIRECT stopped (" + plane.directStatus + ")\nUnplug the iPhone to return to the app."
+        }
         // Core leaves the opaque badges uncovered. Their digits pass taps through.
         property bool manualTest: covered && plane.videoFps >= -1 && plane.testDuration === 60
         property bool waitingForStart: manualTest && plane.testState === 1
@@ -499,7 +510,7 @@ Item {
                 }
             }
         }
-        MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }
+        MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full && !plane.directStatus) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }
         // Above the phone's touch area. A rejected Start leaves the control available.
         Rectangle {
             objectName: "testStart"

@@ -3,7 +3,11 @@ SHARED_CASES = tuple("egl_shared_" + s for s in (
     "ok order missing bad update slow partial align pitch target shader fbo nosync fence short crash twice cache "
     "blocked noctx context noquery unmapped tiny readonly retry"
 ).split())
-DIRECT_CASES = tuple("egl_direct_" + s for s in "ok bad fence flat short reject clamp crash context preserve old".split())
+DIRECT_CASES = tuple("egl_direct_" + s for s in (
+    "ok bad fence flat short alloc_short visible reject clamp crash context preserve old busy fence_error finish_error"
+).split())
+PROBE_OK = tuple("egl_shared_" + s for s in "ok order cache slow fence context nosync retry".split())
+DIRECT_OK = tuple("egl_direct_" + s for s in "ok fence visible context old busy fence_error finish_error".split())
 EGL_CASES = SHARED_CASES + DIRECT_CASES
 STORIES.extend(EGL_CASES if BUILD_DIRECT else SHARED_CASES if BUILD_SHARED else ("egl_shared_ok",))
 WIDE += EGL_CASES
@@ -24,8 +28,14 @@ def egl_disconnect():
     check("all GPU and decoder leases returned",
           not (Share.failed or Share.pending or Share.images or Share.pieces or Share.textures
                or Decoder.client or any(Decoder.buffers.values())))
-    if STORY in ("egl_shared_nosync", "route_nosync"):
-        check("each synchronous draw waits for completion", Share.finishes >= len(Share.fresh) > 0)
+    if BUILD_DIRECT:
+        check("no full-frame staging, GL planes or displayed app surfaces, including startup",
+              not (Share.copies or Share.uploads or Textures.bulk_copies or Textures.fresh)
+              and all(d for _, d in Share.fresh))
+    if STORY in FINISH_ROUTES:
+        check("every synchronous draw and repaint completes", Share.finishes >= Share.visible > 0)
+    elif STORY == "egl_direct_fence_error":
+        check("failed fence creation forces verified completion before release", Share.finishes > 0)
     else:
         check("no glFinish on normal playback or GPU delay", Share.finishes == 0)
 
@@ -55,11 +65,9 @@ def egl_session():
         "egl_direct_old": ("share-bad", "direct-bad"),
     }.get(STORY, ()):
         put(egl_mark(name))
-    if STORY in SHARED_CASES and STORY != "egl_shared_nosync" and BUILD_DIRECT:
-        put(egl_mark("direct-bad16"))  # Exercise the shared fallback even in the release build.
     if STORY == "egl_shared_noctx": Share.context = 0
     connected()
-    live()
+    live(expect_picture=not BUILD_DIRECT or STORY in PROBE_OK + DIRECT_OK)
     advance(2400)
     actual = {"egl_direct_reject": 3, "egl_direct_clamp": 5}.get(STORY, POOL_TARGET)
     check("first decoder requests spare buffers before any rendering",
@@ -68,34 +76,40 @@ def egl_session():
     if not BUILD_SHARED:
         check("all EGL switches off despite a capable GL mock", not Share.attempted and not Share.reads
               and not Share.fresh and Share.uploads > 100)
-    elif STORY in DIRECT_CASES:
-        check("shared image presented before first direct loan",
-              Share.attempted == 4 and Share.fresh and not Share.fresh[0][1] and egl_marked("share-good"))
+    elif BUILD_DIRECT and STORY in PROBE_OK + DIRECT_OK:
+        expected_reads = 7 if STORY == "egl_shared_order" else 6
+        check("offscreen verification and live import precede all visible frames",
+              Share.attempted == 4 and Share.reads == expected_reads and Share.fresh and Share.fresh[0][1]
+              and egl_marked("share-good") and egl_marked("direct-good"), (Share.reads, Share.fresh[:5]))
+        if STORY == "egl_shared_retry": check("only empty app surfaces retry without PRESERVED", Share.retries == 4)
         direct = sum(d for _, d in Share.fresh)
-        if STORY in ("egl_direct_ok", "egl_direct_context", "egl_direct_old"):
-            check("first decoder verifies a live image then uses direct without an A/B trial",
-                  Share.reads == 6 and direct > 60 and any(d for _, d in Share.fresh[:5])
-                  and egl_marked("direct-good"), (Share.reads, direct, Share.fresh[:5]))
-            before, copies, uploads = len(Share.fresh), Share.copies, Share.uploads
-            advance(400)
-            check("steady EGL_DIRECT has no CPU frame copies, Y/UV uploads or readback",
-                  len(Share.fresh) > before + 12 and all(d for _, d in Share.fresh[before:])
-                  and (Share.copies, Share.uploads, Share.reads) == (copies, uploads, 6))
-            if STORY == "egl_direct_context": egl_context_lost()
-        elif STORY == "egl_direct_fence":
-            check("delayed GPU fences protect borrowed decoder buffers",
-                  direct > 0 and Share.timeouts and not Share.failed, (direct, Share.timeouts))
+        if STORY in ("egl_direct_fence_error", "egl_direct_finish_error"):
+            check("failed GPU completion stops presentation and quarantines the loan",
+                  0 < direct <= 12 and "pool quarantined" in the_log()
+                  and Share.finish_errors == int(STORY == "egl_direct_finish_error"), direct)
+        elif STORY in ("egl_direct_fence", "egl_direct_busy", "egl_shared_fence"):
+            check("delayed GPU fences protect live buffers while playback progresses",
+                  direct > 12 and Share.timeouts and not Share.failed, (direct, Share.timeouts))
+            if STORY == "egl_direct_busy":
+                check("busy loan slots skip incoming frames and resume after signalling",
+                      direct < Decoder.made and Share.fresh[-1][0] - Share.fresh[0][0] > 1500, (direct, Decoder.made))
         else:
-            check("invalid or ineligible direct uses verified shared fallback",
-                  not direct and len(Share.fresh) > 60)
-            if STORY == "egl_direct_flat": check("blank content cannot prove import", Share.reads == 5)
-            if STORY in ("egl_direct_bad", "egl_direct_preserve"):
-                check("failed live image import retires direct only",
-                      Share.reads == (6 if STORY == "egl_direct_bad" else 5)
-                      and egl_marked("direct-bad16") and egl_marked("share-good"))
-            if STORY == "egl_direct_crash": check("previous direct crash isolated", egl_marked("direct-twice"))
-    elif STORY in ("egl_shared_ok", "egl_shared_order", "egl_shared_cache", "egl_shared_slow",
-                   "egl_shared_fence", "egl_shared_context", "egl_shared_nosync", "egl_shared_retry"):
+            before = len(Share.fresh)
+            advance(400)
+            check("steady direct playback has no extra readback or transfer",
+                  direct > 40 and len(Share.fresh) > before + 8 and Share.reads == expected_reads)
+            if STORY in ("egl_direct_context", "egl_shared_context"): egl_context_lost()
+    elif STORY in DIRECT_CASES:
+        check("ineligible direct frames never reach the display", not Share.visible and not Share.fresh)
+        if STORY != "egl_direct_bad":
+            check("no ineligible image was imported", not Share.imports)
+        if STORY == "egl_direct_flat": check("blank content cannot prove import", Share.reads == 5)
+        if STORY in ("egl_direct_bad", "egl_direct_preserve"):
+            check("failed live import retires direct until a valid retry",
+                  Share.reads == (6 if STORY == "egl_direct_bad" else 5)
+                  and egl_marked("direct-bad16") and egl_marked("share-good"))
+        if STORY == "egl_direct_crash": check("previous direct crash isolated", egl_marked("direct-twice"))
+    elif STORY in PROBE_OK:
         check("all four app surfaces and changed first image verified before visible drawing",
               Share.attempted == 4 and Share.reads == (6 if STORY == "egl_shared_order" else 5)
               and Share.order == ("rgba" if STORY == "egl_shared_order" else "bgra"))
@@ -108,8 +122,8 @@ def egl_session():
               Share.copies - copies == len(Share.fresh) - before > 6 and Share.uploads == uploads)
         if STORY == "egl_shared_context": egl_context_lost()
     else:
-        check("rejected surfaces never reach the screen; legacy continues",
-              not Share.fresh and Share.uploads > 100)
+        check("rejected surfaces stay invisible and only the legacy build can upload",
+              not Share.fresh and not Share.visible and (Share.uploads == 0 if BUILD_DIRECT else Share.uploads > 100))
         if STORY in ("egl_shared_missing", "egl_shared_noctx", "egl_shared_noquery", "egl_shared_blocked",
                      "egl_shared_crash", "egl_shared_twice"):
             check("unsupported or blocked before allocating a surface", not Share.attempted)
@@ -136,8 +150,7 @@ def egl_session():
     if STORY == "egl_direct_ok":
         check("fresh image check on each decoder", Share.reads == 12 and direct > 60, (Share.reads, direct))
     else:
-        check("invalid or ineligible direct uses verified shared fallback",
-              not direct and len(Share.fresh) - first > 60)
+        check("failure remains closed across a new decoder", not direct and not Share.fresh)
         if STORY == "egl_direct_bad": check("direct stays blocked on reconnect", Share.reads == 11)
     egl_disconnect()
 

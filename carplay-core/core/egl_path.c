@@ -7,9 +7,9 @@
  * kernel memory mapping, or physical address is used here.
  *
  * The render thread is the single owner of all GL objects. A submitted loan
- * survives until a fence reports GPU completion AND its texture and image
- * have been detached. A timeout never completes a loan. Two extra references
- * protect the currently displayed picture and its predecessor on repaints.
+ * survives until a fence or glFinish confirms completion AND texture and image
+ * have been detached. A timeout never completes a loan. Repaints use the
+ * current picture, and the asynchronous path also holds its predecessor.
  */
 #include "egl_path.h"
 #if S90_SHARED
@@ -63,7 +63,9 @@ static struct {
   DWORD (*region)(const void *,void *,DWORD);
 } api;
 
-static HANDLE gl_library;
+static HANDLE gl_library, egl_library;
+static u32 sync_flags;
+u32 egl_sync_flags(void) { return sync_flags; }
 static int testing, issue, synchronous;
 int egl_issue(void) { return issue; }
 int egl_sync_only(void) { return synchronous; }
@@ -78,6 +80,7 @@ static int libraries(void)
   api.region = GetProcAddressW(ce,L"VirtualQuery");
   if (!api.region) return 0;
   gl_library = gl;
+  egl_library = e;
 #define RESOLVE(ret,name,args) if (!(gl##name = GetProcAddressW(gl,L"gl" L## #name))) return 0;
   GL_API(RESOLVE)
 #undef RESOLVE
@@ -113,10 +116,18 @@ static int extensions(void *display)
   api.fence = api.find("eglCreateSyncKHR");
   api.poll = api.find("eglClientWaitSyncKHR");
   api.discard = api.find("eglDestroySyncKHR");
+  int advertised = has(e,"EGL_KHR_fence_sync");
+  if (advertised) {
+    if (!api.fence) api.fence = GetProcAddressW(egl_library,L"eglCreateSyncKHR");
+    if (!api.poll) api.poll = GetProcAddressW(egl_library,L"eglClientWaitSyncKHR");
+    if (!api.discard) api.discard = GetProcAddressW(egl_library,L"eglDestroySyncKHR");
+  }
+  sync_flags = (advertised ? 256u : 0) | (api.fence ? 512u : 0) |
+               (api.poll ? 1024u : 0) | (api.discard ? 2048u : 0);
   api.target = api.find("glEGLImageTargetTexture2DOES");
   if (!api.target) api.target = GetProcAddressW(gl_library, L"glEGLImageTargetTexture2DOES");
   if (!api.make || !api.end || !api.target) return 0;
-  synchronous = !has(e,"EGL_KHR_fence_sync") || !api.fence || !api.poll || !api.discard;
+  synchronous = !advertised || !api.fence || !api.poll || !api.discard;
   if (!api.allocate) {
     HANDLE g = LoadLibraryW(L"GraphicsLib.dll");
     if (!g) return 0;
@@ -222,7 +233,7 @@ void egl_result(int route, int good)
     if (j->active) mark(j->attempt,0);
     j->active = 0;
   }
-  allow_direct(S90_DIRECT && !synchronous && share.passed && !share.denied && permitted(&direct));
+  allow_direct(S90_DIRECT && share.passed && !share.denied && permitted(&direct));
   LOG("[egl] result route=%d good=%d at=%u",route,good,GetTickCount());
 }
 
@@ -326,7 +337,7 @@ static int image(slot *s, u32 address, u32 rows)
   s->address = address; s->rows = rows;
   s->pixmap[0] = STRIDE / 4; s->pixmap[1] = rows * 3/2;
   s->pixmap[2] = 2; s->pixmap[3] = address;
-  /* A non-preserved import could destroy a live OMX frame before fallback. */
+  /* A non-preserved import could destroy a live OMX frame. */
   s->image = api.make(g.display,0,PIXMAP,s->pixmap,attributes);
   /* We fill the private pixmap after import. Never discard OMX contents. */
   if (!s->image && s->surface) s->image = api.make(g.display,0,PIXMAP,s->pixmap,0);
@@ -400,13 +411,13 @@ static void pattern(const slot *s, int end, int n)
   if (end == TEST_H) memcpy(expected_uv[0],expected_uv[1],FULL_W);
   publish_bytes(uv + TEST_H/2*STRIDE);
 }
-static int chroma(int x, int y, int channel)
+static int chroma(const u8 *const uv[], int x, int y, int channel)
 {
   int px = x/2, py = y/2+1, qx = px + ((x&1) ? 1 : -1), qy = py + ((y&1) ? 1 : -1);
   if (qx < 0 || qx >= FULL_W/2) qx = px;
   if (qy > TEST_H/2) qy = py;
   int a = 2*px + channel, b = 2*qx + channel;
-  return 9*expected_uv[py][a] + 3*expected_uv[py][b] + 3*expected_uv[qy][a] + expected_uv[qy][b] - 16*128;
+  return 9*uv[py][a] + 3*uv[py][b] + 3*uv[qy][a] + uv[qy][b] - 16*128;
 }
 static int mismatch(int actual, int reference)
 {
@@ -431,7 +442,7 @@ static int offscreen(void)
   glFramebufferTexture2D(FRAMEBUFFER,COLOR,TEX,g.target,0);
   return glCheckFramebufferStatus(FRAMEBUFFER) == COMPLETE && !error();
 }
-static int test(slot *s, int end)
+static int test(slot *s, int end, const video_frame *loan)
 {
   static const float corners[] = { -1,-1, 1,-1, -1,1, 1,1 };
   int previous = 0, pack = 4, match = 0;
@@ -452,12 +463,23 @@ static int test(slot *s, int end)
     if (!error()) {
       s->uncertain = 0;
       match = 1;
-      for (int y = 0; y < TEST_H; ++y) for (int x = 0; x < FULL_W; ++x) {
-        const u8 *p = got[TEST_H-1-y][x];
-        int l = (expected_y[y][x] - 16)*298;
-        int u = chroma(x,y,0), v = chroma(x,y,1);
-        if (mismatch(p[0],(l + 409*v/16)/256) || mismatch(p[1],(l - (100*u + 208*v)/16)/256) ||
-            mismatch(p[2],(l + 516*u/16)/256) || p[3] != 255) match = 0;
+      /* Compare the probe in place, while the renderer still owns the
+       * decoder output. Never stage even the sample in a second NV12 buffer. */
+      int first = end - TEST_H;
+      const u8 *uv[TEST_H/2 + 1];
+      for (int i = 0; i <= TEST_H/2; ++i) {
+        int row = first/2 + i - 1;
+        uv[i] = loan ? loan->uv + (row < 0 ? 0 : row)*STRIDE : expected_uv[i];
+      }
+      for (int y = 0; y < TEST_H; ++y) {
+        const u8 *line = loan ? loan->y + (first+y)*STRIDE : expected_y[y];
+        for (int x = 0; x < FULL_W; ++x) {
+          const u8 *p = got[TEST_H-1-y][x];
+          int l = (line[x] - 16)*298;
+          int u = chroma(uv,x,y,0), v = chroma(uv,x,y,1);
+          if (mismatch(p[0],(l + 409*v/16)/256) || mismatch(p[1],(l - (100*u + 208*v)/16)/256) ||
+              mismatch(p[2],(l + 516*u/16)/256) || p[3] != 255) match = 0;
+        }
       }
     }
   }
@@ -469,7 +491,7 @@ static int test(slot *s, int end)
 
 /* A slot can return to the CPU only when the fence for its LAST draw has
  * signalled. glFinish is an error path for a missing fence (or failed
- * readback). Shared-only drivers without fences complete in egl_submit.
+ * readback). Drivers without fences complete every draw in egl_submit.
  * A timed-out fence never authorizes reuse. */
 static int signalled(slot *s, u64 wait_ns)
 {
@@ -555,6 +577,7 @@ int egl_prepare(void)
 {
   issue = E_CONTEXT;
   if (egl_pending()) return g.ready && !g.disabled && current();
+  sync_flags = 0;
   if (!permitted(&share)) { issue = E_BLOCKED; return 0; }
   if (!libraries()) { issue = E_LIBRARY; return 0; }
   if (!attrib.valid) { issue = E_GL; return 0; }
@@ -579,7 +602,7 @@ int egl_prepare(void)
       slot *s = &g.shared[i % SHARES];
       int end = i ? FULL_H : TEST_H;
       pattern(s,end,i);
-      if (!test(s,end)) {
+      if (!test(s,end,0)) {
         if (i || s->uncertain || g.disabled) goto failed;
         pass = 0;
         break;
@@ -618,8 +641,7 @@ static int source(const video_frame *f)
 }
 
 #if S90_DIRECT
-/* Find visible variation, never count a blank image as evidence of import.
- * Only a 16-row comparison sample is copied, once per decoder generation. */
+/* Find visible variation, never count a blank image as evidence of import. */
 static int sample(const video_frame *f)
 {
   int last = 0, contrast = 40;
@@ -632,13 +654,6 @@ static int sample(const video_frame *f)
     }
     if (high-low > contrast) { contrast = high-low; last = y+TEST_H; }
   }
-  if (!last) return 0;
-  int first = last - TEST_H;
-  for (int i = 0; i < TEST_H; ++i) copy_fast(expected_y[i],f->y + (first+i)*STRIDE,FULL_W);
-  for (int i = 0; i <= TEST_H/2; ++i) {
-    int row = first/2 + i - 1;
-    copy_fast(expected_uv[i],f->uv + (row < 0 ? 0 : row)*STRIDE,FULL_W);
-  }
   return last;
 }
 static void take(slot *s, const video_frame *f)
@@ -648,34 +663,35 @@ static void take(slot *s, const video_frame *f)
   video_gpu_hold(f);
   ++g.lent;
 }
-static int direct_bind(const video_frame *f)
+static int direct_bind(const video_frame *f, int height)
 {
+  issue = E_SOURCE;
   if (f->route != EGL_DIRECT || !egl_can_direct() || f->pitch != STRIDE ||
-      f->extent < STRIDE * f->rows * 3/2 || direct.denied) return 0;
+      f->allocated < STRIDE * f->rows * 3/2 || direct.denied) return 0;
   slot *s = 0;
   for (int i = 0; i < LOANS; ++i) {
     slot *b = g.loan+i;
     if (!b->token && !b->image) s = b;
     else if (b->address == (u32)f->y) return 0;
   }
-  if (!s) return 0;
+  if (!s) { issue = E_BIND; return EGL_BUSY; }
   int end = 0;
   if (g.verified != f->stream) {
     /* A blank loading screen must not disable import for the whole drive. */
     if (g.looks >= 24) {
-      if (++g.looks < 40) return 0;
+      if (++g.looks < 40) return EGL_BUSY;
       g.looks = 24;
     }
     testing = 1;
     end = sample(f);
     if (!end) {
       if (g.looks < 24 && ++g.looks == 24) LOG("[egl] waiting for informative pixels");
-      return 0;
+      return EGL_BUSY;
     }
     if (!begin(&direct)) { issue = E_JOURNAL; allow_direct(0); return 0; }
   }
   glActiveTexture(TEXTURE0);
-  if (image(s,(u32)f->y,f->rows) && (!end || test(s,end)) && bind(s,FULL_H,FULL_H)) {
+  if (image(s,(u32)f->y,f->rows) && (!end || test(s,end,f)) && bind(s,height,FULL_H)) {
     if (end) LOG("[egl] direct verified stream=%u checks=%u",f->stream,g.checks);
     g.verified = f->stream;
     g.bound = s;
@@ -694,24 +710,23 @@ static int direct_bind(const video_frame *f)
 }
 #endif
 
+#if !S90_DIRECT
 static void plane(u8 *dst, const u8 *src, u32 pitch, u32 rows)
 {
   if (pitch == STRIDE) copy_fast(dst,src,pitch*rows);
   else for (u32 i = 0; i < rows; ++i) copy_fast(dst + i*STRIDE,src + i*pitch,FULL_W);
 }
-int egl_bind(const video_frame *f, int attempt_direct)
+#endif
+int egl_bind(const video_frame *f, int height)
 {
   g.bound = 0;
-  if (!g.ready || g.disabled || !current() || !source(f) || error()) return 0;
+  issue = E_BIND;
+  if (!g.ready || g.disabled || !current() || error()) return 0;
+  if (!source(f)) { issue = E_SOURCE; return 0; }
 #if S90_DIRECT
-  if (attempt_direct) {
-    int route = direct_bind(f);
-    if (route) return route;
-    if (g.disabled || !current()) return 0;
-  }
+  return direct_bind(f,height);
 #else
-  (void)attempt_direct;
-#endif
+  (void)height;
   for (int i = 0; i < SHARES; ++i) {
     slot *s = g.shared + i;
     if (s == g.current || s == g.previous || s->sync || s->uncertain) continue;
@@ -726,12 +741,13 @@ int egl_bind(const video_frame *f, int attempt_direct)
     return EGL_SHARED;
   }
   return EGL_BUSY;
+#endif
 }
-int egl_repaint(void)
+int egl_repaint(int height)
 {
   slot *s = g.current;
   if (!g.ready || !s || g.disabled || s->stream != video_stream_id() || !current() ||
-      !bind(s,FULL_H,FULL_H)) return 0;
+      !bind(s,height,FULL_H)) return 0;
   g.bound = s;
   return s->token ? EGL_DIRECT : EGL_SHARED;
 }
@@ -748,7 +764,7 @@ int egl_submit(const video_frame *f)
    * newest fence always covers both reads. No Qt swap is used as a fence. */
   s->uncertain = 1;
   if (current() && !error()) {
-    if (synchronous && s->surface && !s->sync) {
+    if (synchronous && (s->surface || s->token) && !s->sync) {
       glFinish();
       if (!error() && current()) s->uncertain = 0;
     } else if (!synchronous && (!s->sync || api.discard(g.display,s->sync))) {
@@ -766,10 +782,13 @@ int egl_submit(const video_frame *f)
     return 0;
   }
   if (f) {
-    slot *retired = g.previous;
-    g.previous = g.current;
+    /* glFinish has completed all prior reads. Keep only the new image
+     * for repaints so the worker has a spare even during the next finish. */
+    int completed = synchronous && s->token;
+    slot *retired = completed ? g.current : g.previous;
+    g.previous = completed ? 0 : g.current;
     g.current = s;
-    /* Release the third loan here when it really is complete. Waiting
+    /* Release a retired loan here when it really is complete. Waiting
      * for the next draw would consume the last spare OMX buffer. */
     if (retired && retired->token && signalled(retired,0) && !detach(retired)) g.disabled = 1;
   }

@@ -251,9 +251,9 @@ void fps_command(int command, int value, int available)
 }
 
 static int elapsed;
-void fps_begin(void)
+int fps_begin(int start_pressed)
 {
-  if (ui.state != FPS_ARMED) return;
+  if (ui.state != FPS_ARMED || (ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
   session.magic = CP13;
   session.seconds = ui.duration;
@@ -262,6 +262,7 @@ void fps_begin(void)
   fps_input_track(1);
   screen_fps_gaps(1, 0, 0, 0);
   ui.state = FPS_ACTIVE;
+  return 1;
 }
 
 void fps_capture(const int values[FPS_FIELDS])

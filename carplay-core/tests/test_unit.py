@@ -21,6 +21,7 @@ STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale",
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recorderror"))
+STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
                 "cameraclosed", "cameracall", "camerapopup", "cameraoff", "cameranative", "cameraread",
@@ -634,6 +635,7 @@ def on_call(_uc, at, _size, _):
         props[key] = value
         if key in FPS_KEYS: fps_writes.append((now, key, value))
         r = key not in FPS_KEYS or key in FPS_PROPS   # setProperty returns false for dynamic properties
+        if STORY == "recordnostart" and key == "testElapsed": r = 0
     elif n.startswith("?rootObject"): r = 0x7000F000
     elif n.startswith("?connect@"):
         signal = cstr(arg(2))[1:]
@@ -704,7 +706,7 @@ def on_call(_uc, at, _size, _):
         assert (arg(0), arg(1), arg(2), arg(4)) == (0, 2, 0x1406, 0)   # tightly packed GL_FLOAT xy
         drawn["vertex_ptr"] = arg(5)
     elif n == "glDrawArrays":
-        assert arg(0) == 5 and arg(1) == 0 and arg(2) in (4, 6)   # GL_TRIANGLE_STRIP
+        assert arg(0) == 5 and arg(1) == 0 and arg(2) in (4, 6, 12)   # GL_TRIANGLE_STRIP
         drawn["vertices"] = struct.unpack("<%df" % (2 * arg(2)), uc.mem_read(drawn["vertex_ptr"], 8 * arg(2)))
         Textures.draw()
         drawn["at"] = drawn["last"]; drawn["n"] = drawn.get("n", 0) + 1; drawn["when"] = now; out_at is not None and late.append(now - out_at); out_at = None
@@ -1070,6 +1072,28 @@ def check_strip(where, cutout):
           len(vertices) == len(expected) and all(abs(a - b) < 1e-6 for a, b in zip(vertices, expected)), vertices)
 
 
+def check_overlay(where, left, right, height):
+    """Rasterize each row of the strip. No video under Qt and no seams in the rest."""
+    v = drawn["vertices"]
+    points = [((x + 1) * 374, (1 - y) * 428) for x, y in zip(v[::2], v[1::2])]
+    triangles = list(zip(points, points[1:], points[2:]))
+    for row in range(856):
+        y = row + .5
+        spans = []
+        for a, b, c in triangles:
+            cuts = [x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+                    for (x0, y0), (x1, y1) in ((a, b), (b, c), (c, a))
+                    if min(y0, y1) <= y < max(y0, y1)]
+            if cuts and abs(cuts[0] - cuts[1]) > .0001: spans.append(sorted(cuts))
+        spans.sort()
+        start, end = (left, 748 - right) if row < height else (0, 748)
+        if (not spans or abs(spans[0][0] - start) > .001 or abs(spans[-1][1] - end) > .001
+                or any(abs(p[1] - q[0]) > .001 for p, q in zip(spans, spans[1:]))):
+            check(where, False, (row, start, end, spans, v))
+            return
+    check(where, True)
+
+
 def check_fps(what, expected, tolerance=0):
     if isinstance(expected, int): expected = (expected,) * len(FPS_KEYS)
     actual = tuple(props.get(key, -1) for key in FPS_KEYS)
@@ -1375,7 +1399,7 @@ def widebulk():
     check_last_picture()
     Car.unplug(); advance(1500)
     check("no output buffers remain after unplug", not Decoder.client and not any(Decoder.buffers.values()))
-    samples = record_rows()
+    samples = record_rows(30)
     if STORY in ("widebulk", "widerow"):
         cost = 2 if STORY == "widebulk" else 6
         check("capture distinguishes row and block copy times with no spare outputs",
@@ -1591,7 +1615,15 @@ def arm(seconds):
     check("cancel before connection", now_is("testState", "testHidden") == (0, 0))
     press(4, seconds)
     check("armed but idle", now_is("testState", "testDuration") == (1, abs(seconds)), props)
+    if abs(seconds) == 60:
+        press(6, 1)
+        check("Start before connection cannot begin a test", props["testState"] == 1)
     advance(1300); Car.connect(); advance(1200); live(); advance(300)
+    if abs(seconds) == 60:
+        check("a live picture still waits for Start",
+              now_is("testState", "testRemaining", "testElapsed") == (1, 60, 0), props)
+        check_overlay("Start replaces the FPS strip at top right", 0, 144, 64)
+        return
     check("only full live video starts recording",
           now_is("testState", "testHidden") == (2, int(seconds < 0)), props)
     check_strip("recording", seconds > 0)
@@ -1599,15 +1631,98 @@ def arm(seconds):
     check("connected commands do not affect capture", props["testState"] == 2)
 
 
-def record_rows():
+def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
     assert len(data) == 32 + 121 * 48 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
     check("CP13 header, CRC and 48-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x33315043, 1, 30, int(STORY == "recording"))
+          (magic, seq, duration, hidden) == (0x33315043, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and intervals > 0
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
     return list(struct.iter_unpack("<48i", data[32:32 + n * 48 * 4]))
+
+
+def start_manual(hidden):
+    # A click reaches QML on release. The vehicle touch queue also saw the
+    # contact independently, but the CarPlay view did not receive a press.
+    Car.touches.clear()
+    fingers = len(Car.fingers)
+    Car.touch(7, (688, 88), (688, 88)); advance(15)
+    press(6, 1); started = now; advance(250)
+    check("Start is consumed without an iPhone tap",
+          len(Car.fingers) == fingers and not Car.touches, (Car.fingers, Car.touches))
+    check("capture starts at zero on click",
+          now_is("testState", "testElapsed", "testHidden") == (2, 0, int(hidden)), props)
+    check_overlay("elapsed time at top left, optional FPS at top right", 88, 0 if hidden else 288, 48)
+    return started
+
+
+def recordmanual():
+    global now
+    arm(60)
+    # The elapsed clock may be far past the selected duration on the first click.
+    now += 61000; advance(1500)
+    press(6, 0)
+    check("a long wait and invalid commands produce no recording",
+          now_is("testState", "testElapsed", "testRemaining", "resultSamples") == (1, 0, 60, 0)
+          and not any(n.startswith("fps-") for n in os.listdir(real(HOME + "data"))), props)
+    check_overlay("Start stays visible while waiting", 0, 144, 64)
+    # Keep dragging even after the first point rolls out of the 60-event queue.
+    Car.touch(1, *[(690 - 4 * i, 87 + 5 * i) for i in range(100)]); advance(1200)
+    check("dragging off Start does not swipe the phone or start a test",
+          not Car.touches and not Car.fingers and props["testState"] == 1, (Car.fingers, Car.touches))
+    check("touches just outside Start still reach the phone", tap(613, 88) and tap(690, 120), Car.touches)
+    started = start_manual(False)
+    advance(900)
+    check("the timer advances from the button press", props["testElapsed"] == 1, props)
+    press(6, 1); advance(1000)
+    check("repeated Start cannot reset elapsed time", props["testElapsed"] == 2, props)
+    check("both noninteractive badges pass taps through", tap(688, 88) and tap(40, 88), Car.touches)
+    Car.paused = True
+    advance(started + 57200 - now)
+    check("elapsed seconds keep advancing without fresh video",
+          now_is("testState", "testElapsed") == (2, 57), props)
+    Car.paused = False; advance(2300)
+    check("still recording at 59 seconds", now_is("testState", "testElapsed") == (2, 59), props)
+    check("one complete test begins at Start and saves automatically",
+          until(lambda: props["testState"] == 0, 2200)
+          and 60000 <= props["resultMs"] <= 61500
+          and now_is("resultPartial", "resultGaps", "testError") == (0, 0, 0), props)
+    advance(300)
+    check_strip("the elapsed timer and Start disappear after completion", True)
+    rows = record_rows(60)
+    check("first sample excludes wait time and includes only post-click input",
+          1000 <= rows[0][0] <= 1100 and 0 < rows[0][41] < 100, rows[0])
+
+
+def recordhidden():
+    arm(-60)
+    place(3); advance(700); press(6, 1)
+    check("a tile cannot accept Start", props["testState"] == 1, props)
+    check_strip("a tile never reserves space for Start", False)
+    place(4); advance(700)
+    Car.unplug(); advance(1500); press(6, 1)
+    check("disconnecting while waiting does not create a partial result",
+          now_is("testState", "resultSamples", "testError") == (1, 0, 0), props)
+    Car.connect()
+    check("automatic video resume leaves the manual test armed",
+          until(lambda: props["live"] == 2 and props["pictureHeight"] == 856, 6000)
+          and props["testState"] == 1, props)
+    advance(350)
+    check_overlay("Start returns after reconnect even with hidden FPS", 0, 144, 64)
+    start_manual(True); advance(2200)
+    check("the elapsed timer is independent of hidden FPS", props["testElapsed"] == 2, props)
+    Car.unplug(); advance(1500)
+    check("disconnecting after Start saves only the active interval",
+          now_is("testState", "resultPartial", "testError") == (0, 1, 0)
+          and 2000 <= props["resultMs"] <= 3200, props)
+    record_rows(-60)
+
+
+def recordnostart():
+    start(); place(4); advance(1000); press(4, 60)
+    check("a stale page without a timer cannot arm an unreachable manual test",
+          now_is("testState", "testError") == (0, 4), props)
 
 
 def recording():
@@ -1627,7 +1742,7 @@ def recording():
     press(5, 1); check("no QR generation while connected", props["testState"] == 0)
     Car.unplug(); advance(1600)
     check("saved under data", os.path.isfile(real(HOME + "data\\fps-1.bin")))
-    samples = record_rows()
+    samples = record_rows(-30)
     check("captured pitch, slice height, buffers, minimum and spares",
           any(row[32:37] == (768, 864, 6, 4, 2) for row in samples), samples[:1])
     check("wide direct frames, zero-cost mocked upload, no copies or unsupported CPU estimate",

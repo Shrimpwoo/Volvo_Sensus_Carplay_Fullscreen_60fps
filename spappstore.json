@@ -8,12 +8,12 @@
       "id": "0x000000DB",
       "name": "CarPlay Full",
       "version": "0.1.13",
-      "versionCode": 14,
-      "summary": "Full-resolution NV12 transfer trials, CP13 diagnostics and fullscreen return after camera/Home. IHU 3.2 only. Do not use with Lysview.",
+      "versionCode": 15,
+      "summary": "Build 15. Arm 60 s, connect, then tap Start at top right. Elapsed time at top left. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
       "url": "packages/0x000000DB-0.1.13.zip",
-      "size": 92315,
-      "sha256": "f0c7c154d24a04c7149dcca53c1e0ea224d5bdfa0fbf774b207ac6d4f42e6fb2",
+      "size": 93375,
+      "sha256": "0168749eacb19ec7b15bd4af367520b1cc0c75ea44721a667df4fc1bc776eeb0",
       "ihu": [
         "3.2"
       ],

@@ -161,7 +161,7 @@ public:
   void onPicture()
   {
     unsigned sent = __atomic_exchange_n(&coming, 0u, __ATOMIC_ACQ_REL);
-    if (sent && counting) {
+    if (sent && counting && (!manualTest(FPS_ACTIVE) || (int)(sent - testStarted) >= 0)) {
       unsigned delay = GetTickCount() - sent;
       if (delay < 2500) {
         queueTotal += delay; ++queueCount;
@@ -211,11 +211,18 @@ public:
     }
   }
 
+  bool manualTest(int state) const
+  {
+    const fps_view *v = fps_status();
+    return v->duration == FPS_MANUAL_SECONDS && v->state == state;
+  }
+
   void publishTest()
   {
     const fps_view *v = fps_status();
     set("testDuration", v->duration);
     set("testRemaining", v->remaining);
+    if (hasStart && !manualTest(FPS_ACTIVE)) updateProperty("testElapsed", 0, timerSeconds);
     set("testHidden", v->hidden);
     set("resultMs", v->elapsed);
     set("resultSamples", v->samples);
@@ -232,7 +239,10 @@ public:
     set("testError", v->error);
     set("qrReady", v->ready);
     set("testState", v->state);
-    screen_fps_corner(counting && !v->hidden);
+    int hud = v->hidden ? 0 : HUD_FPS;
+    if (manualTest(FPS_ARMED)) hud = HUD_START;
+    if (manualTest(FPS_ACTIVE)) hud |= HUD_TIMER;
+    screen_fps_corner(counting ? hud : 0);
   }
 
   /* command(int what, int value) of main.qml */
@@ -249,8 +259,18 @@ public:
     else if (what == 2) carplay_show(v);
     else if (what == 3) carplay_press();
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
-      fps_command(what, v, hasCounter && (carplay_size == 1 || carplay_size == 2));
+      bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
+      fps_command(what, v, hasCounter && (!manual || hasStart) && (carplay_size == 1 || carplay_size == 2));
       publishTest();
+    }
+    else if (what == 6 && v == 1 && hasStart && counting && allowed && shown && !changing &&
+             last.layoutState == 4 && carplay_link == LINK_PHONE && carplay_live == LIVE_YES &&
+             carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() && fps_begin(1)) {
+      /* Discard the waiting window. A repeated Start cannot reset the baseline. */
+      testStarted = GetTickCount();
+      readSample(testStarted, 0);
+      publishTest();
+      view->quickWindow()->update();
     }
   }
 
@@ -262,6 +282,7 @@ public:
     /* Opt in only on a page with the badge and a working swap callback. */
     hasCounter = swapConnected && root() && root()->setProperty("inputFps", QVariant(-1))
                  && root()->setProperty("videoFps", QVariant(-1));
+    hasStart = hasCounter && root()->setProperty("testElapsed", QVariant(0));
     fps_init();
     publishTest();
     /* The existing GUI timer also covers delayed queued notifications. */
@@ -325,7 +346,7 @@ public:
       }
       counting = counter;
       startSample();
-      if (counting) fps_begin();
+      if (counting) fps_begin(0);
       publishTest();
     }
     view->quickWindow()->update();
@@ -449,6 +470,21 @@ private:
     readSample(now, elapsed > 2500 ? 0 : elapsed, elapsed);
   }
 
+  /* Use the existing GUI beat even on a static picture. GetTickCount is also
+   * the sample clock, so late beats skip ahead instead of accumulating drift. */
+  void manualBeat(unsigned now)
+  {
+    const unsigned end = FPS_MANUAL_SECONDS * 1000u;
+    unsigned since = now - testStarted, elapsed = now - sampleTime;
+    if (since < end) {
+      if (since >= (timerSeconds + 1u) * 1000u) updateProperty("testElapsed", (int)(since / 1000u), timerSeconds);
+      /* Fold a short tail into the final sample and stop on the first beat
+       * at the deadline, even when the GUI missed a tick. */
+      if (elapsed < 1000 || end - since < 250) return;
+    }
+    readSample(now, elapsed > 2500 ? 0 : elapsed, elapsed);
+  }
+
   void onBeat()
   {
     if (!firstReported && frameCount()) {
@@ -461,12 +497,13 @@ private:
       unsigned now = GetTickCount(), gap = now - lastBeat;
       if (gap > maxBeatGap) maxBeatGap = gap;
       lastBeat = now;
+      if (manualTest(FPS_ACTIVE)) manualBeat(now);
     }
     requestLatest(true);
     if (beats++ % (video_came ? 10u : 20u)) return;
     resumeAfterCamera();
     if (fps_poll()) publishTest();
-    if (counting) sampleFps();
+    if (counting && !manualTest(FPS_ACTIVE)) sampleFps();
     updateProperty("car", carplay_link, lastCar);
     updateProperty("size", carplay_size, lastSize);
     updateProperty("live", carplay_live, lastLive);
@@ -498,7 +535,9 @@ private:
   bool changing, allowed, loaded;
   unsigned frames, blank;
   bool firstReported = false;
-  bool hasCounter = false, counting = false;
+  bool hasCounter = false, hasStart = false, counting = false;
+  unsigned testStarted = 0;
+  int timerSeconds = 0;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
   int lastMs[5] = { -1, -1, -1, -1, -1 };

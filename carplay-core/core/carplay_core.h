@@ -85,7 +85,8 @@ unsigned video_skipped(void);                          /* superseded before publ
 unsigned video_replaced(void);                         /* published but not taken */
 unsigned screen_fresh_draws(void);                     /* new frames submitted to GL */
 unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */
-void screen_fps_corner(int on);                        /* reserve the 288 x 48 top right corner for the QML counter in full view */
+enum { HUD_FPS = 1, HUD_START = 2, HUD_TIMER = 4 };
+void screen_fps_corner(int flags);                     /* QML overlays on the full-size video, HUD_START replaces HUD_FPS */
 void screen_hole(int x, int y, int r);                 /* a round place left out of the picture, for a button of yours; r 0: none */
 extern void (*volatile video_came)(void);              /* called for each decoded picture, on the decoder's thread: only pass a signal on */
 extern volatile unsigned video_pictures, screen_drawn; /* how many have been decoded, and drawn */

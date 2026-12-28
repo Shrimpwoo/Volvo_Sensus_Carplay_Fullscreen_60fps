@@ -57,6 +57,7 @@ Item {
     property int testState: 0                   // idle, armed, recording, saving, preparing QR, loading
     property int testDuration: 0
     property int testRemaining: 0
+    property int testElapsed: 0                  // whole seconds since the accepted Start tap
     property int testHidden: 0
     property int resultMs: 0
     property int resultSamples: 0
@@ -110,6 +111,7 @@ Item {
         if (car === 0) return "Looking for the car's CarPlay program."
         if (car === 1) {
             if (canRestore && checkingSize) return "Checking full screen…"
+            if (canRestore && testState === 1 && testDuration === 60) return "60 s armed. Connect, then tap Start."
             if (canRestore && restoreStatus === 3 && size === 2) return "Full screen ready. Connect the iPhone."
             if (canRestore && restoreStatus < 0) return "Full screen not confirmed. Try again."
             if (canRestore && testState === 1) return testDuration + " s test armed. Connect the iPhone."
@@ -204,7 +206,7 @@ Item {
             }
         }
 
-        // The phone owns the entire touch area as soon as CarPlay opens.
+        // Only the separate Start button above the picture handles a test action during playback.
         // Leaving the test page never cancels an armed measurement.
         Item {
             id: tests
@@ -249,6 +251,7 @@ Item {
                     y: 86; width: parent.width; wrapMode: Text.WordWrap
                     color: tests.armed ? "#91efb3" : T.text2; font.pixelSize: 24
                     text: {
+                        if (tests.armed && plane.testDuration === 60) return "60 s armed. Connect, then tap Start at top right."
                         if (tests.armed) return "Ready for " + plane.testDuration + " s. Connect the iPhone to start."
                         if (plane.testState === 2) return "Recording · " + plane.testRemaining + " s left"
                         if (plane.testState === 3) return "Saving test results…"
@@ -256,7 +259,8 @@ Item {
                         if (plane.testState === 5) return "Loading the last test…"
                         if (plane.videoFps < -1 || plane.testError === 4) return "FPS testing is unavailable on this display."
                         if (!plane.large || plane.checkingSize) return "Restore full screen before arming the test."
-                        return "Starts on the next full-screen CarPlay connection."
+                        return tests.seconds === 60 ? "Connect after arming, then tap Start at top right."
+                                                   : "Starts on the next full-screen CarPlay connection."
                     }
                 }
                 Row {
@@ -415,11 +419,30 @@ Item {
             color: T.text2; font.pixelSize: 24; wrapMode: Text.WordWrap
             text: "Unplug the iPhone, tap Restore Full Screen and wait for confirmation before reconnecting."
         }
-        // afterRendering leaves just these pixels to Qt. The original touch area
-        // stays on top so that even a tap on the digits reaches CarPlay.
+        // Core leaves the opaque badges uncovered. Their digits pass taps through.
+        property bool manualTest: covered && plane.videoFps >= -1 && plane.testDuration === 60
+        property bool waitingForStart: manualTest && plane.testState === 1
+        Rectangle {
+            objectName: "elapsedBadge"
+            visible: box.manualTest && plane.testState === 2
+            anchors.top: parent.top; anchors.left: parent.left
+            width: 88; height: 48; color: "#123320"
+            Text {
+                objectName: "elapsedLabel"
+                anchors.horizontalCenter: parent.horizontalCenter; y: 1
+                text: "TIME"; color: "#91efb3"; font.pixelSize: 13; font.bold: true
+            }
+            Text {
+                objectName: "elapsedDigits"
+                anchors.centerIn: parent; anchors.verticalCenterOffset: 8
+                function two(n) { return (n < 10 ? "0" : "") + n }
+                text: two(Math.floor(plane.testElapsed / 60)) + ":" + two(plane.testElapsed % 60)
+                color: "#39ff75"; font.pixelSize: 23; font.bold: true
+            }
+        }
         Rectangle {
             objectName: "fpsBadge"
-            visible: box.covered && plane.videoFps >= -1 && !plane.testHidden
+            visible: box.covered && plane.videoFps >= -1 && !plane.testHidden && !box.waitingForStart
             anchors.top: parent.top; anchors.right: parent.right
             width: 288; height: 48
             color: "#0c1411"
@@ -469,5 +492,26 @@ Item {
             }
         }
         MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }
+        // Above the phone's touch area. A rejected Start leaves the control available.
+        Rectangle {
+            objectName: "testStart"
+            visible: box.waitingForStart
+            anchors.top: parent.top; anchors.right: parent.right
+            width: 144; height: 64; color: "#0c1411"
+            Rectangle {
+                anchors.fill: parent; anchors.margins: 4; radius: 9
+                color: startPress.pressed ? "#91efb3" : "#39ff75"
+                Text {
+                    objectName: "startLabel"
+                    anchors.centerIn: parent; text: "Start"
+                    color: "#0c2418"; font.pixelSize: 29; font.bold: true
+                }
+            }
+            MouseArea {
+                id: startPress
+                anchors.fill: parent
+                onClicked: if (box.waitingForStart) plane.command(6, 1)
+            }
+        }
     }
 }

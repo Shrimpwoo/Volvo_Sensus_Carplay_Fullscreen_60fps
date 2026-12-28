@@ -855,6 +855,8 @@ static DWORD fingers(void *unused)
   int (*name_finger)(BYTE, const u32 *, u32) = 0;
   int done = 0, waits = 0, named = 0, tried = 0, mode = PLACE_NONE;
   u32 before = 0, named_at = 0;
+  int on_start = 0;
+  u32 start_finger = 0, start_last = 0;
   (void)unused;
   touch_stack(4);
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
@@ -878,6 +880,24 @@ static DWORD fingers(void *unused)
       if (t[i].down) from = i; else if (from >= 0) break;      /* the touch before, of the same number */
     }
     if (from >= 0 && (int)(now - whole(t[from].time)) > 1500) from = -1;      /* an old one, that was not for the picture */
+    /* Qt consumes the Start click. DiPO also sees raw contacts and can infer
+     * a swipe without Qt. Keep that gesture local even if it leaves the button
+     * or its first points roll out of the 60-event ring during a long drag. */
+    if (from >= 0) {
+      const touch *f = &t[from];
+      u32 down = whole(f->time);
+      if (on_start && (f->finger != start_finger || (int)(down - start_last) > 0)) on_start = 0;
+      if (on_start || (f->x - (FULL_X + FULL_W - START_W) < START_W && f->y - FULL_Y < START_H &&
+                       screen_start_contact(now, down))) {
+        start_finger = f->finger;
+        start_last = whole(t[n - 1].time);
+        on_start = !!t[n - 1].down;
+        if (!on_start) before = start_last;
+        done = presses;
+        waits = 0;
+        continue;
+      }
+    }
     int swipe = 0;
     if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
       const touch *f = &t[from];

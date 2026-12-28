@@ -339,7 +339,20 @@ static void tune_transfer(const video_frame *f, u32 ms)
 static u32 requested, fresh_swaps, fps_corner;
 unsigned screen_fresh_draws(void) { return __atomic_load_n(&screen_drawn, __ATOMIC_RELAXED); }
 unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMIC_RELAXED); }
-void screen_fps_corner(int on) { __atomic_store_n(&fps_corner, !!on, __ATOMIC_RELAXED); }
+static u32 start_closed;
+void screen_fps_corner(int flags)
+{
+  if ((__atomic_load_n(&fps_corner, __ATOMIC_RELAXED) & HUD_START) && !(flags & HUD_START))
+    __atomic_store_n(&start_closed, GetTickCount(), __ATOMIC_RELAXED);
+  __atomic_store_n(&fps_corner, (u32)flags, __ATOMIC_RELEASE);
+}
+
+int screen_start_contact(u32 now, u32 down)
+{
+  if (__atomic_load_n(&fps_corner, __ATOMIC_ACQUIRE) & HUD_START) return 1;
+  u32 closed = __atomic_load_n(&start_closed, __ATOMIC_RELAXED);
+  return closed && now - closed <= 1500 && (int)(closed - down) >= 0;
+}
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
   int waited, direct, cpu, wide;
@@ -466,12 +479,23 @@ void screen_swapped(void)
   pace.start = pace.last = now;
 }
 
-/* afterRendering paints over QML. Leave exactly the opaque QML badge uncovered,
- * without adding a full-screen fragment test, another draw call or a rescale.
- * UVs are derived from position in the vertex shader, including the two bends. */
-#define CUT_X (1.0f - 2.0f * 288 / FULL_W)
-#define CUT_Y (1.0f - 2.0f * 48 / FULL_H)
-static const float with_counter[] = { -1, 1, CUT_X, 1, -1, -1, CUT_X, CUT_Y, 1, -1, 1, CUT_Y };
+/* afterRendering paints over QML. Reserve only the visible controls. The shader
+ * still derives UVs from position, with the same scale and one draw per frame. */
+#define RIGHT_EDGE(w) (1.0f - 2.0f * (w) / FULL_W)
+#define BELOW(h)      (1.0f - 2.0f * (h) / FULL_H)
+#define LEFT_X        (-RIGHT_EDGE(TIMER_W))
+#define RIGHT_X       RIGHT_EDGE(COUNTER_W)
+#define CUT_Y         BELOW(BADGE_H)
+#define TOP_RIGHT(x,y) { -1, 1, x, 1, -1, -1, x, y, 1, -1, 1, y }
+static const float with_counter[] = TOP_RIGHT(RIGHT_X, CUT_Y);
+static const float with_start[] = TOP_RIGHT(RIGHT_EDGE(START_W), BELOW(START_H));
+static const float with_timer[] = { 1, 1, LEFT_X, 1, 1, -1, LEFT_X, CUT_Y, -1, -1, -1, CUT_Y };
+/* Three columns. Collinear triangles at their shared edges draw no pixels. */
+static const float with_both[] = {
+  -1, CUT_Y, -1, -1, LEFT_X, CUT_Y, LEFT_X, -1,
+  LEFT_X, 1, LEFT_X, -1, RIGHT_X, 1, RIGHT_X, -1,
+  RIGHT_X, CUT_Y, RIGHT_X, -1, 1, CUT_Y, 1, -1
+};
 
 void screen_draw(void)
 {
@@ -562,10 +586,12 @@ void screen_draw(void)
     glViewport(px, view[3] - py - h, w, h);            /* OpenGL counts from the bottom */
     glBindBuffer(ARRAY_BUFFER, 0);
     glEnableVertexAttribArray(0);
-    int counter = !rows && w == FULL_W && h == FULL_H && px == FULL_X && py == FULL_Y
-                  && __atomic_load_n(&fps_corner, __ATOMIC_RELAXED);
-    glVertexAttribPointer(0, 2, FLOAT, 0, 0, counter ? with_counter : corners);
-    glDrawArrays(TRIANGLE_STRIP, 0, counter ? 6 : 4);
+    u32 hud = !rows && w == FULL_W && h == FULL_H && px == FULL_X && py == FULL_Y
+              ? __atomic_load_n(&fps_corner, __ATOMIC_ACQUIRE) : 0;
+    const float *strip = hud == HUD_START ? with_start : hud == HUD_TIMER ? with_timer :
+                         hud == (HUD_TIMER | HUD_FPS) ? with_both : hud == HUD_FPS ? with_counter : corners;
+    glVertexAttribPointer(0, 2, FLOAT, 0, 0, strip);
+    glDrawArrays(TRIANGLE_STRIP, 0, strip == with_both ? 12 : strip == corners ? 4 : 6);
     if (fresh) {
       __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
       video_drawn();

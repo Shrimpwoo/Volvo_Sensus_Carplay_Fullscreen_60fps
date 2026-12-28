@@ -204,6 +204,46 @@ image = view.grabWindow()
 check("green digits are drawn in the top right", not image.isNull() and sum(
     image.pixelColor(x, y).name() == "#39ff75" for x in range(710, 758) for y in range(56, 104)) > 40)
 tap("fpsBadge"); did("the counter passes taps through to CarPlay", (3, 1))
+start, timer, clock = part("testStart"), part("elapsedBadge"), part("elapsedDigits")
+check("no Start or timer in ordinary playback", not start.isVisible() and not timer.isVisible())
+tell(testDuration=60, testState=1, pictureHeight=480)
+check("a small picture cannot start a test", not start.isVisible() and not timer.isVisible())
+tell(pictureHeight=856)
+check("Start alone occupies the 144 x 64 upper right opening",
+      start.isVisible() and not badge.isVisible() and not timer.isVisible() and part("startLabel").property("text") == "Start"
+      and start.mapToScene(QPoint(0, 0)) == QPoint(614, 56) and start.width() == 144 and start.height() == 64
+      and start.property("color").alpha() == 255)
+look("manual-wait")
+tap("touch"); did("CarPlay can be prepared before pressing Start", (3, 1))
+tap("testStart"); did("the Start tap belongs only to the recorder", (6, 1))
+check("wait for confirmation from the shell", start.isVisible() and not timer.isVisible())
+tell(testHidden=1)
+check("hide FPS cannot hide Start", start.isVisible() and not badge.isVisible())
+tap("testStart"); did("Start can still be pressed after a rejected attempt", (6, 1))
+tell(testState=2, testRemaining=60, testElapsed=0)
+check("the hidden counter leaves an upper left timer from zero",
+      not start.isVisible() and not badge.isVisible() and timer.isVisible() and clock.property("text") == "00:00"
+      and timer.mapToScene(QPoint(0, 0)) == QPoint(10, 56) and timer.width() == 88 and timer.height() == 48)
+check("TIME uses the green label, digits, type and background of the FPS cell",
+      timer.property("color").name() == "#123320" and clock.property("color") == digits.property("color")
+      and clock.property("font") == digits.property("font") and part("elapsedLabel").property("font") == labels[5].property("font")
+      and part("elapsedLabel").property("color") == labels[5].property("color"))
+tap("testStart"); did("the former Start area now belongs to CarPlay", (3, 1))
+tap("elapsedBadge"); did("the timer passes through to CarPlay", (3, 1))
+look("manual-timer-only")
+tell(testHidden=0)
+for elapsed in (1, 9, 10, 27, 59):
+    tell(testElapsed=elapsed, testRemaining=60-elapsed)
+    check("elapsed clock at %d seconds is independent of FPS" % elapsed,
+          clock.property("text") == "00:%02d" % elapsed and badge.isVisible() and digits.property("text") == "60"
+          and timer.boundingRect().contains(clock.mapRectToItem(timer, clock.boundingRect())))
+    if elapsed == 27: look("manual-running")
+tell(testState=3, testElapsed=0)
+check("saving dismisses the timer and restores ordinary playback", badge.isVisible() and not timer.isVisible() and not start.isVisible())
+for duration in (30, 120):
+    tell(testState=1, testDuration=duration)
+    check("no manual Start for %d seconds" % duration, not start.isVisible() and not timer.isVisible() and badge.isVisible())
+tell(testState=0, testDuration=0, testRemaining=0)
 tell(pictureWidth=736); check_background("narrow picture")
 check("no badge on a narrow picture", not badge.isVisible())
 tell(pictureWidth=748, safeX=11); check_background("shifted layout")
@@ -365,6 +405,7 @@ for seconds in (30, 60, 120):
     check("selected duration %d s" % seconds, arm.property("label") == "Arm %d s test" % seconds)
     tap("testArm"); did("arm for %d seconds with HUD visible" % seconds, (4, seconds))
     tell(testState=1, testDuration=seconds)
+    check("manual Start hint applies only to the 60 s preset", ("tap Start" in part("testHint").property("text")) == (seconds == 60))
     check("the pending test can be cancelled", arm.property("label") == "Cancel test" and str(seconds) in part("testHint").property("text"))
     tap("testHide"); check("the armed choice cannot change", not hide.property("checked"))
     tap("testArm"); did("cancel once while waiting", (4, 0))

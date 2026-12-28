@@ -6,6 +6,7 @@ extern "C" {
 
 enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
 enum { FPS_FIELDS = 48 };
+enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;
   int elapsed, samples, avg10, low, high, p95, p99, low_ms, high_ms, gaps, pages, partial;
@@ -16,7 +17,7 @@ const fps_view *fps_status(void);
 void fps_init(void);
 int fps_poll(void);
 void fps_command(int command, int value, int available);
-void fps_begin(void);
+int fps_begin(int start_pressed); /* one transition per arm, rejects the wrong trigger */
 void fps_capture(const int values[FPS_FIELDS]);
 void fps_finish(void);
 /* Input intervals use the timestamps of the existing ring reads. */

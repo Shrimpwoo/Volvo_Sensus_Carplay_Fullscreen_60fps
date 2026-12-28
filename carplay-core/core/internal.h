@@ -17,6 +17,8 @@ void touch_stack(int pages);                           /* before a function with
 
 /* ---- carplay.c ---- */
 void carplay_on(int place);                            /* PLACE_... Only in full view are touches passed on */
+enum { START_W = 144, START_H = 64, TIMER_W = 88, BADGE_H = 48, COUNTER_W = 288 };
+int screen_start_contact(u32 now, u32 down);           /* includes a queued press just before Start disappeared */
 void set_start_codes(u8 *p, u32 n);                    /* in place of each unit's length */
 
 /* ---- video.c ---- */

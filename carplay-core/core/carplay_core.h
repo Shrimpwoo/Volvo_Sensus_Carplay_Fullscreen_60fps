@@ -114,6 +114,15 @@ extern volatile unsigned video_pictures, screen_drawn; /* how many have been dec
 /* ---- touches ---- */
 void carplay_press(void);                              /* a finger has come down on the picture in full view; where, the core finds out itself */
 
+/* One opt-in, fixed map gesture. Only the GUI may call these. The test
+ * never supplies contacts to DiPO or synthesizes Qt's observations. */
+enum { PROBE_PRESS = 1, PROBE_MOVE, PROBE_RELEASE, PROBE_CANCEL };
+void carplay_probe_begin(int mode, unsigned now, unsigned gui, int filter);
+void carplay_probe_note(int event);
+void carplay_probe_tick(unsigned now, int stop_reason);
+void carplay_probe_snapshot(int *fields);             /* CP21, 16 cumulative fields */
+void carplay_probe_finish(void);
+
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */
 enum { LOG_ERROR, LOG_INFO, LOG_DETAIL };
 void log_line(int level, const char *f, ...);          /* from any thread, never waits for the disk. Nothing private belongs into it */

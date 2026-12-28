@@ -61,6 +61,12 @@ Item {
     property int testRemaining: 0
     property int testElapsed: 0                  // whole seconds since the accepted Start tap
     property int testHidden: 0
+    property int probeMode: 0                    // 1 manual reference, 2 single automatic drag
+    property int probeState: 0
+    property int probeReason: 0
+    property int resultProbeMode: 0
+    property int resultProbeState: 0
+    property int resultProbeReason: 0
     property int resultMs: 0
     property int resultSamples: 0
     property int resultAvg10: -1
@@ -105,6 +111,17 @@ Item {
     Timer { id: asked; interval: 1000 }           // until the answer is here, there is no button to press
     function toFull() { opening = false; fullScreenAsked() }
     function show() { asked.restart(); command(2, 1) }
+    function probeName(mode) { return mode === 2 ? "Auto" : "Manual" }
+    function probeStatus(state) {
+        return ["No data", "Countdown", "Drag", "Observe", "Recorded", "Unavailable", "Stopped", "Input error"][state] || "Unknown"
+    }
+    function probeDetail(reason) {
+        return ["", "SendInput unavailable", "Display or window check unavailable", "Unexpected screen size",
+                "CarPlay window not in front", "Vehicle not ready or overlay open", "Stop pressed",
+                "Unexpected contact", "Timing interrupted", "OS rejected input", "OS rejected release",
+                "Touch cancelled", "Connection or layout changed", "Button already down",
+                "Move filter unavailable", "Internal error"][reason] || "Unknown reason"
+    }
 
     property string says: {
         if (car === -3) return "Another CarPlay app is running, and only one can. Uninstall Lysview if you have it, then restart the screen."
@@ -113,6 +130,8 @@ Item {
         if (car === 0) return "Looking for the car's CarPlay program."
         if (car === 1) {
             if (canRestore && checkingSize) return "Checking full screen…"
+            if (canRestore && testState === 1 && probeMode)
+                return probeName(probeMode) + " armed. Connect and open a map."
             if (canRestore && testState === 1 && testDuration === 60) return "60 s armed. Connect, then tap Start."
             if (canRestore && restoreStatus === 3 && size === 2) return "Full screen ready. Connect the iPhone."
             if (canRestore && restoreStatus < 0) return "Full screen not confirmed. Try again."
@@ -226,7 +245,12 @@ Item {
             property bool armed: plane.testState === 1
             property bool measured: plane.resultSamples > 0
             property bool canArm: plane.testState === 0 && plane.videoFps >= -1 && plane.large && !plane.checkingSize && plane.testError !== 4
-            function close() { open = false; page = 0; cleared = false }
+            property bool planning: false
+            property int probeChoice: 1
+            property bool parked: false
+            function leaveProbe() { planning = false; probeChoice = 1; parked = false }
+            onCanArmChanged: if (!canArm) leaveProbe()
+            function close() { leaveProbe(); open = false; page = 0; cleared = false }
             function requestPage(number) {
                 if (!visible || plane.testState !== 0 || number < 1 || number > plane.resultPages) return
                 cleared = false
@@ -238,24 +262,118 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : "FPS test"
+                text: tests.page ? "Test results" : tests.planning ? "Touch test" : "FPS test"
                 color: T.text; font.pixelSize: 44; font.bold: true
+            }
+            Rectangle {
+                objectName: "probeEntry"
+                visible: !tests.page && !tests.planning
+                enabled: tests.canArm
+                opacity: enabled ? 1 : 0.45
+                anchors.right: back.left; anchors.rightMargin: 14
+                width: 206; height: 72; radius: 18
+                color: enterProbe.pressed ? T.primaryDown : "#322959"
+                border.color: "#a998ff"; border.width: 2
+                Text { anchors.centerIn: parent; text: "Touch test"; color: T.text; font.pixelSize: 29 }
+                MouseArea { id: enterProbe; anchors.fill: parent; onClicked: tests.planning = true }
             }
             Key {
                 id: back
                 objectName: "testBack"
                 anchors.right: parent.right; width: 156; height: 72
                 label: "Back"
-                onTapped: if (tests.page) tests.page = 0; else tests.close()
+                onTapped: if (tests.page) tests.page = 0; else if (tests.planning) tests.leaveProbe(); else tests.close()
             }
             Item {
-                visible: !tests.page
+                objectName: "probePanel"
+                visible: tests.planning
+                anchors.fill: parent
+                Text {
+                    y: 96; color: "#ffbe55"; font.pixelSize: 26; font.bold: true
+                    text: "Parked only    ·    10 seconds    ·    Map only"
+                }
+                Row {
+                    y: 155; spacing: 12
+                    Repeater {
+                        model: 2
+                        Rectangle {
+                            objectName: index === 0 ? "probeManual" : "probeAuto"
+                            property bool selected: tests.probeChoice === index + 1
+                            width: 332; height: 80; radius: 14
+                            color: selectMode.pressed ? T.primaryDown : selected ? "#322959" : "#26262b"
+                            border.width: selected ? 3 : 0; border.color: "#a998ff"
+                            Text {
+                                anchors.centerIn: parent; color: T.text; font.pixelSize: 28
+                                text: index === 0 ? "Manual reference" : "Auto single drag"
+                            }
+                            MouseArea {
+                                id: selectMode; anchors.fill: parent
+                                onClicked: if (tests.probeChoice !== index + 1) {
+                                    tests.parked = false
+                                    tests.probeChoice = index + 1
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    y: 258; width: parent.width; height: 142; color: "#222227"; radius: 14
+                    Text {
+                        x: 24; y: 22; color: T.text; font.pixelSize: 29; font.bold: true
+                        text: tests.probeChoice === 1 ? "Drag left once" : "One automatic drag"
+                    }
+                    Text { x: 24; y: 78; color: T.text2; font.pixelSize: 24; text: "Across center · 240 px · 0.4 s" }
+                    Rectangle { x: 428; y: 69; width: 183; height: 4; color: "#a998ff" }
+                    Rectangle { x: 424; y: 60; width: 25; height: 4; rotation: -45; color: "#a998ff" }
+                    Rectangle { x: 424; y: 78; width: 25; height: 4; rotation: 45; color: "#a998ff" }
+                    Rectangle { x: 598; y: 58; width: 26; height: 26; radius: 13; color: "#a998ff" }
+                }
+                Text {
+                    objectName: "probeGuide"
+                    y: 427; width: parent.width; color: T.text; font.pixelSize: 25
+                    wrapMode: Text.WordWrap; lineHeight: 1.15
+                    text: "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\n" +
+                          (tests.probeChoice === 1 ? "Wait for the cue, then drag once and release."
+                                                   : "After 2 s, watch for map motion. Do not touch.") +
+                          "\nPress STOP to interrupt the test."
+                }
+                Item {
+                    objectName: "probeParked"
+                    y: 621; width: parent.width; height: 88
+                    Rectangle {
+                        x: 4; anchors.verticalCenter: parent.verticalCenter
+                        width: 38; height: 38; radius: 8
+                        border.width: 2; border.color: tests.parked ? T.primary : T.text2
+                        color: tests.parked ? T.primary : "transparent"
+                        Rectangle { visible: tests.parked; x: 7; y: 20; width: 11; height: 4; rotation: 45; color: T.text }
+                        Rectangle { visible: tests.parked; x: 13; y: 16; width: 18; height: 4; rotation: -45; color: T.text }
+                    }
+                    Text { x: 60; anchors.verticalCenter: parent.verticalCenter; color: T.text; font.pixelSize: 26; text: "I am parked and will stay parked." }
+                    MouseArea { anchors.fill: parent; onClicked: tests.parked = !tests.parked }
+                }
+                Key {
+                    objectName: "probeArm"
+                    y: 736; width: parent.width; height: 84
+                    enabled: tests.canArm && tests.parked
+                    opacity: enabled ? 1 : 0.45
+                    label: tests.probeChoice === 1 ? "Arm manual test" : "Arm auto test"
+                    onTapped: if (visible && enabled) {
+                        var choice = tests.probeChoice
+                        tests.leaveProbe()
+                        plane.command(8, choice)
+                    }
+                }
+            }
+            Item {
+                visible: !tests.page && !tests.planning
                 anchors.fill: parent
                 Text {
                     objectName: "testHint"
                     y: 86; width: parent.width; wrapMode: Text.WordWrap
-                    color: tests.armed ? "#91efb3" : T.text2; font.pixelSize: 24
+                    color: tests.armed ? "#91efb3" : T.text2
+                    font.pixelSize: tests.armed && plane.probeMode ? 21 : 24
                     text: {
+                        if (tests.armed && plane.probeMode) return plane.probeName(plane.probeMode) + " armed. Connect and open a map.\nHold at top left for 1.2 s and release to start."
                         if (tests.armed && plane.testDuration === 60) return "60 s armed. Connect, then tap Start at top left."
                         if (tests.armed) return "Ready for " + plane.testDuration + " s. Connect the iPhone to start."
                         if (plane.testState === 2) return "Recording · " + plane.testRemaining + " s left"
@@ -270,6 +388,7 @@ Item {
                 }
                 Row {
                     y: 146; spacing: 12
+                    opacity: tests.armed && plane.probeMode ? 0.45 : 1
                     Repeater {
                         model: 3
                         Rectangle {
@@ -310,6 +429,7 @@ Item {
                     id: hide
                     objectName: "testHide"
                     y: 310; width: 206; height: 84
+                    opacity: tests.armed && plane.probeMode ? 0.45 : 1
                     property bool checked: tests.armed ? plane.testHidden !== 0 : tests.hideCounter
                     Rectangle {
                         x: 4; anchors.verticalCenter: parent.verticalCenter; width: 36; height: 36; radius: 8
@@ -371,14 +491,30 @@ Item {
                 }
                 Text {
                     objectName: "resultIntervals"
+                    visible: !plane.resultProbeMode
                     y: 602; color: T.text; font.pixelSize: 23
                     text: tests.measured ? "Frame interval     P95  " + tests.interval(plane.resultP95) + "      P99  " + tests.interval(plane.resultP99)
                                          : "Disconnect after a test to view the results here."
                 }
                 Text {
                     objectName: "resultTimes"
+                    visible: !plane.resultProbeMode
                     y: 639; color: T.text; font.pixelSize: 23
                     text: tests.measured ? "Below 20 FPS   " + tests.time(plane.resultLowMs) + "       30+ FPS   " + tests.time(plane.resultHighMs) : ""
+                }
+                Text {
+                    objectName: "probeResult"
+                    visible: plane.resultProbeMode > 0
+                    y: 602; color: plane.resultProbeState >= 5 ? "#ffbe55" : T.text; font.pixelSize: 23
+                    text: plane.probeName(plane.resultProbeMode) + "  ·  " + plane.probeStatus(plane.resultProbeState) +
+                          (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
+                }
+                Text {
+                    objectName: "probeResultDetail"
+                    visible: plane.resultProbeMode > 0
+                    y: 639; color: T.text; font.pixelSize: 23
+                    text: plane.resultProbeReason ? plane.probeDetail(plane.resultProbeReason)
+                        : "Only a visual check can confirm map movement."
                 }
                 Text {
                     objectName: "testWarning"
@@ -462,6 +598,8 @@ Item {
         // Core leaves the opaque badges uncovered. Their digits pass taps through.
         property bool manualTest: covered && plane.videoFps >= -1 && plane.testDuration === 60
         property bool waitingForStart: manualTest && plane.testState === 1
+        property bool probe: covered && plane.testDuration === 10 && plane.probeMode > 0
+                             && (plane.testState === 1 || plane.testState === 2)
         // Segoe UI uses the full 17 + 31 pixels. Centre shorter fonts
         // within the same two rows without moving either badge or cutout.
         property int hudLabelHeight: 17
@@ -487,7 +625,7 @@ Item {
         }
         Rectangle {
             objectName: "fpsBadge"
-            visible: box.covered && plane.videoFps >= -1 && (box.waitingForStart || !plane.testHidden)
+            visible: box.covered && !box.probe && plane.videoFps >= -1 && (box.waitingForStart || !plane.testHidden)
             anchors.top: parent.top; anchors.right: parent.right
             width: 288; height: 48
             color: "#0c1411"
@@ -543,17 +681,92 @@ Item {
             anchors.fill: parent
             enabled: plane.showing
             property bool tracking: false
-            function endContact() {
-                if (tracking) plane.command(3, 0)
+            property bool probeContact: false
+            function endContact(cancelled) {
+                if (tracking) plane.command(3, cancelled && probeContact ? 2 : 0)
                 tracking = false
             }
             onPressed: {
                 tracking = plane.full && !plane.directStatus
+                probeContact = box.probe && plane.testState === 2
                 if (tracking) plane.command(3, 1)
             }
-            onReleased: endContact()
-            onCanceled: endContact()
+            onReleased: endContact(false)
+            onCanceled: endContact(true)
             onClicked: if (!plane.full) plane.toFull()
+        }
+        // These margins match the START and FPS openings in the native video strip.
+        Rectangle {
+            objectName: "probeBadge"
+            visible: box.probe
+            anchors.top: parent.top; anchors.right: parent.right
+            width: 288; height: 48; color: "#131315"
+            Text {
+                objectName: "probePhase"
+                anchors.centerIn: parent
+                color: plane.probeState >= 5 || plane.directStatus ? "#ffbe55" : "#91efb3"
+                font.pixelSize: 19; font.bold: true
+                text: {
+                    if (plane.directStatus) return "Video unavailable"
+                    var mode = plane.probeName(plane.probeMode)
+                    if (plane.testState === 1) return mode + " · Parked, map open?"
+                    if (plane.probeState === 1) return mode + " · Wait " + Math.max(1, 2 - plane.testElapsed) + " s"
+                    if (plane.probeState === 2) return plane.probeMode === 1 ? "Drag left once" : "Auto · Hands off"
+                    if (plane.probeState === 3) return "Watch map · " + Math.max(0, 10 - plane.testElapsed) + " s"
+                    return plane.probeStatus(plane.probeState) + (plane.probeReason ? " (" + plane.probeReason + ")" : "")
+                }
+            }
+        }
+        Rectangle {
+            id: probeButton
+            objectName: "probeAction"
+            visible: box.probe
+            property bool canStart: visible && plane.testState === 1 && plane.car === 2 && !plane.directStatus
+            property bool canStop: visible && plane.testState === 2 && plane.probeState < 4 && plane.testElapsed < 10
+            onCanStartChanged: if (!canStart) hold.reset()
+            anchors.top: parent.top; anchors.left: parent.left
+            width: 144; height: 64; color: "#0c1411"
+            Rectangle {
+                anchors.fill: parent; anchors.margins: 4; radius: 9
+                color: probeButton.canStop ? "#ff825e" : probeButton.canStart ? (hold.ready ? "#39ff75" : "#91efb3") : "#34343b"
+                Text {
+                    objectName: "probeActionLabel"
+                    anchors.centerIn: parent
+                    color: probeButton.canStart || probeButton.canStop ? "#0c1411" : T.text2
+                    font.pixelSize: probeButton.canStop ? 27 : 21; font.bold: true
+                    text: probeButton.canStop ? "STOP" : !probeButton.canStart ? "Wait" : hold.ready ? "Release" : hold.holding ? "Hold…" : "Hold 1.2 s"
+                }
+            }
+            Timer {
+                id: holdTime
+                interval: 1200
+                onTriggered: if (hold.holding && hold.pressed && probeButton.canStart) hold.ready = true
+            }
+            MouseArea {
+                id: hold
+                anchors.fill: parent
+                property bool holding: false
+                property bool ready: false
+                property double began: 0
+                function reset() { holdTime.stop(); holding = false; ready = false }
+                onPressed: {
+                    reset()
+                    if (probeButton.canStop) plane.command(9, 0)
+                    else if (probeButton.canStart) {
+                        began = Date.now()
+                        holding = true
+                        holdTime.start()
+                    }
+                }
+                onPositionChanged: if (mouse.x < 0 || mouse.y < 0 || mouse.x >= width || mouse.y >= height) reset()
+                onCanceled: reset()
+                onReleased: {
+                    var start = ready && holding && probeButton.canStart && Date.now() - began >= holdTime.interval &&
+                                mouse.x >= 0 && mouse.y >= 0 && mouse.x < width && mouse.y < height
+                    reset()
+                    if (start) plane.command(9, 1)
+                }
+            }
         }
         // Above the phone's touch area. A rejected Start leaves the control available.
         Rectangle {

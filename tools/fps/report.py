@@ -4,7 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        CP19_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
+                        CP19_FIELDS, CP20_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
+                        PROBE_CAPS, PROBE_REASONS, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
 _DASH = "—"
@@ -227,6 +228,54 @@ def _update_summary(rows, low, high):
         '대기 시간에 더하지 마세요. 각 평균은 해당 구간의 시간 합계를 표본 수 합계로 나눈 값입니다.</p></section>')
 
 
+def _probe_summary(rows, incomplete):
+    """Use the last valid snapshot. Repeated counters are not per-window samples."""
+    title = '<section id="probe"><h2>10초 터치 시험'
+    if not rows:
+        return title + '</h2><p class="notice">유효한 터치 기록이 없어 입력과 화면 반응을 판정할 수 없습니다.</p></section>'
+    r = rows[-1]
+    auto = r["probe_mode"] == 2
+    mode = "자동 드래그" if auto else "수동 기준"
+    state, reason, caps = r["probe_state"], r["probe_reason"], r["probe_caps"]
+    if auto:
+        release = "수락" if r["probe_up"] else "미확인"
+        sent = f'입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
+    else:
+        sent = "수동 시험에서는 자동 입력을 보내지 않습니다."
+    start, end = r["probe_start_ms"], r["probe_end_ms"]
+    timing = f'시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
+    confirmed = [label for bit, label in enumerate(PROBE_CAPS) if caps & (1 << bit)]
+    unknown = [label for bit, label in enumerate(PROBE_CAPS) if not caps & (1 << bit)]
+    warnings = []
+    if incomplete or state < 4:
+        warnings.append("기록이 일부만 남았거나 최종 상태가 확인되지 않았습니다.")
+    if state >= 5 or reason:
+        warnings.append(f'사유 {reason} · {PROBE_REASONS[reason]}.')
+    if auto and r["probe_sent"] and (not r["probe_up"] or r["probe_sent"] != r["probe_expected"]):
+        warnings.append("자동 입력의 전체 동작과 해제 기록을 확인하세요.")
+    if r["probe_active"] or r["probe_cancel_n"]:
+        warnings.append("Qt에서 접촉이 남아 있거나 취소가 관측됐습니다.")
+    if not r["probe_forwarded"] and r["probe_move_n"]:
+        warnings.append("Qt 이동은 관측됐지만 DiPO 전달 호출이 없습니다.")
+    if r["probe_forwarded"] and not r["probe_move_n"]:
+        warnings.append("DiPO 전달 호출은 있으나 Qt 이동을 확인하지 못했습니다.")
+    warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
+    return (
+        f'{title} · {mode}</h2>'
+        f'<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])} · 드래그 {timing}</p>'
+        f'<p class="notice">{" ".join(warnings)}</p>'
+        f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
+        f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
+        f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
+        f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
+        f'<p><b>DiPO</b> · 새 접촉 {r["probe_contacts"]:,}건 · 전달 호출 {r["probe_forwarded"]:,}회</p></div>'
+        f'<div class="transfer"><p>확인된 조건 · {", ".join(confirmed) or _DASH}</p>'
+        f'<p>미확인 조건 · {", ".join(unknown) or _DASH}</p></div>'
+        '<p class="foot">횟수는 시험 시작 후 마지막 유효 구간까지의 누적값입니다. 시각은 시험 시작 기준이며 '
+        '— 는 관측하지 못한 값입니다. 전달 호출은 차량에서 시도한 횟수입니다. '
+        '측정 종료와 이동 이벤트에 따른 갱신 요청 수는 터치 재생의 성공 판정에 사용할 수 없습니다.</p></section>')
+
+
 def _profile_summary(rows):
     """Compare runs at a consistent workload, with the active condition visible."""
     def total(key):
@@ -439,14 +488,15 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp20 = meta.get("version") == VERSIONS["CP20"]
+    cp21 = meta.get("version") == VERSIONS["CP21"]
+    cp20 = cp21 or meta.get("version") == VERSIONS["CP20"]
     cp19 = cp20 or meta.get("version") == VERSIONS["CP19"]
     cp18 = cp19 or meta.get("version") == VERSIONS["CP18"]
     direct_mode = cp18 or meta.get("version") == VERSIONS["CP17"]
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp20 else CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
+    fields = ["end_ms", *(FIELDS if cp21 else CP20_FIELDS if cp20 else CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
@@ -478,13 +528,14 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP20 · 0.1.20" if cp20 else "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
+        version="CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
         note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
+        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0) if cp21 else "",
         average=_mean(valid, "fps"), duration=_seconds(ms), count=len(valid),
         low_share=_percent(_duration(low), ms), low_time=_seconds(_duration(low)),
         high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),
@@ -702,7 +753,7 @@ footer{text-align:center;margin:12px}
  </div>
  <button type="button" id="print">요약 인쇄</button>
 </header>
-<section aria-label="세션 요약">
+$probe_summary<section aria-label="세션 요약">
  <div class="metrics">
   <div>평균 FPS<div class="big">$average</div><small>유효 $duration · $count개 구간</small></div>
   <div>20 FPS 미만<div class="big">$low_share</div><small>유효 시간 중 $low_time</small></div>

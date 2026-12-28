@@ -10,8 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, GAP_FIELDS, PROFILE_FIELDS,
-                        TRIAL_FIELDS, UPDATE_FIELDS, VERSIONS)
+from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, GAP_FIELDS,
+                        PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS, UPDATE_FIELDS, VERSIONS)
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
 from report import _route_summary, _unassigned, render
 
@@ -32,7 +32,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -52,6 +52,7 @@ DIRECT = (struct.pack("<I", 0x80000041) + bytes.fromhex("d0 0f 0a 0a 00 00 00 00
 TIMINGS = bytes.fromhex("ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 0c 0c 08")
 HEAD19 = HEADER.replace(b"CP13", b"CP19")
 HEAD20 = HEADER.replace(b"CP13", b"CP20")
+HEAD21 = struct.pack("<4s4BIhhI", b"CP21", 1, 1, 10, 1, 4, 100, 150, 1)
 # CP20 with a 150ms gap closed by a newer frame published after the first
 # request. The closing frame's WAIT is 30 - 10 ms (before/after sync 17/3).
 WINDOW20 = bytes.fromhex(
@@ -66,6 +67,111 @@ NEXT18 = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
 
 
 class Protocol(unittest.TestCase):
+    def test_cp21_snapshot_and_export(self):
+        # 10 one-second windows. Countdown, one 400 ms gesture, observation, finish.
+        head = struct.pack("<4s4BIhhI", b"CP21", 1, 0, 10, 10, 49, 100, 150, 1)
+        start = DIRECT + TIMINGS + bytes(7) + bytes.fromhex("0b 80 04 02 fe 03 2c")
+        drag = bytes(19) + bytes.fromhex("f2 3d 04 2c 02 02 28 02 02 02 a0 1f c0 25")
+        end = bytes(19) + bytes.fromhex("02 00 02")
+        pages = Pages()
+        pages.add(one_page(head + start + bytes(21) + drag + bytes(21) * 6 + end))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], meta["requested_s"], meta["partial"]), ("0.1.21", 10, False))
+        self.assertEqual(len(FORMATS["CP21"]), 168)
+        self.assertEqual(FORMATS["CP21"][:152], FORMATS["CP20"])
+        self.assertEqual([r["probe_state"] for r in rows], [1, 1] + [3] * 7 + [4])
+        self.assertEqual([rows[-1][k] for k in PROBE_FIELDS],
+                         [2, 4, 0, 255, 22, 1, 1, 20, 1, 0, 1, 1, 2000, 2400, 0, 22])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf8")
+            for label in ("CP21 · 0.1.21", "10초 터치 시험 · 자동 드래그", "시작 2초 · 종료 2.4초",
+                          "운영체제", "입력 수락 22/22건 · 해제 수락", "눌림 1회 · 이동 20회 · 해제 1회",
+                          "새 접촉 1건 · 전달 호출 1회", "GetAsyncKeyState", "실제 지도 이동을 화면에서 확인하세요."):
+                self.assertIn(label, html)
+            self.assertNotIn("최종 상태가 확인되지 않았습니다", html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                samples = list(csv.DictReader(f))
+            self.assertTrue(all(int(sample[k]) == r[k] for sample, r in zip(samples, rows) for k in PROBE_FIELDS))
+
+    def test_cp21_input_paths_and_failures(self):
+        manual = bytes.fromhex("03 00 02 08")
+        auto = bytes.fromhex("03 80 04 08 2c")
+        for tail, label in ((manual, "수동 기준"), (auto, "자동 드래그"),
+                            (bytes.fromhex("83 80 04 08 28 2c"), "DiPO 전달 호출이 없습니다."),
+                            (bytes.fromhex("03 88 04 08 02 2c"), "Qt 이동을 확인하지 못했습니다."),
+                            (bytes.fromhex("07 80 04 0a 02 2c"), "지원 조건 미충족"),
+                            (bytes.fromhex("07 80 04 0c 0c 2c"), "사용자가 중지함"),
+                            (bytes.fromhex("17 80 04 0e 14 2a 2c"), "운영체제가 해제 거절")):
+            with self.subTest(tail=tail):
+                pages = Pages()
+                pages.add(one_page(HEAD21 + WINDOW20 + tail))
+                html = render(*pages.unpack())
+                self.assertIn(label, html)
+                self.assertIn("실제 지도 이동을 화면에서 확인하세요.", html)
+                self.assertIn("최종 상태가 확인되지 않았습니다", html)
+        meta, rows = pages.unpack()
+        for reason, label in enumerate(PROBE_REASONS[1:], 1):
+            self.assertIn(label, render(meta, [{**rows[0], "probe_reason": reason}]))
+
+    def test_cp21_full_gap(self):
+        gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
+        for width in (2, 3, 1, 2, 2, 3, 2, 2):
+            gap += b"\xff" * width + b"\x01" * (width * 8)
+        pages = Pages()
+        pages.add(one_page(HEAD21 + gap))
+        meta, rows = pages.unpack()
+        self.assertTrue(all(rows[0][k] == -1 for k in PROBE_FIELDS))
+        self.assertIn("유효한 터치 기록이 없어", render(meta, rows))
+
+    def test_cp21_malformed_snapshots(self):
+        auto = bytes.fromhex("13 80 04 06 2c 2c")
+        manual = bytes.fromhex("03 00 02 08")
+        first = WINDOW20 + auto
+        pages = Pages()
+        pages.add(one_page(HEAD21 + first))
+        row = pages.unpack()[1][0]
+        for key, value in (("mode", 0), ("mode", 3), ("state", 0), ("state", 8), ("reason", 16),
+                           ("caps", 256), ("sent", 33), ("up", 2), ("expected", 0), ("active", 2),
+                           ("release_n", -1), ("move_n", 1000001)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                validate_row({**row, "probe_" + key: value}, "CP21")
+        two = struct.pack("<4s4BIhhI", b"CP21", 1, 1, 10, 2, 9, 100, 150, 1)
+        for data in (HEAD21 + first[:-1], HEAD21 + first + bytes(1), HEAD21 + WINDOW20,
+                     HEAD21 + WINDOW20 + bytes.fromhex("13 00 02 08 02"),
+                     HEAD21[:6] + bytes([60]) + HEAD21[7:] + first,
+                     HEAD21.replace(b"CP21", b"CP20") + WINDOW20,
+                     two + first + bytes(19) + bytes.fromhex("10 00 01"),
+                     two + WINDOW20 + manual + bytes(19) + bytes.fromhex("01 80 02 2c")):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(data))
+                pages.unpack()
+
+    def test_cp21_transport_limit(self):
+        self.assertEqual(MAX_BYTES["CP21"], 63666)
+        last = MAX_BYTES["CP21"] - 172 * CHUNK
+
+        def page(i, n):
+            return f"CP21:11223344:{i:03}:173:" + base64.b32encode(bytes(n)).decode().rstrip("=")
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pages.txt"
+            path.write_bytes(("\r\n".join(page(i, last if i == 173 else CHUNK) for i in range(173, 0, -1))
+                              + "\r\n").encode("utf-8-sig"))
+            pages = Pages()
+            for text in read_file(path):
+                pages.add(text)
+            self.assertFalse(pages.missing)
+            self.assertEqual(len(pages.parts), 173)
+            path.write_bytes(bytes(112 * 1024 + 1))
+            with self.assertRaises(ValueError):
+                read_file(path)
+        for text in (page(173, last + 1), page(1, CHUNK).replace(":173:", ":174:"), "CP21:11223344:01:01:AA"):
+            with self.assertRaises(ValueError):
+                Pages().add(text)
+
     def test_cp20_profile_and_event(self):
         pages = Pages()
         pages.add(one_page(HEAD20 + WINDOW20))
@@ -148,9 +254,6 @@ class Protocol(unittest.TestCase):
                 pages.add(text)
             self.assertFalse(pages.missing)
             self.assertEqual(len(pages.parts), 156)
-            path.write_bytes(bytes(96 * 1024 + 1))
-            with self.assertRaises(ValueError):
-                read_file(path)
         for text in (page(156, last + 1), page(1, CHUNK).replace(":156:", ":157:"),
                      "CP20:11223344:01:01:AA", "CP20:11223344:001:01:AA"):
             with self.assertRaises(ValueError):
@@ -752,6 +855,25 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("영상 update() 호출</th><td>2,793회</td><td>2,805ms</td><td>1.0ms</td><td>5ms", html)
         self.assertIn("터치 중 첫 요청 → 동기화</th><td>7회</td><td>15ms</td><td>2.1ms", html)
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
+
+    def test_cp21_probe_recordings(self):
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / "recordrecover21/pages"]
+        # Safety checks that prevented arming or recording intentionally have no QR pages.
+        recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
+        if not recordings and "SENSUS_TEST_ROOT" in os.environ:
+            self.skipTest("Earlier build has no CP21 recordings")
+        self.assertTrue(recordings, "Run the ARM touch probe scenarios before this test")
+        for name in recordings:
+            with self.subTest(scenario=name):
+                meta, rows = self.check_record(name)
+                self.assertEqual((meta["version"], meta["requested_s"]), ("0.1.21", 10))
+                html = render(meta, rows)
+                self.assertIn('id="probe"', html)
+                valid = [r for r in rows if r["fps"] >= 0]
+                if valid:
+                    last = valid[-1]
+                    self.assertIn(f'전달 호출 {last["probe_forwarded"]:,}회', html)
+                    self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
 
     def test_cp20_backup(self):
         if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover20").is_dir():

@@ -529,6 +529,106 @@ did("no test actions leak into playback")
 tell(car=1, live=0); tap("fpsTest"); place(3)
 check("home dismisses the menu", not panel.isVisible() and entry.isVisible())
 place(4); check("the menu stays closed when the layout returns", not panel.isVisible())
+
+# The ten-second trial is independent of the three FPS presets. Never
+# infer a map response from the OS or the Qt event count.
+commands.clear()
+probe = part("probePanel")
+probe_arm, action = part("probeArm"), part("probeAction")
+phase = part("probePhase")
+tap("fpsTest"); tap("probeEntry")
+check("fresh touch trial defaults to manual and unconfirmed",
+      probe.isVisible() and panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
+look("Touch test - manual")
+tap("probeArm"); did("cannot arm with parked box empty")
+tap("probeParked"); check("confirmation enables just this choice", probe_arm.isEnabled())
+tap("probeAuto"); check("auto requires fresh confirmation", not probe_arm.isEnabled())
+tap("probeParked"); tap("testBack"); tap("probeEntry")
+check("back forgets both confirmation and auto selection",
+      panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
+tap("probeParked"); tap("probeArm"); did("manual arms once without FPS commands", (8, 1))
+check("arm clears the parked consent", not probe.isVisible() and not panel.property("parked"))
+tell(testDuration=10, probeMode=1, testState=1)
+check("manual test remains cancellable while armed",
+      "Manual" in part("testHint").property("text") and not part("probeEntry").isEnabled())
+tap("testArm"); did("cancel an armed touch trial", (4, 0))
+tell(testState=0, probeMode=0)
+tap("probeEntry"); tap("probeAuto"); tap("probeParked")
+look("Touch test - auto")
+tap("probeArm"); did("arm only the requested automatic trial", (8, 2))
+tell(testState=1, probeMode=2)
+look("Touch test - armed")
+tap("testBack"); check("auto arm status is visible outside the panel", "Auto armed" in says())
+tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42, testElapsed=0)
+wait(550); did("connecting never starts an armed touch trial")
+look("Touch test - hold")
+check("trial reuses both native cutouts, without FPS or ordinary Start",
+      not badge.isVisible() and not start.isVisible() and not timer.isVisible() and action.isVisible()
+      and action.width() == 144 and action.height() == 64 and action.mapToScene(QPoint(0,0)) == QPoint(10,56)
+      and part("probeBadge").mapToScene(QPoint(0,0)) == QPoint(470,56)
+      and part("probeBadge").width() == 288 and part("probeBadge").height() == 48)
+tap("touch"); did("prepare the map before holding", (3, 1), (3, 0))
+tap("probeAction"); did("a tap cannot start or reach the phone")
+hold_point = action.mapToScene(QPoint(72,32)).toPoint()
+
+
+def hold_down():
+    QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, hold_point)
+
+
+def hold_up():
+    QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, hold_point)
+    wait(30)
+
+
+hold_down(); wait(1050); hold_up(); did("a short hold is ignored")
+hold_down(); QTest.mouseMove(view, hold_point + QPoint(112,0)); QTest.mouseMove(view, hold_point)
+wait(1280); hold_up(); did("leaving and returning to the button cancels the hold")
+hold_down(); wait(100); tell(directStatus=11); tell(directStatus=0); wait(1240); hold_up()
+did("a temporary display failure invalidates the hold")
+hold_down(); wait(1300)
+check("a complete hold prompts for release", part("probeActionLabel").property("text") == "Release")
+did("no test starts under a finger")
+hold_up(); did("only a valid release starts the trial", (9, 1))
+tell(testState=2, probeState=1)
+check("the two-second countdown has a local stop button",
+      part("probeActionLabel").property("text") == "STOP" and "2 s" in phase.property("text"))
+hold_down(); did("STOP is immediate on press", (9, 0))
+hold_up(); did("STOP release does not restart or reach CarPlay")
+tell(probeState=2, testElapsed=2)
+look("Touch test - active")
+check("auto trial calls for no touch", "Hands off" in phase.property("text"))
+tell(probeMode=1)
+check("manual reference asks for one drag", "Drag left" in phase.property("text"))
+tap("touch"); did("manual contact reaches the normal pipeline", (3, 1), (3, 0))
+tell(probeState=3, testElapsed=8)
+check("watch for movement after the drag", "Watch map" in phase.property("text"))
+tell(testElapsed=10)
+tap("probeAction"); did("STOP is inactive at the deadline")
+tell(probeState=6, probeReason=6, testElapsed=1)
+tap("probeAction"); did("STOP cannot fire again after an abort")
+check("aborted trial shows the reason number", "Stopped (6)" in phase.property("text"))
+tell(testState=3, probeMode=0)
+check("the trial cutouts clear on save", not action.isVisible() and not phase.isVisible() and badge.isVisible())
+tell(testState=0, live=0, car=1, videoFps=-1, pictureWidth=0, pictureHeight=0, resultProbeMode=2,
+     resultProbeState=5, resultProbeReason=1, resultPages=1, resultMs=10000, resultSamples=10, resultGaps=0)
+tap("fpsTest")
+look("Touch test - unavailable")
+check("an unavailable probe shows mode and reason alongside its QR",
+      part("probeResult").property("text") == "Auto  ·  Unavailable  (1)"
+      and "SendInput" in part("probeResultDetail").property("text") and qr.isEnabled())
+tell(resultProbeState=4, resultProbeReason=0)
+look("Touch test - recorded")
+check("a recorded trial still requires visual confirmation",
+      "visual check" in part("probeResultDetail").property("text"))
+tell(resultProbeState=7, resultProbeReason=10)
+check("failed release is visible", "release" in part("probeResultDetail").property("text"))
+tell(resultProbeMode=0)
+check("a subsequent FPS result restores its original summary",
+      not part("probeResult").isVisible() and part("resultIntervals").isVisible() and part("resultTimes").isVisible())
+tap("probeEntry"); tap("probeParked"); place(3); place(4); tap("fpsTest"); tap("probeEntry")
+check("changing the layout invalidates prior confirmation", not probe_arm.isEnabled())
+did("trial results and setup changes do not emit hidden commands")
 view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

@@ -403,6 +403,7 @@ static u32 said;                                       /* what the menu itself s
 static int touches_paused;
 static u32 last_full, released_at, buffered_at_take, confirmed_at, resumed_at;
 static int was_full;
+static u32 probe_owner_at, probe_owner_lost, probe_running;
 
 int carplay_allow_full_request(void)
 {
@@ -443,6 +444,12 @@ static void observe_menu(u32 now)
   int normal = is.status == SAID_MEDIA || is.status == SAID_OTHER;
   int playing = taken && is.status == said && is.owner == OWNER_PHONE && is.stream &&
                 carplay_live == LIVE_YES && video_buffered() != buffered_at_take;
+  /* Require a fresh sample from the same menu worker that suspends
+   * physical touches. Never resume a test interrupted by an overlay. */
+  int safe = normal && playing && !rival && phase == CAM_IDLE && full == PLACE_FULL;
+  __atomic_store_n(&probe_owner_at, safe ? now : 0, __ATOMIC_RELEASE);
+  if (!safe && __atomic_load_n(&probe_running, __ATOMIC_ACQUIRE))
+    __atomic_store_n(&probe_owner_lost, 1u, __ATOMIC_RELEASE);
   if (is.status == SAID_CAMERA || is.status == SAID_CALL || is.status == SAID_POPUP ||
       is.status == SAID_OFF || is.status >= SAID_UNKNOWN)
     __atomic_store_n(&touches_paused, 1, __ATOMIC_RELEASE);
@@ -918,6 +925,8 @@ static int (*finger_call(void))(BYTE, const u32 *, u32)
 static u32 whole(u32 time) { u32 now = GetTickCount() + 1000; return now - (u16)(now - time); }
 static int apart(u32 a, u32 b) { int d = (int)(a - b); return d < 0 ? -d : d; }
 
+#include "touch_probe.h"
+
 /* A touch is passed on when the page says that it was pressed. The unit does not tell the page of every swipe, so one that begins on the
  * picture is passed on without that; a tap is not, as it may be meant for something of the unit's over the picture. */
 static DWORD fingers(void *unused)
@@ -933,6 +942,7 @@ static DWORD fingers(void *unused)
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
     int n = 0, i, from = -1;
+    if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) probe_watch(now);
     if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE) ||
         (S90_DIRECT && carplay_live == LIVE_YES && full == PLACE_FULL && screen_direct_status())) {
       mode = PLACE_NONE; done = presses; waits = 0; continue;  /* discard contacts under an overlay, even if the layout stayed full */
@@ -970,6 +980,8 @@ static DWORD fingers(void *unused)
         continue;
       }
     }
+    if (from >= 0 && __atomic_load_n(&probe_running, __ATOMIC_ACQUIRE))
+      probe_contact(whole(t[from].time));
     int swipe = 0;
     if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
       const touch *f = &t[from];
@@ -988,6 +1000,7 @@ static DWORD fingers(void *unused)
     if (!named++) log_sync();
     /* shortcut: of a touch during which the 16 bits begin anew, what came after that and before this call is left out; matters once in thousands */
     int e = name_finger(1, &t[from].finger, t[from].time);
+    if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) probe_forward(whole(t[from].time));
     LOGD("[touch] finger %u from %u at %u,%u: %d; %d kept%s", t[from].finger, t[from].time, t[from].x, t[from].y, e, n, swipe ? "; a swipe that the page was not told of" : "");
   }
   return 0;
@@ -996,6 +1009,7 @@ static DWORD fingers(void *unused)
 void carplay_start(void)
 {
   lock_init(&gap_lock);
+  lock_init(&probe_lock);
   first_size();
   thread_start("carplay", worker, 0, 128 * 1024, 249);
   thread_start("fingers", fingers, 0, 0, 249);
@@ -1020,4 +1034,9 @@ void carplay_on(int place)
   full = place;
 }
 void carplay_press(void) { presses++; }
-void carplay_end(void) { ending = 1; for (int i = 0; i < 100 && ending != 2; i++) Sleep(20); }
+void carplay_end(void)
+{
+  if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) carplay_probe_finish();
+  ending = 1;
+  for (int i = 0; i < 100 && ending != 2; i++) Sleep(20);
+}

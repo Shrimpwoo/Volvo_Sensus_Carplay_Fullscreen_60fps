@@ -132,6 +132,7 @@ public:
   {
     LOG("[view] notifyWillSetWidgetState");
     changing = true;
+    if (probeActive()) probeBeat(GetTickCount(), 12);
     described = 0;                                     /* given anew after every change, as the unit may have shown another app */
     watch();
     sysui->reportWillSetWidgetStateCompleted(QIVIBuiltInSystemUI::PausingResultNoCapture);
@@ -164,6 +165,7 @@ public:
       QEvent::Type type = eventType(e);
       if (type == QEvent::MouseMove || type == QEvent::TouchUpdate) {
         ++moves;
+        if (probeActive()) carplay_probe_note(PROBE_MOVE);
         if (!(activeProfile() & 1) && seen != video_buffered()) requestLatest(REQUEST_MOVE);
       }
     }
@@ -294,12 +296,42 @@ public:
   bool manualTest(int state) const
   {
     const fps_view *v = fps_status();
-    return v->duration == FPS_MANUAL_SECONDS && v->state == state;
+    return (v->duration == FPS_MANUAL_SECONDS || v->duration == FPS_PROBE_SECONDS) && v->state == state;
+  }
+
+  bool probeActive() const
+  {
+    return probeMode && fps_status()->state == FPS_ACTIVE && fps_status()->duration == FPS_PROBE_SECONDS;
+  }
+
+  void probeBeat(unsigned now, int stop = 0)
+  {
+    if (!probeActive()) return;
+    if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
+    carplay_probe_tick(now, stop);
+    int p[16];
+    carplay_probe_snapshot(p);
+    updateProperty("probeReason", p[2], probeReason);
+    updateProperty("probeState", p[1], probeState);
   }
 
   void publishTest()
   {
     const fps_view *v = fps_status();
+    if (v->state != FPS_ARMED && v->state != FPS_ACTIVE && probeMode) {
+      carplay_probe_finish();
+      probeMode = 0;
+    }
+    if (hasProbe) {
+      set("probeMode", probeMode);
+      if (!probeActive()) {
+        updateProperty("probeReason", 0, probeReason);
+        updateProperty("probeState", 0, probeState);
+      }
+      set("resultProbeMode", v->probe_mode);
+      set("resultProbeState", v->probe_state);
+      set("resultProbeReason", v->probe_reason);
+    }
     set("testDuration", v->duration);
     set("testRemaining", v->remaining);
     if (hasStart && !manualTest(FPS_ACTIVE)) updateProperty("testElapsed", 0, timerSeconds);
@@ -321,7 +353,8 @@ public:
     set("testState", v->state);
     int hud = v->hidden ? 0 : HUD_FPS;
     if (manualTest(FPS_ARMED)) hud = HUD_START | HUD_FPS;
-    if (manualTest(FPS_ACTIVE)) hud |= HUD_TIMER;
+    if (probeActive()) hud = HUD_START | HUD_FPS;
+    else if (manualTest(FPS_ACTIVE)) hud |= HUD_TIMER;
     screen_fps_corner(counting ? hud : 0);
   }
 
@@ -339,11 +372,13 @@ public:
     else if (what == 2) carplay_show(v);
     else if (what == 3) {
       if (v == 1 && !screen_direct_status()) {
+        if (probeActive()) carplay_probe_note(PROBE_PRESS);
         pressed = true;
         released = false;
         ++touchCount;
         carplay_press();
-      } else if (!v && pressed) {
+      } else if ((!v || v == 2) && pressed) {
+        if (probeActive()) carplay_probe_note(v == 2 ? PROBE_CANCEL : PROBE_RELEASE);
         pressed = false;
         released = true;
         touchEnd = GetTickCount();
@@ -355,17 +390,37 @@ public:
       profile = (unsigned)v & 3u;
       hudMode = v >> 2;
     }
+    else if (what == 8 && (v == 1 || v == 2) && hasProbe && last.layoutState == 4 &&
+             !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
+      /* Separate reservation from the ordinary duration and Start commands.
+       * The local hold-to-start is required once more on the connected map. */
+      fps_command(4, FPS_PROBE_SECONDS, carplay_size == 1 || carplay_size == 2);
+      if (fps_status()->state == FPS_ARMED) {
+        profile = 0;
+        hudMode = 0;
+        probeMode = v;
+      }
+      publishTest();
+    }
+    else if (what == 9 && !v && probeActive()) probeBeat(GetTickCount(), 6);
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
+      if (what == 4 && (v == FPS_PROBE_SECONDS || v == -FPS_PROBE_SECONDS)) return;
       bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
       fps_command(what, v, hasCounter && (!manual || hasStart) && (carplay_size == 1 || carplay_size == 2));
       publishTest();
     }
-    else if (what == 6 && v == 1 && hasStart && counting && allowed && shown && !changing &&
+    else if (((what == 6 && !probeMode) || (what == 9 && probeMode && !pressed && hasProbe)) &&
+             v == 1 && hasStart && counting && allowed && shown && !changing &&
              last.layoutState == 4 && carplay_link == LINK_PHONE && carplay_live == LIVE_YES &&
-             carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() && fps_begin(1)) {
+             carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() &&
+             (!probeMode || !screen_direct_status()) && fps_begin(1)) {
       /* Discard the waiting window. A repeated Start cannot reset the baseline. */
       testStarted = GetTickCount();
       pressed = released = false;
+      if (probeMode) {
+        carplay_probe_begin(probeMode, testStarted, guiId, eventType != 0);
+        probeBeat(testStarted);
+      }
       readSample(testStarted, 0);
       publishTest();
       view->quickWindow()->update();
@@ -381,6 +436,7 @@ public:
     hasCounter = swapConnected && root() && root()->setProperty("inputFps", QVariant(-1))
                  && root()->setProperty("videoFps", QVariant(-1));
     hasStart = hasCounter && root()->setProperty("testElapsed", QVariant(0));
+    hasProbe = hasStart && root()->setProperty("probeMode", QVariant(0));
     fps_init();
     publishTest();
     /* The existing GUI timer also covers delayed queued notifications. */
@@ -439,7 +495,11 @@ public:
     if (counter != counting) {
       if (!counter && fps_status()->state == FPS_ACTIVE) {
         unsigned now = GetTickCount(), dt = now - sampleTime;
-        if (dt >= 250) readSample(now, dt <= 2500 ? dt : 0, dt);
+        if (probeActive()) {
+          probeBeat(now, 12);
+          if (!dt) dt = 1;
+        }
+        if (dt >= 250 || probeActive()) readSample(now, dt <= 2500 ? dt : 0, dt);
         fps_finish();
       }
       counting = counter;
@@ -482,7 +542,7 @@ private:
     bool changed = cache.sample != value;
     cache.sample = value;
     if (fps_status()->state == FPS_ACTIVE &&
-        (fps_status()->hidden || (group >= 0 && group != hudMode))) {
+        (probeActive() || fps_status()->hidden || (group >= 0 && group != hudMode))) {
       if (changed) ++hudSaved;
       return;
     }
@@ -612,6 +672,7 @@ private:
       }
       values[134] = (int)s.sync_gt16; values[135] = (int)s.sync_gt40;
       for (int i = 0; i < 16; ++i) values[136 + i] = (int)s.gap[i];
+      if (probeActive()) carplay_probe_snapshot(values + 152);
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -651,7 +712,7 @@ private:
    * the sample clock, so late beats skip ahead instead of accumulating drift. */
   void manualBeat(unsigned now)
   {
-    const unsigned end = FPS_MANUAL_SECONDS * 1000u;
+    const unsigned end = (unsigned)fps_status()->duration * 1000u;
     unsigned since = now - testStarted, elapsed = now - sampleTime;
     if (since < end) {
       if (since >= (timerSeconds + 1u) * 1000u) updateProperty("testElapsed", (int)(since / 1000u), timerSeconds);
@@ -675,6 +736,7 @@ private:
       if (gap > maxBeatGap) maxBeatGap = gap;
       lastBeat = now;
       if (fps_status()->state == FPS_ACTIVE) screen_beat(now);
+      if (probeActive()) probeBeat(now);
       if (manualTest(FPS_ACTIVE)) manualBeat(now);
     }
     requestLatest(REQUEST_TIMER);
@@ -715,6 +777,8 @@ private:
   unsigned frames, blank;
   bool firstReported = false;
   bool hasCounter = false, hasStart = false, counting = false;
+  bool hasProbe = false;
+  int probeMode = 0, probeState = 0, probeReason = 0;
   unsigned testStarted = 0;
   bool pressed = false, released = false;
   unsigned touchEnd = 0, touchCount = 0, touchSignals = 0, touchQueue = 0, touchMax = 0;

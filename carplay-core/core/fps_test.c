@@ -7,10 +7,10 @@
 #include "test_qr.h"
 
 enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, FIELDS18 = 96,
-       FIELDS19 = 112, GAP_START = 136, CHUNK = 370,
+       FIELDS19 = 112, GAP_START = 136, FIELDS20 = 152, CHUNK = 370,
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
-       CP20 = 0x30325043u };
+       CP20 = 0x30325043u, CP21 = 0x31325043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -21,11 +21,13 @@ typedef struct {
     struct { int row[ROWS][FIELDS16]; u32 checksum; } cp16; /* also CP17 */
     struct { int row[ROWS][FIELDS18]; u32 checksum; } cp18;
     struct { int row[ROWS][FIELDS19]; u32 checksum; } cp19;
+    struct { int row[ROWS][FIELDS20]; u32 checksum; } cp20;
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
 #define SLOT_BYTES(fields) (32u + ROWS * (fields) * 4u + 4u)
 typedef char size_check[sizeof(recording) == SLOT_BYTES(FPS_FIELDS) &&
+                        __builtin_offsetof(recording, data.cp20.checksum) == SLOT_BYTES(FIELDS20) - 4 &&
                         __builtin_offsetof(recording, data.cp19.checksum) == SLOT_BYTES(FIELDS19) - 4 &&
                         __builtin_offsetof(recording, data.cp18.checksum) == SLOT_BYTES(FIELDS18) - 4 &&
                         __builtin_offsetof(recording, data.cp16.checksum) == SLOT_BYTES(FIELDS16) - 4 &&
@@ -38,15 +40,16 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-/* CP20 masks occupy 4 + 2 + 3 + 1 + 2 + 2 + 3 + 2 bytes. Only the duration delta can need
+/* CP21 masks occupy 4 + 2 + 3 + 1 + 2 + 2 + 3 + 2 + 2 bytes. Only the duration delta can need
  * four bytes. All other values stay in [-1, 1000000], so their largest
  * zig-zag delta is 2000002, below 2^21 (three LEB128 bytes). */
 #define WIRE_BYTES(fields) (20 + ROWS * ((fields) / 8 + 4 + ((fields) - 1) * 3))
 static u8 wire[WIRE_BYTES(FPS_FIELDS)];
 _Static_assert(WIRE_BYTES(FIELDS18) <= 99 * CHUNK, "two-digit legacy page numbers");
 _Static_assert(WIRE_BYTES(FIELDS19) <= 115 * CHUNK, "CP19 page limit");
-_Static_assert(sizeof wire <= 156 * CHUNK, "CP20 page limit");
-enum { QR_CHARS = sizeof("CP20:FFFFFFFF:156:156:") - 1 + (CHUNK * 8 + 4) / 5 };
+_Static_assert(WIRE_BYTES(FIELDS20) <= 156 * CHUNK, "CP20 page limit");
+_Static_assert(sizeof wire <= 173 * CHUNK, "CP21 page limit");
+enum { QR_CHARS = sizeof("CP21:FFFFFFFF:173:173:") - 1 + (CHUNK * 8 + 4) / 5 };
 _Static_assert(QR_CHARS <= 620, "prefix and unpadded Base32 must fit test_qr_png");
 static u32 length, packet_id;
 
@@ -79,7 +82,7 @@ static int write_file(const wchar_t *name, const void *bytes, u32 n)
   return ok;
 }
 
-static int duration_ok(int sec) { return sec == 30 || sec == 60 || sec == 120; }
+static int normal_duration(int sec) { return sec == 30 || sec == FPS_MANUAL_SECONDS || sec == 120; }
 static const wchar_t *slot_name(u32 seq) { return seq & 1 ? L"fps-1.bin" : L"fps-0.bin"; }
 
 /* CP16 and CP17 have the same slot size. The magic selects the flag limit. */
@@ -91,7 +94,8 @@ static int field_count(u32 magic)
   if (magic == CP16 || magic == CP17) return FIELDS16;
   if (magic == CP18) return FIELDS18;
   if (magic == CP19) return FIELDS19;
-  if (magic == CP20) return FPS_FIELDS;
+  if (magic == CP20) return FIELDS20;
+  if (magic == CP21) return FPS_FIELDS;
   return 0;
 }
 
@@ -103,6 +107,7 @@ static const int *row_at(const recording *r, u32 i)
   if (r->magic == CP16 || r->magic == CP17) return r->data.cp16.row[i];
   if (r->magic == CP18) return r->data.cp18.row[i];
   if (r->magic == CP19) return r->data.cp19.row[i];
+  if (r->magic == CP20) return r->data.cp20.row[i];
   return r->data.current.row[i];
 }
 
@@ -149,7 +154,7 @@ static int gap_ok(const int *v)
 {
   if (v[44] < 0 || v[44] > v[31]) return 0;
   if (!v[44]) {
-    for (int j = GAP_START; j < FPS_FIELDS; ++j) if (v[j]) return 0;
+    for (int j = GAP_START; j < FIELDS20; ++j) if (v[j]) return 0;
     return 1;
   }
   int flags = v[137], request = v[145], sync = v[146], draw = v[147], retry = v[150];
@@ -163,6 +168,22 @@ static int gap_ok(const int *v)
   if ((flags & 4) ? (sync > request || sync < draw) : sync) return 0;
   if (v[139] ? (retry > request || retry < draw) : retry) return 0;
   return (flags & 16) || !v[149];
+}
+
+/* The probe records totals since Start. A duration-only gap carries no
+ * snapshot, so compare successive valid rows even when they straddle a gap. */
+static int probe_ok(const int *v, const int *prev)
+{
+  int mode = v[152];
+  if ((mode != 1 && mode != 2) || v[153] < 1 || v[153] > 7 ||
+      v[154] > 15 || v[155] > 255 || v[156] > 32 || v[157] > 1 ||
+      v[166] > 1 || v[167] != (mode == 2 ? 22 : 0)) return 0;
+  if (mode == 1 && (v[156] || v[157])) return 0;
+  if (prev) {
+    if (mode != prev[152]) return 0;
+    for (int j = 156; j <= 163; ++j) if (v[j] < prev[j]) return 0;
+  }
+  return 1;
 }
 
 /* Never overwrite the latest successful save before the replacement is complete. */
@@ -179,13 +200,15 @@ static void read_slot(u32 index)
   u32 magic = session.magic;
   int fields = field_count(magic);
   if (!fields || bytes != SLOT_BYTES(fields) || !session.n || session.n > ROWS ||
-      !duration_ok(session.seconds) || session.hidden > 1 || (session.sequence & 1) != index ||
+      (magic == CP21 ? session.seconds != FPS_PROBE_SECONDS : !normal_duration(session.seconds)) ||
+      session.hidden > 1 || (session.sequence & 1) != index ||
       session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
       (magic == CP12 ? session.data.cp12.checksum : magic == CP13 ? session.data.cp13.checksum :
        magic == CP14 ? session.data.cp14.checksum : fields == FIELDS16 ? session.data.cp16.checksum :
        magic == CP18 ? session.data.cp18.checksum : magic == CP19 ? session.data.cp19.checksum :
+       magic == CP20 ? session.data.cp20.checksum :
        session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
-  const int *first = 0;
+  const int *first = 0, *previous = 0;
   for (u32 i = 0; i < session.n; ++i) {
     const int *v = row_at(&session, i);
     if (v[0] < 1 || v[0] > 3600000 || v[31] > 1000 || (v[0] > 2500) != (v[6] == -1)) return;
@@ -206,8 +229,10 @@ static void read_slot(u32 index)
                               !timing_ok(v[92], v + 93))) return;
     if (fields >= FIELDS19 && !schedule_ok(v)) return;
     if (!first) first = v;
-    if (magic == CP20 && (v[112] != first[112] || !profile_ok(v) || !gap_ok(v))) return;
+    if (fields >= FIELDS20 && (v[112] != first[112] || !profile_ok(v) || !gap_ok(v))) return;
+    if (magic == CP21 && !probe_ok(v, previous)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
+    previous = v;
   }
   saved = session;
   sequence = saved.sequence;
@@ -267,6 +292,11 @@ static void describe(void)
       if (fps > result.high) result.high = fps;
       if (fps < 20) result.low_ms += span;
       if (fps >= 30) result.high_ms += span;
+      if (saved.magic == CP21) {
+        result.probe_mode = v[152];
+        result.probe_state = v[153];
+        result.probe_reason = v[154];
+      }
     }
     put_changes(v, last, ORIGINAL);
     if (fields >= FIELDS13) put_changes(v + ORIGINAL, last + ORIGINAL, FIELDS13 - ORIGINAL);
@@ -274,10 +304,11 @@ static void describe(void)
     if (fields >= FIELDS16) put_changes(v + FIELDS14, last + FIELDS14, FIELDS16 - FIELDS14);
     if (fields >= FIELDS18) put_changes(v + FIELDS16, last + FIELDS16, FIELDS18 - FIELDS16);
     if (fields >= FIELDS19) put_changes(v + FIELDS18, last + FIELDS18, FIELDS19 - FIELDS18);
-    if (fields == FPS_FIELDS) {
+    if (fields >= FIELDS20) {
       put_changes(v + FIELDS19, last + FIELDS19, GAP_START - FIELDS19);
-      put_changes(v + GAP_START, last + GAP_START, FPS_FIELDS - GAP_START);
+      put_changes(v + GAP_START, last + GAP_START, FIELDS20 - GAP_START);
     }
+    if (saved.magic == CP21) put_changes(v + FIELDS20, last + FIELDS20, FPS_FIELDS - FIELDS20);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -299,7 +330,8 @@ static int export_page(int page)
                        saved.magic == CP16 ? "CP16:%08x:%02d:%02d:" :
                        saved.magic == CP17 ? "CP17:%08x:%02d:%02d:" :
                        saved.magic == CP18 ? "CP18:%08x:%02d:%02d:" :
-                       saved.magic == CP19 ? "CP19:%08x:%03d:%03d:" : "CP20:%08x:%03d:%03d:";
+                       saved.magic == CP19 ? "CP19:%08x:%03d:%03d:" :
+                       saved.magic == CP20 ? "CP20:%08x:%03d:%03d:" : "CP21:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -330,9 +362,13 @@ static DWORD worker(void *unused)
       describe();
     } else if (task == FPS_SAVE) {
       session.sequence = sequence + 1;
-      session.data.current.checksum = crc32_data(&session, sizeof session - 4);
+      /* Keep CP20's row stride, CRC offset and exact file length on regular tests. */
+      u32 bytes = SLOT_BYTES(field_count(session.magic));
+      u32 checksum = crc32_data(&session, bytes - 4);
+      if (session.magic == CP20) session.data.cp20.checksum = checksum;
+      else session.data.current.checksum = checksum;
       saved = session;
-      disk_error = !write_file(slot_name(session.sequence), &session, sizeof session);
+      disk_error = !write_file(slot_name(session.sequence), &session, bytes);
       if (!disk_error) sequence = session.sequence;
       describe();
     } else if (task == FPS_QR) {
@@ -384,7 +420,8 @@ void fps_command(int command, int value, int available)
   if (command == 5 && value > 0 && value <= ui.pages && trigger) {
     requested_page = value;
     launch(FPS_QR);
-  } else if (command == 4 && (duration_ok(value) || value == -30 || value == -60 || value == -120)) {
+  } else if (command == 4 && (normal_duration(value) || value == -30 || value == -60 || value == -120 ||
+                              value == FPS_PROBE_SECONDS || value == -FPS_PROBE_SECONDS)) {
     if (!available || !trigger) { ui.error = 4; return; }
     ui.error = disk_error;
     ui.hidden = value < 0;
@@ -396,9 +433,10 @@ void fps_command(int command, int value, int available)
 static int elapsed;
 int fps_begin(int start_pressed)
 {
-  if (ui.state != FPS_ARMED || (ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
+  int probe = ui.duration == FPS_PROBE_SECONDS;
+  if (ui.state != FPS_ARMED || (probe || ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = CP20;
+  session.magic = probe ? CP21 : CP20;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;
@@ -411,9 +449,11 @@ int fps_begin(int start_pressed)
 void fps_capture(const int values[FPS_FIELDS])
 {
   if (ui.state != FPS_ACTIVE || values[0] <= 0 || session.n >= ROWS) return;
-  int *v = session.data.current.row[session.n++];
+  int fields = field_count(session.magic);
+  int *v = session.magic == CP20 ? session.data.cp20.row[session.n] : session.data.current.row[session.n];
+  ++session.n;
   v[0] = values[0] > 3600000 ? 3600000 : values[0];
-  for (int i = 1; i < FPS_FIELDS; ++i) {
+  for (int i = 1; i < fields; ++i) {
     int x = values[i];
     if (i >= FIELDS16 && x < 0) x = 0;
     v[i] = v[0] > 2500 || x < 0 ? -1 : x > 1000000 ? 1000000 : x;

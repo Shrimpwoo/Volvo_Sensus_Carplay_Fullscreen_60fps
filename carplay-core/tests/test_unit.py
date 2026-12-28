@@ -57,6 +57,7 @@ def load_cases(name):
 load_cases("egl")
 load_cases("decoder")
 load_cases("route")
+load_cases("probe")
 NEW_CONNECT_STORIES = ("connect_three_four", "connect_initial_four", "connect_timeout", "connect_cancel",
                        "connect_replug", "connect_overlay", "connect_idle", "recordmixed14")
 STORIES.extend(NEW_CONNECT_STORIES)
@@ -640,10 +641,13 @@ def on_call(_uc, at, _size, _):
     elif n == "GetProcAddressW":
         symbol = wstr(arg(1))
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
+        if symbol in ProbeInput.functions:
+            assert files[arg(0)].lower() == "coredll.dll"
+            if symbol == ProbeInput.missing.get(STORY): r = 0
         if symbol.startswith(("?installEventFilter@", "?type@QEvent@")):
             assert files[arg(0)].lower() == "qt5core.dll"
             if (STORY == "noeventtype" and symbol.startswith("?type@")) or (
-                    STORY == "nofilter" and symbol.startswith("?installEventFilter@")):
+                    STORY in ("nofilter", "probe_nofilter") and symbol.startswith("?installEventFilter@")):
                 r = 0
         if STORY == "egl_shared_noquery" and symbol == "VirtualQuery": r = 0
         if EGL_MOCK and symbol in SYNC_FUNCTIONS:
@@ -653,6 +657,8 @@ def on_call(_uc, at, _size, _):
         if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
     elif n == "GetCurrentThreadId":
         r = 0x456 if current is gui else 0x567
+    elif n in ProbeInput.functions:
+        r = ProbeInput.call(n)
     elif n == "GetCurrentThread":
         assert current is gui
         r = 1234
@@ -1039,8 +1045,8 @@ class Car:
         c.signal()
         return 0
 
-    def touch(finger, *points):
-        """a finger as the touch thread sees it: ten milliseconds from point to point, the last one lets go"""
+    def touch(finger, *points, final=True):
+        """Queue contact points 10 ms apart. A probe can also feed one event at a time."""
         c, t = Car, Car.THREAD
 
         def one(x, y, down):
@@ -1052,7 +1058,9 @@ class Car:
             else: end = c.get(t + 0x10C); c.put(end, finger, int(now) & 0xFFFF, down, x, y); c.put(t + 0x10C, end + 20)
             first, end = c.get(t + 0x108), c.get(t + 0x10C)
             if end - first > 1200: c.mem[first:end - 20] = c.mem[first + 20:end]; c.put(t + 0x10C, end - 20)      # it keeps the last 60
-        for i, (x, y) in enumerate(points): soon_done.append((now + 10 * i, lambda x=x, y=y, d=int(i < len(points) - 1): one(x, y, d)))
+        for i, (x, y) in enumerate(points):
+            down = int(not final or i < len(points) - 1)
+            soon_done.append((now + 10 * i, lambda x=x, y=y, d=down: one(x, y, d)))
 
     def name_finger(n, finger, since):
         c, t = Car, Car.THREAD
@@ -1941,7 +1949,8 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 156, props)
+    limit = 173 if STORY in PROBE_CASES else 156
+    check("a bounded nonempty result is available", 1 <= total <= limit, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -2005,7 +2014,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic == b"CP20":
+    if magic in (b"CP20", b"CP21"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2017,7 +2026,7 @@ def record_rows(seconds, expected=b"CP20"):
                   for r in valid), [r[96:136] for r in valid[:2]])
         for r in valid:
             if not r[44]:
-                check("no stale swap snapshot", not any(r[136:]), r)
+                check("no stale swap snapshot", not any(r[136:152]), r)
                 continue
             flags, draw = r[137], r[147]
             check("the longest fresh-swap gap retains ordered timings",
@@ -2225,7 +2234,7 @@ def recordrecover():
 recordrecover13 = recordrecover14 = recordrecover
 
 
-RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152}
+RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168}
 
 
 def recordrecover16():

@@ -35,6 +35,20 @@ GAP_FIELDS = (
     "gap_ms gap_flags gap_source gap_retries gap_input_max_ms gap_inputs gap_received_ms gap_decoded_ms "
     "gap_buf_ms gap_request_ms gap_sync_ms gap_draw_ms gap_submit_ms gap_beat_ms gap_retry_ms gap_end_ms"
 ).split()
+PROBE_FIELDS = (
+    "probe_mode probe_state probe_reason probe_caps probe_sent probe_up "
+    "probe_down_n probe_move_n probe_release_n probe_cancel_n probe_contacts probe_forwarded "
+    "probe_start_ms probe_end_ms probe_active probe_expected"
+).split()
+PROBE_STATES = ("", "시작 대기", "드래그 중", "반응 관측 중", "측정 종료", "지원 조건 미충족", "시험 중단", "입력 실패")
+PROBE_REASONS = (
+    "기록된 문제 없음", "SendInput 함수 없음", "화면 또는 창 확인 기능 없음", "해상도 또는 화면 배치 불일치",
+    "앱 소유의 전면 창 미확인", "차량 화면 준비 미완료 또는 가림", "사용자가 중지함", "추가 접촉 또는 개입 감지",
+    "시험 타이머 지연", "운영체제가 입력 거절", "운영체제가 해제 거절", "터치 취소",
+    "연결 종료 또는 화면 전환", "이미 눌린 버튼 감지", "Qt 이동 필터 없음", "내부 오류",
+)
+PROBE_CAPS = ("SendInput", "화면 정보 조회", "768 × 1024 해상도", "창 확인 기능",
+              "앱 소유 전면 창", "Qt 이동 필터", "CarPlay 화면 준비 및 소유", "GetAsyncKeyState")
 SOURCES = ("signal", "move", "timer")
 SOURCE_LABELS = ("영상 알림", "이동 이벤트", "타이머")
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
@@ -42,10 +56,11 @@ CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
 CP17_FIELDS = CP14_FIELDS + EGL_FIELDS
 CP18_FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
 CP19_FIELDS = CP18_FIELDS + UPDATE_FIELDS
-FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
+CP20_FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
+FIELDS = CP20_FIELDS + PROBE_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
-           "CP20": FIELDS}
+           "CP20": CP20_FIELDS, "CP21": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

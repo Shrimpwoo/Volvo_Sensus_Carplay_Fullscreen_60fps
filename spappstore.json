@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.20",
-      "versionCode": 22,
-      "summary": "IHU 3.2. Touch A/B tests, CP20 frame timing, lighter HUD. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
+      "version": "0.1.21",
+      "versionCode": 23,
+      "summary": "IHU 3.2. Parked map test, one optional drag and CP21. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.20.zip",
-      "size": 119280,
-      "sha256": "4ee996ed0af5452f0d2b20cbf33eb24d8b2a016daaeed2070835e6ebe9ad25a6",
+      "url": "packages/0x000000DB-0.1.21.zip",
+      "size": 125922,
+      "sha256": "47f88ff432fe44f5f128aa2942ff7b3e43bec20202f4658486d450af889b052f",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.20",
+          "versionCode": 22,
+          "url": "packages/0x000000DB-0.1.20.zip",
+          "size": 119280,
+          "sha256": "4ee996ed0af5452f0d2b20cbf33eb24d8b2a016daaeed2070835e6ebe9ad25a6",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.19",
           "versionCode": 21,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.9.zip",
           "size": 69860,
           "sha256": "f964766ff07a2b2145a0c09be7e2121697fc1155232f588787c555610e461b3c",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.8",
-          "versionCode": 9,
-          "url": "packages/0x000000DB-0.1.8.zip",
-          "size": 68549,
-          "sha256": "d6df403627899e1cf1a03585aa9c5affff3b60a26a81bf5f6486adca600f2173",
           "ihu": [
             "3.2"
           ]

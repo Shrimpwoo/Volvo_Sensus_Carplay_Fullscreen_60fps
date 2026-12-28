@@ -64,7 +64,9 @@ static struct {
 } api;
 
 static HANDLE gl_library;
-static int testing;
+static int testing, issue, synchronous;
+int egl_issue(void) { return issue; }
+int egl_sync_only(void) { return synchronous; }
 static int libraries(void)
 {
   static int tried;
@@ -102,8 +104,10 @@ static int has(const char *s, const char *extension)
 static int extensions(void *display)
 {
   const char *gl = glGetString(GL_EXTENSIONS), *e = api.query(display, EGL_EXTENSIONS);
-  if (!has(gl,"GL_OES_EGL_image") || !has(e,"EGL_KHR_fence_sync") ||
+  issue = E_EXTENSION;
+  if (!has(gl,"GL_OES_EGL_image") ||
       !(has(e,"EGL_KHR_image") || (has(e,"EGL_KHR_image_base") && has(e,"EGL_KHR_image_pixmap")))) return 0;
+  issue = E_LIBRARY;
   api.make = api.find("eglCreateImageKHR");
   api.end = api.find("eglDestroyImageKHR");
   api.fence = api.find("eglCreateSyncKHR");
@@ -111,7 +115,8 @@ static int extensions(void *display)
   api.discard = api.find("eglDestroySyncKHR");
   api.target = api.find("glEGLImageTargetTexture2DOES");
   if (!api.target) api.target = GetProcAddressW(gl_library, L"glEGLImageTargetTexture2DOES");
-  if (!api.make || !api.end || !api.fence || !api.poll || !api.discard || !api.target) return 0;
+  if (!api.make || !api.end || !api.target) return 0;
+  synchronous = !has(e,"EGL_KHR_fence_sync") || !api.fence || !api.poll || !api.discard;
   if (!api.allocate) {
     HANDLE g = LoadLibraryW(L"GraphicsLib.dll");
     if (!g) return 0;
@@ -153,8 +158,10 @@ typedef struct {
   const wchar_t *attempt, *once, *good, *bad;
   int checked, active, denied, passed;
 } journal;
-static journal share = { L"s90-egl-share-try", L"s90-egl-share-twice", L"s90-egl-share-good", L"s90-egl-share-bad", 0,0,0,0 };
-static journal direct = { L"s90-egl-direct-try", L"s90-egl-direct-twice", L"s90-egl-direct-good", L"s90-egl-direct-bad", 0,0,0,0 };
+/* 0.1.15 also cached timing vetoes as bad. Carry forward interruptions,
+ * but give this release one pixel-checked initialization of its own. */
+static journal share = { L"s90-egl-share-try", L"s90-egl-share-twice", L"s90-egl-share-good", L"s90-egl-share-bad16", 0,0,0,0 };
+static journal direct = { L"s90-egl-direct-try", L"s90-egl-direct-twice", L"s90-egl-direct-good", L"s90-egl-direct-bad16", 0,0,0,0 };
 static int pending, can_direct;
 int egl_testing(void) { return testing; }
 int egl_pending(void) { return __atomic_load_n(&pending,__ATOMIC_ACQUIRE); }
@@ -190,6 +197,8 @@ static int permitted(journal *j)
     j->denied = 1;
   } else {
     j->denied = mark(j->bad,-1);
+    if (!j->denied && mark(j->once,-1))
+      j->denied = mark(j == &share ? L"s90-egl-share-bad" : L"s90-egl-direct-bad",-1);
     LOG("[egl] cache route=%d good=%d bad=%d",j == &direct ? EGL_DIRECT : EGL_SHARED, mark(j->good,-1),j->denied);
   }
   return !j->denied;
@@ -213,7 +222,7 @@ void egl_result(int route, int good)
     if (j->active) mark(j->attempt,0);
     j->active = 0;
   }
-  allow_direct(S90_DIRECT && share.passed && !share.denied && permitted(&direct));
+  allow_direct(S90_DIRECT && !synchronous && share.passed && !share.denied && permitted(&direct));
   LOG("[egl] result route=%d good=%d at=%u",route,good,GetTickCount());
 }
 
@@ -319,6 +328,8 @@ static int image(slot *s, u32 address, u32 rows)
   s->pixmap[2] = 2; s->pixmap[3] = address;
   /* A non-preserved import could destroy a live OMX frame before fallback. */
   s->image = api.make(g.display,0,PIXMAP,s->pixmap,attributes);
+  /* We fill the private pixmap after import. Never discard OMX contents. */
+  if (!s->image && s->surface) s->image = api.make(g.display,0,PIXMAP,s->pixmap,0);
   if (!s->image || !texture(&s->texture)) return 0;
   api.target(TEX,s->image);
   return !error();
@@ -458,7 +469,8 @@ static int test(slot *s, int end)
 
 /* A slot can return to the CPU only when the fence for its LAST draw has
  * signalled. glFinish is an error path for a missing fence (or failed
- * readback), never a timeout policy and never in normal playback. */
+ * readback). Shared-only drivers without fences complete in egl_submit.
+ * A timed-out fence never authorizes reuse. */
 static int signalled(slot *s, u64 wait_ns)
 {
   if (s->uncertain) {
@@ -541,17 +553,25 @@ int egl_close(void)
 
 int egl_prepare(void)
 {
+  issue = E_CONTEXT;
   if (egl_pending()) return g.ready && !g.disabled && current();
-  if (!permitted(&share) || !libraries() || !attrib.valid) return 0;
+  if (!permitted(&share)) { issue = E_BLOCKED; return 0; }
+  if (!libraries()) { issue = E_LIBRARY; return 0; }
+  if (!attrib.valid) { issue = E_GL; return 0; }
   void *context = api.context(), *display = api.display();
-  if (!context || !display || !extensions(display) || error() || !begin(&share)) return 0;
+  if (!context || !display || !extensions(display)) return 0;
+  if (error()) { issue = E_GL; return 0; }
+  if (!begin(&share)) { issue = E_JOURNAL; return 0; }
   testing = 1;
   g.context = context; g.display = display;
   __atomic_store_n(&pending,1,__ATOMIC_RELEASE);
   glActiveTexture(TEXTURE0);
+  issue = E_IMAGE;
   for (int i = 0; i < SHARES; ++i) if (!surface(i)) goto failed;
   for (int order = 0; order < 2; ++order) {
+    issue = E_SHADER;
     if (!link_program(order)) goto failed;
+    issue = E_PIXELS;
     /* Top and bottom, both horizontal edges, all four surfaces, then
      * overwrite the first. A stale texture or dirty padding cannot pass. */
     int pass = 1;
@@ -567,6 +587,7 @@ int egl_prepare(void)
     }
     if (pass) {
       LOG("[egl] verified order=%d tests=%u",order,g.checks);
+      issue = synchronous ? E_EXTENSION : E_OK;
       g.ready = 1;
       return 1;
     }
@@ -630,7 +651,7 @@ static void take(slot *s, const video_frame *f)
 static int direct_bind(const video_frame *f)
 {
   if (f->route != EGL_DIRECT || !egl_can_direct() || f->pitch != STRIDE ||
-      f->extent < STRIDE * f->rows * 3/2 || direct.denied || g.looks >= 24) return 0;
+      f->extent < STRIDE * f->rows * 3/2 || direct.denied) return 0;
   slot *s = 0;
   for (int i = 0; i < LOANS; ++i) {
     slot *b = g.loan+i;
@@ -640,13 +661,18 @@ static int direct_bind(const video_frame *f)
   if (!s) return 0;
   int end = 0;
   if (g.verified != f->stream) {
+    /* A blank loading screen must not disable import for the whole drive. */
+    if (g.looks >= 24) {
+      if (++g.looks < 40) return 0;
+      g.looks = 24;
+    }
     testing = 1;
     end = sample(f);
     if (!end) {
-      if (++g.looks == 24) LOG("[egl] direct skipped: no informative sample");
+      if (g.looks < 24 && ++g.looks == 24) LOG("[egl] waiting for informative pixels");
       return 0;
     }
-    if (!begin(&direct)) return 0;
+    if (!begin(&direct)) { issue = E_JOURNAL; allow_direct(0); return 0; }
   }
   glActiveTexture(TEXTURE0);
   if (image(s,(u32)f->y,f->rows) && (!end || test(s,end)) && bind(s,FULL_H,FULL_H)) {
@@ -655,6 +681,7 @@ static int direct_bind(const video_frame *f)
     g.bound = s;
     return EGL_DIRECT;
   }
+  issue = E_IMPORT;
   egl_result(EGL_DIRECT,0);
   error();
   if (!signalled(s,0) || !detach(s)) {
@@ -698,7 +725,7 @@ int egl_bind(const video_frame *f, int attempt_direct)
     g.bound = s;
     return EGL_SHARED;
   }
-  return 0;
+  return EGL_BUSY;
 }
 int egl_repaint(void)
 {
@@ -721,7 +748,10 @@ int egl_submit(const video_frame *f)
    * newest fence always covers both reads. No Qt swap is used as a fence. */
   s->uncertain = 1;
   if (current() && !error()) {
-    if (!s->sync || api.discard(g.display,s->sync)) {
+    if (synchronous && s->surface && !s->sync) {
+      glFinish();
+      if (!error() && current()) s->uncertain = 0;
+    } else if (!synchronous && (!s->sync || api.discard(g.display,s->sync))) {
       s->sync = api.fence(g.display,FENCE,0);
       if (s->sync) {
         glFlush();

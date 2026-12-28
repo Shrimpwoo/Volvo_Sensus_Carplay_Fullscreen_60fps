@@ -79,6 +79,11 @@ int screen_cleanup_requested(void)
 volatile unsigned screen_drawn;
 static lock timing_lock;
 static screen_timing times;
+/* Protected by timing_lock. Do not sample renderer-owned pick on the GUI
+ * thread. Freeze pre-Start counts once, even across decoder restarts. */
+static struct { u32 stream, state, reason, flags; } route_info;
+static struct { u32 stream, shared, imported; } stream_totals;
+static u32 pre_shared, pre_imported;
 static u32 measurement, began, last_gl_path;
 #include "screen_trace.h"
 static int probed, interval_seen;
@@ -87,6 +92,14 @@ void screen_read_timing(screen_timing *out, int review_window)
 {
   lock_in(&timing_lock);
   *out = times;
+  out->egl_flags = S90_SHARED | (S90_DIRECT << 1);
+  if (route_info.stream && route_info.stream == video_stream_id()) {
+    out->egl_state = route_info.state;
+    out->egl_reason = route_info.reason;
+    out->egl_flags |= route_info.flags;
+  }
+  out->pre_shared = pre_shared;
+  out->pre_imported = pre_imported;
 #if S90_TRACE
   trace_row row = trace;
   memset(&trace,0,sizeof trace);
@@ -572,6 +585,9 @@ void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
 #endif
   if (start) {
     began = GetTickCount();
+    u32 stream = video_stream_id();
+    pre_shared = stream_totals.stream == stream ? stream_totals.shared : 0;
+    pre_imported = stream_totals.stream == stream ? stream_totals.imported : 0;
     before_test = reported;
     __atomic_store_n(&review, 0, __ATOMIC_RELEASE);
     memset(&gaps, 0, sizeof gaps);
@@ -601,7 +617,7 @@ void screen_swapped(void)
   if (pending.measurement != __atomic_load_n(&measurement,__ATOMIC_ACQUIRE)) return;
   u32 now = GetTickCount();
 #if S90_SHARED
-  sample_route(now);
+  sample_route();
 #endif
   if (pending.route < EGL_SHARED && pending.testable && pending.stream == video_stream_id()) {
     tune_transfer(pending.direct, pending.wide, pending.copy, pending.upload, now);
@@ -623,6 +639,12 @@ void screen_swapped(void)
   __atomic_add_fetch(&fresh_swaps,1u,__ATOMIC_RELAXED);
   publish_trial();
   times.swaps++;
+  if (stream_totals.stream != pending.stream) {
+    stream_totals.stream = pending.stream;
+    stream_totals.shared = stream_totals.imported = 0;
+  }
+  if (pending.route == EGL_SHARED) ++stream_totals.shared;
+  if (pending.route == EGL_DIRECT) ++stream_totals.imported;
 #if S90_TRACE
   trace_frame(pending.stream,pending.number,pending.route,pending.valid,pending.received,
               pending.decoded,pending.submitted,now);
@@ -749,7 +771,7 @@ void screen_end(void)
 int screen_can_lend(void)
 {
 #if S90_DIRECT
-  return lifecycle && !needs_close() && egl_can_direct();
+  return lifecycle && current_context && !needs_close();
 #else
   return 0;
 #endif
@@ -926,9 +948,7 @@ draw_quad:
       if (fresh && route == EGL_DIRECT) borrowed = 0;
       if (borrowed) { video_uploaded(); borrowed = 0; }
       if (!submitted) {
-        descend("submit-error",0);
-        pick.denied = 1;
-        video_egl(0);
+        choose_route(0,E_SUBMIT);
         __atomic_store_n(&closing,1u,__ATOMIC_RELEASE);
         goto restore;
       }
@@ -962,6 +982,7 @@ draw_quad:
 restore:
   if (borrowed) video_uploaded();
 #if S90_SHARED
+  publish_route();
   egl_attrib_restore();
 #endif
   if (!attrib) glDisableVertexAttribArray(0);

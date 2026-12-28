@@ -6,6 +6,7 @@ files. The analyzer executables installed on the PC are never used or updated.
 """
 import argparse
 import base64
+import csv
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ def restored_codes(record):
                                  meta["p95_ms"], meta["p99_ms"], meta["sequence"]))
     previous = [0] * len(fields)
     for row in rows:
-        for start, width in ((0, 32), (32, 16), (48, 24)):
+        for start, width in ((0, 32), (32, 16), (48, 24), (72, 8)):
             if start >= len(fields):
                 break
             mask, changes = 0, bytearray()
@@ -106,16 +107,38 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
+        # Historical analyzers do not understand CP16. Independently compare
+        # its CLI output against each slot field, including the new counters.
+        programs = [("candidate", HERE / "analyzer.py")]
+        if pages.fmt != "CP16":
+            programs.append(("baseline", baseline))
         outputs = []
-        for name, program in (("baseline", baseline), ("candidate", HERE / "analyzer.py")):
+        for name, program in programs:
             dest = work / name
             subprocess.run([sys.executable, "-B", str(program), "--out", str(dest), *map(str, files)],
                            check=True, capture_output=True)
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv")])
-        require(outputs[0] == outputs[1], "CSV or JSON changed")
-        require(json.loads(outputs[1][0]) == dict(meta=meta, rows=rows), "Decoded values changed")
+        if pages.fmt == "CP16":
+            with (folder / "samples.csv").open(encoding="utf-8-sig", newline="") as csvfile:
+                samples = list(csv.DictReader(csvfile))
+            require(len(samples) == len(rows), "CP16 CSV row count")
+            for sample, row in zip(samples, rows):
+                require(all(sample[key] == (str(value) if value >= 0 else "") for key, value in row.items()),
+                        "CP16 CSV fields")
+            html = (folder / "report.html").read_text(encoding="utf-8")
+            valid = [r for r in rows if r["fps"] >= 0]
+            if valid:
+                shared = sum(r["egl_shared"] for r in valid)
+                direct = sum(r["egl_direct"] for r in valid)
+                require(f'EGL_SHARED {shared:,}장 · EGL_DIRECT {direct:,}장' in html, "CP16 EGL counts")
+                require(("EGL 사용 확인" in html) == bool(shared + direct), "CP16 EGL usage")
+            else:
+                require("EGL 사용 여부를 확인할 유효 구간이 없습니다." in html, "CP16 gaps")
+        else:
+            require(outputs[0] == outputs[1], "CSV or JSON changed")
+        require(json.loads(outputs[0][0]) == dict(meta=meta, rows=rows), "Decoded values changed")
         print("PASS", scenario.name if scenario else "historical", pages.fmt,
               len(rows), "rows", pages.total, "pages, CRC, JSON and CSV")
 
@@ -130,7 +153,8 @@ def main():
     require(program.is_file() and not program.samefile(HERE / "analyzer.py"), "Provide a distinct baseline analyzer")
     for name in ("recordrecover", "recordrecover13", "recordrecover14", "recording", "recordpartial", "recordmixed14"):
         compare(program.resolve(), scenario=args.root / name)
-    for name in ("route_shared", "route_direct", "route_automatic", "route_bad_clock", "route_gl_pause", "route_input28"):
+    for name in ("recordrecover16", "route_shared", "route_direct", "route_automatic", "route_bad_clock",
+                 "route_gl_pause", "route_input28", "route_nosync", "route_missing"):
         if (args.root / name).is_dir():
             compare(program.resolve(), scenario=args.root / name)
     for record in args.record:

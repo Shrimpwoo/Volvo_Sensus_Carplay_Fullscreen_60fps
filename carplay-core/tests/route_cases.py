@@ -1,5 +1,5 @@
 """Recording, interruptions and counters with real ARM EGL paths selected."""
-SHARED_ROUTES = ("route_shared", "route_automatic", "route_camera", "route_bad_clock",
+SHARED_ROUTES = ("route_shared", "route_automatic", "route_camera", "route_bad_clock", "route_nosync", "route_missing",
                  "route_gl_pause", "route_shared_call", "route_shared_popup", "route_input28")
 ROUTE_CASES = SHARED_ROUTES + ("route_direct", "route_home", "route_exit",
                                "route_direct_call", "route_direct_popup")
@@ -11,20 +11,10 @@ if BUILD_SHARED:
 
 
 def route_start(direct, seconds):
-    if direct:
-        connected()
-        live()
-        advance(1700)
-        egl_disconnect()
-        press(4, seconds)
-        advance(500)
-        Car.connect()
-        advance(1500)
-        if props.get("live") != 2: press(2, 1)
-        advance(3100)
-    else:
-        arm(seconds)
-        advance(1600)
+    if not direct and BUILD_DIRECT and STORY != "route_nosync":
+        put(egl_mark("direct-bad16"))
+    arm(seconds)
+    advance(1600)
     check("requested transfer active before manual measurement",
           Share.fresh and all(d == direct for _, d in Share.fresh[-12:]), Share.fresh[-4:])
     if abs(seconds) == 60:
@@ -40,11 +30,8 @@ def route_record():
     advance(2200)
     if abs(seconds) == 60:
         check_overlay("TIME over imported texture", 88, 0 if direct else 288)
-    if STORY == "route_gl_pause":
-        check("draw rate change triggers cadence veto despite cheap submission",
-              "cost-cadence-or-delay" in the_log() and props.get("otherFrames", 0) == 0, props)
-    else:
-        check("EXT counts unassigned swaps", props.get("otherFrames", 0) > 0, props)
+    check("EGL badge tracks imported images regardless of display cadence",
+          props.get("otherFrames", 0) > 0 and "cost-cadence-or-delay" not in the_log(), props)
     Car.paused = True
     advance(220)
     first = len(Share.fresh)
@@ -66,15 +53,23 @@ def route_record():
         check("low input cannot turn into duplicate display frames",
               all(r[1] < 34 and r[6] < 34 for r in rows if r[0] >= 900), [r[:7] for r in rows])
     pure = [r for r in rows if r[31] > 0 and r[17] + r[18] == 0]
+    check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
+          pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
+                       for r in pure), pure[:1])
+    check("CP16 attributes each fresh swap exactly once, including idle windows",
+          any(r[31] == 0 for r in rows) and all(r[17]+r[18]+r[72]+r[73] == r[31] for r in rows))
+    check("CP16 records the presented EGL path separately from legacy GL",
+          any(r[73 if direct else 72] > 0 for r in pure) and (direct or all(r[73] == 0 for r in rows)),
+          [r[72:] for r in rows])
+    if abs(seconds) == 60:
+        check("pre-Start EGL counts are snapshots and never added to current swaps",
+              rows[0][78] > 0 and (rows[0][79] > 0) == direct
+              and all(r[78:80] == rows[0][78:80] for r in rows), [r[72:] for r in rows])
+    if STORY == "route_nosync":
+        check("CP16 reports synchronous shared presentation when fences are missing",
+              any(r[74] == 2 and r[75] == 5 and r[77] & 128 for r in pure), [r[72:] for r in rows])
     if STORY == "route_gl_pause":
-        check("mixed interval and legacy after veto",
-              any(r[31] > r[17]+r[18] > 0 for r in rows) and any(r[31] == r[17]+r[18] > 0 for r in rows))
-    else:
-        check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
-              pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
-                           for r in pure), pure[:1])
-    check("idle captured and path counts possible",
-          any(r[31] == 0 for r in rows) and all(0 <= r[17]+r[18] <= r[31] for r in rows))
+        check("a lower draw rate alone does not retire EGL", all(r[17]+r[18] == 0 for r in rows))
     if seconds == 30:
         check("one real recording interval mixes GL and EGL",
               any(r[31] > r[17]+r[18] > 0 and r[9] > 0 for r in rows), rows[:1])
@@ -87,8 +82,8 @@ def route_record():
         for i, (row, counts, lag) in enumerate(zip(rows, batches, delays), 1):
             j, a,b,c,d,e,n,match,invalid = map(int, counts)
             k, nd,md,xd,ng,mg,xg,nq,mq,xq = map(int, lag)
-            check("CP14 and log route totals agree", i == j == k and match == 1 and
-                  (a+b,c,d+e,n) == (row[18],row[17],row[31]-row[17]-row[18],row[31]))
+            check("CP16 and log route totals agree", i == j == k and match == 1 and
+                  (a+b,c,d,e,n) == (row[18],row[17],row[72],row[73],row[31]))
             check("same valid samples at decoder output, submission, Qt swap",
                   nd == ng == nq == n-invalid and md <= mg <= mq and xd <= xg <= xq)
         if STORY == "route_bad_clock":
@@ -97,6 +92,20 @@ def route_record():
             check("valid same-frame lag samples", any(int(x[1]) for x in delays))
     else:
         check("optional lag logging disabled", "[s90-lag]" not in the_log())
+    export_qr()
+
+
+def route_missing():
+    arm(60)
+    advance(1200)
+    start_manual(False)
+    advance(2200)
+    egl_disconnect()
+    rows = record_rows(60)
+    check("CP16 retains pre-Start image support failure and no false EGL usage",
+          not Share.fresh and any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows)
+          and all(r[72:74] == r[78:80] == (0, 0) and r[31] == r[17] + r[18] for r in rows),
+          [r[72:] for r in rows])
     export_qr()
 
 
@@ -149,5 +158,5 @@ def route_interrupt():
 
 
 route_direct_call = route_direct_popup = route_shared_call = route_shared_popup = route_interrupt
-route_shared = route_direct = route_automatic = route_gl_pause = route_bad_clock = route_input28 = route_record
+route_shared = route_direct = route_automatic = route_gl_pause = route_bad_clock = route_input28 = route_nosync = route_record
 route_home = route_camera

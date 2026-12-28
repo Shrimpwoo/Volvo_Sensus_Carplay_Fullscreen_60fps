@@ -51,11 +51,12 @@ def program(app, conf, out):
     tc.cxx_imports("qt", qt if os.path.exists(qt) else os.path.join(EXAMPLE, "qt.imports"))
     flags = tc.cflags + ["-Wall", "-Wextra", "-Wframe-larger-than=3900", "-I" + os.path.join(HERE, "ihu", "libc"), "-I" + CORE, "-ffile-prefix-map=%s=." % HERE,
                          "-ffile-prefix-map=%s=app" % app, '-DAPP_VERSION="%s"' % conf["VersionName"], '-DAPP_NAME="%s"' % conf["ApplicationName"]]
-    # Experimental paths are local build options. Never infer them from version or hardware.
-    selected = set(filter(None, os.getenv("S90_FEATURES", "").split(",")))
+    # Match the shipped build by default. Explicit legacy builds remain available.
+    features = os.getenv("S90_FEATURES", "shared,direct,reorder,trace,connect")
+    selected = set() if features == "legacy" else set(filter(None, features.split(",")))
     options = {"shared", "direct", "reorder", "trace", "connect"}
     if selected - options or ("direct" in selected and "shared" not in selected):
-        sys.exit("S90_FEATURES: use shared[,direct],reorder,trace,connect or leave unset")
+        sys.exit("S90_FEATURES: use shared[,direct],reorder,trace,connect or legacy")
     flags += ["-DS90_%s=%d" % (name.upper(), name in selected) for name in sorted(options)]
     print("S90 features:", ",".join(sorted(selected)) or "legacy")
     own = glob.glob(app + "/*.c") + glob.glob(app + "/*.cpp")

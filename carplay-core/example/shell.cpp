@@ -396,7 +396,7 @@ private:
     unsigned stalls = carplay_queue_stalls();
     screen_timing s;
     screen_read_timing(&s, recording && !elapsed ? -1 : (elapsed && !manualTest(FPS_ARMED)));
-    unsigned transfer[11] = {};
+    unsigned transfer[12] = {};
     if (!window || recording) video_transfer(transfer);
     sampleTime = now;
     for (int i = 0; i < 6; ++i) {
@@ -418,7 +418,7 @@ private:
     for (int i = 0; i < 5; ++i)
       updateProperty(transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
     updateProperty("directFrames", elapsed ? (int)s.direct : 0, lastDirect);
-    updateProperty("otherFrames", elapsed ? (int)(s.swaps - uploads) : 0, lastOther);
+    updateProperty("otherFrames", elapsed ? (int)(s.shared + s.imported) : 0, lastOther);
     updateProperty("transferReason", elapsed && s.swaps ? (int)s.path : 0, lastReason);
     const unsigned skipped = video_skipped(), replaced = video_replaced();
     static const char *const loadNames[5] = { "skippedRate", "replacedRate", "beatMaxMs", "cpuMs", "wallMs" };
@@ -455,6 +455,11 @@ private:
       for (int i = 0; i < 11; ++i)
         values[48 + i] = i >= 3 && i < 7 ? (int)(transfer[i] - priorTransfer[i - 3]) : (int)transfer[i];
       for (int i = 0; i < 13; ++i) values[59 + i] = s.trial[i];
+      /* CP16: only the first two values are per-window EGL counts. */
+      values[72] = (int)s.shared;     values[73] = (int)s.imported;
+      values[74] = (int)s.egl_state;  values[75] = (int)s.egl_reason;
+      values[76] = (int)transfer[11]; values[77] = (int)s.egl_flags;
+      values[78] = (int)s.pre_shared; values[79] = (int)s.pre_imported;
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();

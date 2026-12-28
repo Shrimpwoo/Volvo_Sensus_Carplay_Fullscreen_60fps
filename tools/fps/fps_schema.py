@@ -1,4 +1,4 @@
-"""CP12, CP13 and CP14 v1 fields, in the order written by fps_test.c."""
+"""CP12, CP13, CP14 and CP16 v1 fields, in the order written by fps_test.c."""
 BASE_FIELDS = (
     "span_ms in dec buf ui gl fps queue wait upload submit swap age copy y uv "
     "pairs direct packed reason skip replaced beatmax cpu wall samples stalls timer "
@@ -14,10 +14,31 @@ TRIAL_FIELDS = (
     "trial_direct_n trial_direct_up trial_bulk_n trial_bulk_cp trial_bulk_up "
     "trial_stop stop_ms watch_up trial_round trial_before"
 ).split()
+EGL_FIELDS = (
+    "egl_shared egl_direct egl_state egl_reason egl_pool egl_flags egl_pre_shared egl_pre_direct"
+).split()
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
-FIELDS = CP13_FIELDS + TRIAL_FIELDS
-FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": FIELDS}
-VERSIONS = {"CP12": "0.1.12", "CP13": "0.1.13", "CP14": "0.1.14"}
+CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
+FIELDS = CP14_FIELDS + EGL_FIELDS
+FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS, "CP16": FIELDS}
+VERSIONS = {"CP12": "0.1.12", "CP13": "0.1.13", "CP14": "0.1.14", "CP16": "0.1.16"}
+EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
+EGL_REASONS = (
+    "기록된 문제 없음", "화면 크기 또는 배치", "화면 수명 주기 또는 컨텍스트",
+    "이전 차단 기록 또는 중단된 시도", "라이브러리 또는 진입점", "필수 확장 미지원",
+    "픽스맵 또는 이미지", "셰이더", "픽셀 확인", "영상 소스·동기화·바인딩",
+    "제출 또는 펜스", "직접 참조 가져오기 실패 또는 거절", "직접 참조에 부적합한 소스",
+    "상태 기록 쓰기 실패", "GL 상태",
+)
+EGL_POOLS = (
+    "꺼짐 또는 시작 전", "직접 참조 버퍼 요청 또는 충분한 버퍼 확보", "버퍼 배치 불일치",
+    "메모리 예산 초과", "드라이버 복귀·거절 또는 수량 부족", "할당된 버퍼 부적합",
+)
+# In bit order, least significant first. Selection or a bind does not prove a swap.
+EGL_FLAGS = (
+    "공유 기능 빌드", "직접 참조 기능 빌드", "준비 시도", "공유 준비 완료",
+    "직접 바인딩 시도", "직접 바인딩 확인", "대체 경로 전환", "공유 표면 동기 완료",
+)
 REASONS = ("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND")
 BUFFER_RESULTS = ("기본값 유지", "요청 수락", "개수 조정", "요청 거절", "설정 실패 후 기본값 복귀", "정체 후 기본값 복귀")
 ROUNDS = ("시작 전", "초기 시험", "화면 움직임 감지 후 재시험")

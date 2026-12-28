@@ -75,12 +75,13 @@ typedef struct {
   unsigned age, copies, copy, y, uv, pairs, direct;
   unsigned path, cpu_ms, cpu_wall, cpu_samples;
   unsigned wide_direct, bulk, bulk_copy, direct_upload;
-  unsigned shared, imported;                           /* logs/HUD only. No CP14 extension */
+  unsigned shared, imported;                           /* successful fresh swaps in this window */
+  unsigned egl_state, egl_reason, egl_flags, pre_shared, pre_imported;
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
   int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;
 void video_layout(int out[5]);                        /* pitch, slice height, output count, minimum, nominal spare */
-void video_transfer(unsigned out[11]);                /* negotiation, monotonic workload totals, copy trials */
+void video_transfer(unsigned out[12]);                /* negotiation, workload, copy trials, EGL pool */
 void screen_read_timing(screen_timing *out, int review_window);
 /* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
  * The input is read from the head unit's ring, not measured on the phone. */

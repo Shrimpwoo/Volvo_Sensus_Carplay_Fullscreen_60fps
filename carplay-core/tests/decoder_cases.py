@@ -121,7 +121,10 @@ def egl_direct_late_close():
     connected()
     live()
     advance(2400)
+    check("direct loans are available from the first open",
+          Decoder.pool_requests == [(0, 6)] and any(d for _, d in Share.fresh))
     egl_disconnect()
+    first = len(Share.fresh)
     Car.connect()
     advance(1500)
     if props.get("live") != 2:
@@ -130,7 +133,7 @@ def egl_direct_late_close():
     Car.paused = True
     advance(150)
     borrowed = set(Share.images.values()).intersection(Decoder.client.values())
-    check("a live direct loan when rendering stops", borrowed and any(d for _, d in Share.fresh))
+    check("a live direct loan when rendering stops", borrowed and any(d for _, d in Share.fresh[first:]))
     release_at = now + 1600
 
     def delay(sync):

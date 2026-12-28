@@ -45,9 +45,9 @@ Item {
     property int uvMs: -1
     property int pairCount: -1
     property int directFrames: 0                 // direct uploads in the latest sample, independent of the pair count
-    property int otherFrames: 0                  // new swaps outside DIR and packed, not a specific EGL mode
+    property int otherFrames: 0                  // fresh EGL_SHARED + EGL_DIRECT swaps
     property int transferReason: 0
-    property string transferLabel: otherFrames > 0 ? "EXT" : directFrames > 0 ? "DIR" :
+    property string transferLabel: otherFrames > 0 ? "EGL" : directFrames > 0 ? "DIR" :
         (["PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND"][transferReason] || "PAIR")
     property int skippedRate: -1
     property int replacedRate: -1

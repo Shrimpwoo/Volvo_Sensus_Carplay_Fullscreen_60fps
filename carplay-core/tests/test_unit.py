@@ -20,7 +20,8 @@ from concurrent.futures import ThreadPoolExecutor
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
-STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14", "recorderror"))
+STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14",
+                "recordrecover16", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -29,8 +30,12 @@ STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerara
 STORIES.extend(("camerahomedismiss", "camerahomelate", "camerahomebounce", "camerahomereopen",
                 "camerahomeafter", "camerahometap"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
-# Initial output count, expected readback in use and CP14 negotiation result.
-POOLS = {"bufraise": (3, 5, 1), "buffour": (4, 5, 1), "bufclamp": (3, 4, 2),
+FEATURES = set(os.environ.get("S90_FEATURES", "shared,direct,reorder,trace,connect").split(","))
+BUILD_REORDER, BUILD_SHARED, BUILD_DIRECT, BUILD_CONNECT, BUILD_TRACE = (
+    name in FEATURES for name in ("reorder", "shared", "direct", "connect", "trace"))
+# Initial output count, expected readback in use and negotiation result.
+POOL_TARGET = 6 if BUILD_DIRECT else 5
+POOLS = {"bufraise": (3, POOL_TARGET, 1), "buffour": (4, POOL_TARGET, 1), "bufclamp": (3, 4, 2),
          "bufreject": (3, 3, 3), "bufignore": (3, 3, 3), "bufinvalid": (3, 3, 4),
          "bufalloc": (3, 3, 4), "bufstall": (3, 3, 5), "bufretest": (3, 3, 3), "bufquiet": (3, 3, 3),
          "bufabort": (3, 3, 3)}
@@ -39,9 +44,6 @@ WIDE = ("wide", "extprefix", "widebulk", "widerow", "wideslow", "widelate", "wid
 NATIVE = WIDE + ("recording",)
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, *WIDE, *CLOCKS, "pacechange", "restorecancel", "restoreread"))
-FEATURES = set(os.environ.get("S90_FEATURES", "").split(","))
-BUILD_REORDER, BUILD_SHARED, BUILD_DIRECT, BUILD_CONNECT, BUILD_TRACE = (
-    name in FEATURES for name in ("reorder", "shared", "direct", "connect", "trace"))
 
 
 def load_cases(name):
@@ -661,12 +663,12 @@ def on_call(_uc, at, _size, _):
             elif p[2] and STORY in EGL_CASES and u32(a + 16) in (5, 6):
                 want = u32(a + 16)
                 assert dec.state == 1 and not dec.buffers[1]
-                assert want == 5 or (BUILD_DIRECT and dec.freed), "direct expansion without a previous open"
+                assert want == POOL_TARGET, "expanded pool must be requested on first and subsequent opens"
                 dec.pool_requests.append((dec.freed, want))
                 if want == 6 and STORY == "egl_direct_reject": r = 0x80001005
                 elif want == 6 and STORY == "egl_direct_clamp": p[4] = 5
                 else: p[4] = want
-            elif p[2] and STORY in POOLS and u32(a + 16) == 5:
+            elif p[2] and STORY in POOLS and u32(a + 16) == POOL_TARGET:
                 # Negotiation may only change the count, while still loaded.
                 proposed = list(struct.unpack("<24I", uc.mem_read(a, 96)))
                 assert dec.state == 1 and not any(dec.buffers.values())
@@ -674,7 +676,7 @@ def on_call(_uc, at, _size, _):
                 dec.pool_requests.append((dec.freed, proposed[4]))
                 if STORY == "bufreject": r = 0x80001005
                 elif STORY not in ("bufignore", "bufretest", "bufquiet", "bufabort"):
-                    p[4] = 4 if STORY == "bufclamp" else 5
+                    p[4] = 4 if STORY == "bufclamp" else POOL_TARGET
                     if STORY == "bufinvalid": p[14] = 704  # unusable changed layout
             else:
                 p[:] = struct.unpack("<24I", uc.mem_read(a, 96))
@@ -1036,7 +1038,10 @@ def decode(d_):
         if STORY in ("widebounds", "widefilled"):
             filled = PITCH * (864 + 428) - 1    # visible chroma fits, final byte of padding does not
             if STORY == "widebounds": w32(out + 12, filled)
-        if STORY == "egl_shared_short": filled = PITCH * (864 + 428) - 1
+        # The first automatic recording window spans short then complete padding.
+        # Verify both GL and EGL accounting without relying on any warm-up time.
+        if STORY == "egl_shared_short" or (STORY == "route_automatic" and d_.made < 8):
+            filled = PITCH * (864 + 428) - 1
         if STORY == "egl_direct_short": filled -= 1
         w32(out + 0x10, filled); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
         if STORY == "route_bad_clock" and props.get("testState") == 2 and d_.made % 5 == 0:
@@ -1479,16 +1484,16 @@ def bufraise():
     default, active, result = POOLS[STORY]
     arm(30)
     advance(2300)
-    check("try five output buffers once, preserving the reported minimum",
-          Decoder.pool_requests == [(0, 5)] and Decoder.ports[1][4:6] == [active, 3],
+    check("try expanded output buffers once, preserving the reported minimum",
+          Decoder.pool_requests == [(0, POOL_TARGET)] and Decoder.ports[1][4:6] == [active, 3],
           (Decoder.pool_requests, Decoder.ports[1]))
-    expected = [5, 3] if STORY == "bufstall" else [active]
+    expected = [POOL_TARGET, 3] if STORY == "bufstall" else [active]
     check("only a failed setup or stalled expanded pool needs a fresh decoder",
           Decoder.freed == int(result in (4, 5)) and Decoder.allocated_pools == expected
           and Decoder.allocation_failed == (STORY == "bufalloc"),
           (Decoder.freed, Decoder.allocated_pools, Decoder.allocation_failed))
-    check("only two real spare outputs permit direct upload",
-          len(Textures.fresh) >= 100 and bool(Textures.wide_draws) == (active == 5)
+    check("at least two real spare outputs permit direct upload",
+          len(Textures.fresh) >= 100 and bool(Textures.wide_draws) == (active >= 5)
           and bool(Textures.bulk_draws) == (active < 5), (len(Textures.fresh), len(Textures.wide_draws)))
     Car.paused = True; advance(200)
     check_last_picture()
@@ -1498,9 +1503,9 @@ def bufraise():
     rows = record_rows(30)
     check("record the initial, requested and actual output counts and negotiation outcome",
           any(row[32:37] == (768, 864, active, 3, active - 3)
-              and row[48:51] == (default, 5, result) for row in rows), rows[:1])
+              and row[48:51] == (default, POOL_TARGET, result) for row in rows), rows[:1])
     check("capture the actual path after negotiation",
-          any(row[59] == 16 and row[62 if active == 5 else 64] == 16 and row[37 if active == 5 else 38] > 0
+          any(row[59] == 16 and row[62 if active >= 5 else 64] == 16 and row[37 if active >= 5 else 38] > 0
               for row in rows), rows[:1])
 
 
@@ -1531,10 +1536,10 @@ def bufretest():
     first = rows[0]
     check("first window reports the pre-Start bulk cost decision",
           first[59:62] == (16, 0, 0) and first[64:68] == (16, 0, 96, 1)
-          and first[68] > 0 and first[69:] == (-1, 1, 1), first)
+          and first[68] > 0 and first[69:72] == (-1, 1, 1), first)
     if STORY == "bufquiet":
         check("costly uploads without high-rate input do not reopen the trial",
-              all(row[1] < 40 and row[9] >= 17 and row[70:] == (1, 1) for row in rows), rows[-1:])
+              all(row[1] < 40 and row[9] >= 17 and row[70:72] == (1, 1) for row in rows), rows[-1:])
         return
     check("one moving trial can restore faster block transfers",
           first[1] >= 40 and max(row[70] for row in rows) == 2
@@ -1556,9 +1561,9 @@ def widecadence():
     check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
     Car.unplug(); advance(1500)
     rows = record_rows(30)
-    check("CP14 distinguishes a cadence loss from a slow transfer",
+    check("CP16 distinguishes a cadence loss from a slow transfer",
           any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
-              and row[68] > 0 and row[69:] == (-1, 1, 0) for row in rows), rows[-1:])
+              and row[68] > 0 and row[69:72] == (-1, 1, 0) for row in rows), rows[-1:])
 
 
 bulkcadence = widecadence
@@ -1795,7 +1800,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 65, props)
+    check("a bounded nonempty result is available", 1 <= total <= 83, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -1834,13 +1839,18 @@ def arm(seconds):
 
 def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
-    assert len(data) == 32 + 121 * 72 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
+    assert len(data) == 32 + 121 * 80 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
-    check("CP14 header, CRC and 72-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x34315043, 1, abs(seconds), int(seconds < 0))
+    check("CP16 header, CRC and 80-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (0x36315043, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and intervals > 0
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
-    return list(struct.iter_unpack("<72i", data[32:32 + n * 72 * 4]))
+    rows = list(struct.iter_unpack("<80i", data[32:32 + n * 80 * 4]))
+    valid = [row for row in rows if row[0] <= 2500]
+    check("each swap has one route and pre-Start counts stay fixed",
+          all(min(row[72:]) >= 0 and row[17] + row[18] + row[72] + row[73] == row[31]
+              for row in valid) and len({row[78:] for row in valid}) <= 1, valid[:2])
+    return rows
 
 
 def start_manual(hidden):
@@ -1971,8 +1981,8 @@ def recordpartial():
     Car.unplug(); advance(1500)
     check("early unplug saves partial result with a gap",
           now_is("testState", "resultPartial", "resultGaps", "testError") == (0, 1, 1, 0), props)
-    check("missing diagnostic windows also omit all CP14 metrics",
-          any(row[0] > 2500 and row[48:] == (-1,) * 24 for row in record_rows(120)))
+    check("missing diagnostic windows omit EGL counts and all other metrics",
+          any(row[0] > 2500 and row[1:] == (-1,) * 79 for row in record_rows(120)))
     export_qr()
 
 
@@ -2003,15 +2013,46 @@ def recordrecover():
           now_is("resultSamples", "resultAvg10", "resultP99", "resultPartial") ==
           (1, 300, {"recordrecover": 36, "recordrecover13": 43, "recordrecover14": 45}[STORY], 1), props)
     export_qr()
-    if STORY != "recordrecover14":
-        # Exact QR from each older release for the same synthetic slot.
-        digest = hashlib.sha256(open(os.path.join(UNIT, "pages", "01.png"), "rb").read()).hexdigest()
-        expected = {"recordrecover": "01fa485207badfd739a27fc40fc148a29aaa1c2fb624f66d6d47d11b9545a40d",
-                    "recordrecover13": "8f45ae61cf60627c6d4c4eddd97c0402a46112fbfb5250a9f474e42988bab4f7"}
-        check("legacy result still exports the original QR", digest == expected[STORY], digest)
+    # Exact QR from each older release for the same synthetic slot.
+    digest = hashlib.sha256(open(os.path.join(UNIT, "pages", "01.png"), "rb").read()).hexdigest()
+    expected = {"recordrecover": "01fa485207badfd739a27fc40fc148a29aaa1c2fb624f66d6d47d11b9545a40d",
+                "recordrecover13": "8f45ae61cf60627c6d4c4eddd97c0402a46112fbfb5250a9f474e42988bab4f7",
+                "recordrecover14": "445c953ce83cf2c302be7703171e5c09b0f3bede3612083cb85c0669376f89ec"}
+    check("legacy result still exports the original QR", digest == expected[STORY], digest)
 
 
 recordrecover13 = recordrecover14 = recordrecover
+
+
+def recordrecover16():
+    # A full-size valid record and a newer, CRC-correct but impossible record.
+    # The first window mixes all four routes. Later windows alternate direct
+    # imports and idle periods, keeping both pre-Start counts frozen.
+    block = bytearray(32 + 121 * 80 * 4)
+    struct.pack_into("<4s5I2i", block, 0, b"CP16", 4, 120, 0, 121, 2789, 55, 66)
+    for i in range(121):
+        row = [-1] * 80
+        row[0] = 990 if i < 120 else 1200
+        row[1] = 60
+        row[17:20] = [3, 5, 9] if not i else [0, 0, 0]
+        row[32:39] = [768, 864, 6, 3, 3, row[17], 0]
+        row[48:51] = [3, 6, 1]
+        row[72:] = [10 if not i else 0, 12 if not i else 46 * (i % 2), 3, 0, 1, 63, 64, 13]
+        row[31] = row[17] + row[18] + row[72] + row[73]
+        row[6] = round(row[31] * 1000 / row[0])
+        if not i:
+            row[9], row[13], row[16], row[40], row[47] = 18, 8, 2, 8, 18
+        struct.pack_into("<80i", block, 32 + i * 320, *row)
+    put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
+    struct.pack_into("<I", block, 4, 5)
+    struct.pack_into("<I", block, 28, 99)
+    struct.pack_into("<I", block, 32 + 120 * 320 + 79 * 4, 14)
+    put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
+    start(); place(4); advance(1000)
+    check("restore all 121 CP16 rows and reject a changed pre-Start snapshot",
+          now_is("resultSamples", "resultMs", "resultAvg10", "resultPartial", "resultP99") ==
+          (121, 120000, 233, 0, 66), props)
+    export_qr()
 
 
 def recorderror():

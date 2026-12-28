@@ -6,7 +6,7 @@ class Share:
     pieces, images, textures, pending, high, uniform = {}, {}, {}, {}, {}, {}
     fresh, failed, seen, dirty, busy = [], [], [], set(), {}
     serial = 1000
-    reads = uploads = copies = timeouts = finishes = 0
+    reads = uploads = copies = timeouts = finishes = retries = 0
     frame = last = 0
     pack, context = 8, 2
     extension = 0
@@ -27,12 +27,20 @@ class Share:
     @classmethod
     def import_image(cls):
         assert (arg(1), arg(2)) == (0, 0x30B0)
-        assert tuple(struct.unpack("<3I", uc.mem_read(arg(4), 12))) == (0x30D2, 1, 0x3038)
+        attributes = arg(4)
+        if attributes:
+            assert struct.unpack("<3I", uc.mem_read(attributes, 12)) == (0x30D2, 1, 0x3038)
         w, h, fmt, at = struct.unpack("<4I", uc.mem_read(arg(3), 16))
         assert (w, fmt, at & 15) == (192, 2, 0)
         if at in cls.pieces.values():
             assert h == 1344
+            if STORY == "egl_shared_retry":
+                if attributes: return 0
+                cls.retries += 1
+            else: assert attributes
         else:
+            assert attributes, "a live OMX image must never be imported without PRESERVED"
+            if STORY == "egl_direct_preserve": return 0
             owner = next(b for b, a in Decoder.client.items() if a == at)
             assert h == 1296 and owner in Decoder.buffers[1]
             assert h * 768 <= min(u32(owner + 0x10), u32(owner + 12))
@@ -120,6 +128,9 @@ class Share:
         drawn["vertices"] = struct.unpack("<%df" % (2 * arg(2)), uc.mem_read(drawn["vertex_ptr"], 8 * arg(2)))
         direct = a < cls.AT
         if direct: assert a in Decoder.client.values()
+        if STORY in ("egl_shared_nosync", "route_nosync"):
+            assert not direct, "synchronous mode must not lend live decoder buffers"
+            cls.busy[a] = NEVER
         if a in cls.dirty:
             cls.dirty.remove(a)
             cls.seen.append(a)
@@ -158,8 +169,8 @@ class Share:
         elif n == "eglGetCurrentContext": return cls.context
         elif n == "eglQueryString":
             if not cls.extension:
-                value = b"EGL_KHR_image_base EGL_KHR_image_pixmap"
-                if STORY != "egl_shared_nosync": value += b" EGL_KHR_fence_sync"
+                value = b"" if STORY == "route_missing" else b"EGL_KHR_image_base EGL_KHR_image_pixmap"
+                if STORY not in ("egl_shared_nosync", "route_nosync"): value += b" EGL_KHR_fence_sync"
                 cls.extension = alloc(len(value) + 1)
                 uc.mem_write(cls.extension, value + b"\0")
             return cls.extension
@@ -174,6 +185,7 @@ class Share:
             assert a not in cls.textures.values(), "texture was not detached first"
             return 1
         elif n == "eglCreateSyncKHR":
+            assert STORY not in ("egl_shared_nosync", "route_nosync")
             assert arg(1) == 0x30F9 and not arg(2) and cls.last
             cls.serial += 1
             due = now + (40 if STORY in ("egl_direct_fence", "egl_shared_fence") else 0)
@@ -189,7 +201,9 @@ class Share:
         elif n == "eglDestroySyncKHR":
             cls.pending.pop(arg(1))
             return 1
-        elif n == "glFinish": cls.finishes += 1
+        elif n == "glFinish":
+            cls.finishes += 1
+            cls.busy.clear()
         elif n == "glGetVertexAttribiv":
             w32(arg(2), {0x8623: 2, 0x8625: 0x1406}.get(arg(1), 0))
         elif n == "glGetVertexAttribPointerv": w32(arg(2), 0)

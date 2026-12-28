@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import BASE_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
+from fps_schema import BASE_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image
 from report import _route_summary, _unassigned, render
 
@@ -45,6 +45,55 @@ SNAPSHOT = [3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176, 0, 0, 16, 161, 2
 
 
 class Protocol(unittest.TestCase):
+    def test_cp16_mixed_egl_and_snapshot(self):
+        head = struct.pack("<4s4BIhhI", b"CP16", 1, 1, 60, 2, 19, 34, 50, 1)
+        # 10 fresh swaps per window. 5 GL + 2 shared + 3 direct. All eight
+        # bits are set, and the before-Start snapshots stay fixed for row 2.
+        base = BASE[:-1] + b"\x14"
+        egl = bytes.fromhex("ff 04 06 06 1c 02 fe 03 80 01 1a")
+        pages = Pages()
+        pages.add(one_page(head + base + EXTRA + TRIAL + egl + bytes(10)))
+        self.assertEqual(MAX_BYTES["CP16"], 30391)
+        meta, rows = pages.unpack()
+        self.assertEqual(meta["version"], "0.1.16")
+        self.assertEqual([rows[1][k] for k in EGL_FIELDS], [2, 3, 3, 14, 1, 255, 64, 13])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf-8")
+            self.assertIn("EGL 사용 확인", html)
+            self.assertIn("EGL_SHARED 4장 · EGL_DIRECT 6장", html)
+            self.assertIn("측정 시작 전 공유 64장 · 직접 참조 13장", html)
+            self.assertIn("측정 중 EGL 10장 / 전체 20장 (50.0%)", html)
+            self.assertIn("최근 문제 · GL 상태", html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                sample = next(csv.DictReader(f))
+                self.assertEqual(sample["egl_flags"], "255")
+                self.assertEqual(sample["path_label"], "EGL_SHARED+EGL_DIRECT+DIR+COPY")
+
+    def test_cp16_no_egl_after_start(self):
+        data = HEAD14.replace(b"CP14", b"CP16") + BASE + EXTRA + TRIAL
+        pages = Pages()
+        pages.add(one_page(data + bytes.fromhex("fc 08 0a 06 80 02 40 10")))
+        html = render(*pages.unpack())
+        self.assertIn("EGL 사용 기록 없음", html)
+        self.assertIn("측정 시작 전 공유 32장 · 직접 참조 8장", html)
+        self.assertIn("마지막 상태 · 기존 GL 복귀", html)
+        self.assertIn("최근 문제 · 필수 확장 미지원", html)
+
+    def test_cp16_reject_invalid_or_inconsistent_egl(self):
+        data = HEAD14.replace(b"CP14", b"CP16") + BASE + EXTRA + TRIAL
+        for tail in ("", "ff", "01 02", "02 01", "04 0a", "08 1e", "10 0c", "20 80 04", "40 01", "80 01"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(data + bytes.fromhex(tail)))
+                pages.unpack()
+        head = struct.pack("<4s4BIhhI", b"CP16", 1, 1, 60, 2, 9, 34, 50, 1)
+        pages = Pages()
+        pages.add(one_page(head + BASE + EXTRA + TRIAL + bytes(10) + bytes.fromhex("40 02")))
+        with self.assertRaisesRegex(ValueError, "누적값"):
+            pages.unpack()
+
     def test_cp14_transport_boundary(self):
         # Four bytes per field is a conservative transport bound. It is
         # impossible for all 72 fields to change by four bytes in a valid
@@ -261,8 +310,8 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.14")
-        if meta["version"] in ("0.1.13", "0.1.14"):
+            self.assertEqual(meta["version"], "0.1.16")
+        if meta["version"] in ("0.1.13", "0.1.14", "0.1.16"):
             self.assertTrue(any([r[k] for k in EXTRA_FIELDS[:5]] == [768, 864, 6, 4, 2] for r in rows))
             self.assertTrue(any(r["wide_direct"] == r["direct"] == r["swaps"] > 0 for r in rows))
             self.assertTrue(any(r["in_long"] == 0 < r["swap_long"] and
@@ -302,6 +351,16 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("DIR 573장 · 복사본 155장 · 미분류 2,062장", html)
         self.assertIn("표본 728장 · 장당 UP 8.8ms", html)
         self.assertIn("같은 구간의 차량 로그가 필요합니다", html)
+
+    def test_cp16_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover16").is_dir():
+            self.skipTest("Earlier build has no CP16 backup scenario")
+        meta, rows = self.check_record("recordrecover16")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.16", 120000, 121))
+        self.assertEqual([sum(r[k] for r in rows) for k in ("egl_shared", "egl_direct", "swaps")], [10, 2772, 2790])
+        html = render(meta, rows)
+        self.assertIn("EGL_SHARED 10장 · EGL_DIRECT 2,772장", html)
+        self.assertIn("측정 시작 전 공유 64장 · 직접 참조 13장", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

@@ -103,6 +103,8 @@ void video_layout(int out[5])
 /* Per-stream negotiation and bulk comparison, lifetime copy counters.
  * All snapshots use the same lock as publishing a decoded picture. */
 static u32 pool[3], abandoned, copies, copy_time, overlaps, bulk_n[2], bulk_ms[2];
+enum { EP_OFF, EP_READY, EP_LAYOUT, EP_BUDGET, EP_DRIVER, EP_ALLOCATION };
+static u32 egl_pool;
 static u32 reorder_status, reorder_original;
 enum { ORDER_OFF, ORDER_DEFAULT, ORDER_APPLIED, ORDER_UNSUPPORTED, ORDER_REFUSED,
        ORDER_READBACK, ORDER_SETUP, ORDER_INVERSION, ORDER_STALLED };
@@ -120,12 +122,14 @@ void video_options(u32 out[6])
   }
   lock_out(&lk);
 }
-void video_transfer(unsigned out[11])
+void video_transfer(unsigned out[12])
 {
+  out[11] = EP_OFF;
   for (int i = 0; i < 11; ++i) out[i] = i < 3 ? ~0u : 0;
   if (!work) return;
   lock_in(&lk);
   if (picture_mode) memcpy(out, pool, sizeof pool);
+  if (picture_mode) out[11] = egl_pool;
   out[3] = abandoned; out[4] = copies; out[5] = copy_time; out[6] = overlaps;
   for (int i = 0; i < 2; ++i) { out[7 + 2*i] = bulk_n[i]; out[8 + 2*i] = bulk_ms[i]; }
   lock_out(&lk);
@@ -456,9 +460,8 @@ static int select_pool(u32 report[3])
 
   u32 target = TARGET_BUFFERS;
 #if S90_DIRECT
-  /* A successful shared trial can influence the NEXT decoder only. Never
-   * renegotiate in flight. A clamped pool may still support legacy DIR. */
-  if (p[14] == 768 && p[15] <= 1024 && p[5] <= MOST - LEND_SLOTS &&
+  /* Reserve on first open. Allocation alone never authorizes a GPU loan. */
+  if (p[14] == 768 && p[15] <= 1024 && p[5] == 3 &&
       p[6] >= p[14] * p[15] * 3 / 2 && fits(p[5] + LEND_SLOTS) && screen_can_lend()) {
     target = p[5] + LEND_SLOTS;
     direct_candidate = 1;
@@ -611,6 +614,12 @@ static int setup_decoder(int w, int h)
   last_aborted = 0;
   taken_stream = egl_mode = 0;
   memcpy(pool, report, sizeof pool);
+#if S90_DIRECT
+  egl_pool = pool_fallback ? EP_DRIVER :
+             direct_candidate ? (lendable ? EP_READY :
+                 out[4] < out[5] + LEND_SLOTS ? EP_DRIVER : EP_ALLOCATION) :
+             out[5] == 3 && !fits(out[5] + LEND_SLOTS) ? EP_BUDGET : EP_LAYOUT;
+#endif
   reorder_status = order; reorder_original = order ? order_was : ~0u;
   bulk_n[0] = bulk_n[1] = bulk_ms[0] = bulk_ms[1] = 0;
   __atomic_store_n(&direct_mode, TRANSFER_PACK, __ATOMIC_RELEASE);

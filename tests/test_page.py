@@ -341,11 +341,11 @@ for reason, label in enumerate(("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ER
           labels[4].parentItem().boundingRect().contains(labels[4].mapRectToItem(labels[4].parentItem(), labels[4].boundingRect())))
 tell(otherFrames=12, directFrames=1)
 check("a mixed interval shows swaps outside both legacy paths without naming an EGL mode",
-      labels[4].property("text") == "EXT" and numbers[4].property("text") == "12" and digits.property("text") == "28")
+      labels[4].property("text") == "EGL" and numbers[4].property("text") == "12" and digits.property("text") == "28")
 look("mixed transfer")
 tell(otherFrames=999, pairCount=-1, directFrames=0, copyMs=-1, yMs=-1, uvMs=-1)
 check("no legacy uploads leave transfer times missing and the residual visible",
-      labels[4].property("text") == "EXT" and [n.property("text") for n in numbers][1:5] == ["--", "--", "--", "999"])
+      labels[4].property("text") == "EGL" and [n.property("text") for n in numbers][1:5] == ["--", "--", "--", "999"])
 look("outside legacy paths")
 tell(otherFrames=0, pairCount=2, copyMs=8, yMs=5, uvMs=0)
 tell(directFrames=1)

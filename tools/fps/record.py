@@ -1,4 +1,4 @@
-"""Decode CP12, CP13 and CP14 v1 diagnostic pages from fps_test.c."""
+"""Decode CP12, CP13, CP14 and CP16 v1 diagnostic pages from fps_test.c."""
 import base64
 import binascii
 import csv
@@ -8,15 +8,18 @@ import re
 import struct
 import zlib
 
-from fps_schema import BUFFER_RESULTS, FORMATS, REASONS, ROUNDS, STOPS, VERSIONS
+from fps_schema import (BUFFER_RESULTS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
+                        FORMATS, REASONS, ROUNDS, STOPS, VERSIONS)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
 CHUNK = 370
 MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + len(fields) * 4)
              for fmt, fields in FORMATS.items()}
+# CP16 allows up to four bytes for span, three for other deltas in [-1000001, 1000001].
+MAX_BYTES["CP16"] = HEADER.size + 121 * (10 + 4 + 79 * 3)
 PREFIXES = tuple(fmt + ":" for fmt in VERSIONS)
-PAGE = re.compile(r"(CP1[234]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
+PAGE = re.compile(r"(CP1[2346]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
 
 
 def require(condition, message="지원되지 않거나 손상된 측정 데이터입니다."):
@@ -26,7 +29,7 @@ def require(condition, message="지원되지 않거나 손상된 측정 데이�
 
 def parse_page(text):
     m = PAGE.fullmatch(text.strip())
-    require(m, "CarPlay Full의 CP12, CP13 또는 CP14 QR 코드를 선택하세요.")
+    require(m, "CarPlay Full의 CP12, CP13, CP14 또는 CP16 QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
@@ -81,6 +84,12 @@ def validate_row(row, fmt):
     require(row["buffer_result"] < len(BUFFER_RESULTS))
     require(row["trial_round"] < len(ROUNDS) and row["trial_stop"] < len(STOPS))
     require(row["trial_before"] <= 1)
+    if fmt == "CP16":
+        counts = [row[k] for k in ("direct", "packed", "egl_shared", "egl_direct")]
+        require(min(counts) >= 0 and sum(counts) == row["swaps"], "EGL 및 기존 GL의 교환 장수 합계가 맞지 않습니다.")
+        require(0 <= row["egl_state"] < len(EGL_STATES) and 0 <= row["egl_reason"] < len(EGL_REASONS))
+        require(0 <= row["egl_pool"] < len(EGL_POOLS) and 0 <= row["egl_flags"] < 1 << len(EGL_FLAGS))
+        require(min(row["egl_pre_shared"], row["egl_pre_direct"]) >= 0)
     if row["trial_stop"] <= 0:
         require(row["trial_before"] != 1 and row["stop_ms"] == -1)
     if row["trial_stop"] not in (3, 5):
@@ -122,15 +131,22 @@ class Pages:
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
         fields = FORMATS[self.fmt]
+        before_start = None
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
             pos = read_group(data, pos, last, 0, 4)
             if self.fmt != "CP12":
                 pos = read_group(data, pos, last, 32, 2)
-            if self.fmt == "CP14":
+            if self.fmt in ("CP14", "CP16"):
                 pos = read_group(data, pos, last, 48, 3)
+            if self.fmt == "CP16":
+                pos = read_group(data, pos, last, 72, 1)
             row = dict(zip(fields, last))
             validate_row(row, self.fmt)
+            if self.fmt == "CP16" and row["fps"] >= 0:
+                snapshot = (row["egl_pre_shared"], row["egl_pre_direct"])
+                require(before_start is None or before_start == snapshot, "측정 시작 전 EGL 누적값이 바뀌었습니다.")
+                before_start = snapshot
             require(end < seconds * 1000)
             end += row["span_ms"]
             rows.append(dict(end_ms=end, **row))
@@ -176,6 +192,13 @@ def read_file(name):
         return scan_image(im)
 
 
+def path_label(row):
+    if "egl_shared" in row:
+        return "+".join(label for key, label in (("egl_shared", "EGL_SHARED"), ("egl_direct", "EGL_DIRECT"),
+                                                  ("direct", "DIR"), ("packed", "COPY")) if row[key] > 0)
+    return "DIR" if row["direct"] > 0 else REASONS[row["reason"]] if row["reason"] >= 0 else ""
+
+
 def export(pages, target):
     meta, rows = pages.unpack()
     report = render(meta, rows)
@@ -186,8 +209,7 @@ def export(pages, target):
         columns = ["end_ms", *FORMATS[pages.fmt]]
         writer.writerow([*columns, "path_label"])
         for row in rows:
-            reason = "DIR" if row["direct"] > 0 else REASONS[row["reason"]] if row["reason"] >= 0 else ""
-            writer.writerow(["" if row[k] < 0 else row[k] for k in columns] + [reason])
+            writer.writerow(["" if row[k] < 0 else row[k] for k in columns] + [path_label(row)])
     (folder / "record.json").write_text(json.dumps(dict(meta=meta, rows=rows), ensure_ascii=False, indent=2), encoding="utf-8")
     (folder / "report.html").write_text(report, encoding="utf-8")
     return folder / "report.html"

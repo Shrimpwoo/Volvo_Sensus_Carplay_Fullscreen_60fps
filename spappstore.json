@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.15",
-      "versionCode": 17,
-      "summary": "IHU 3.2 parked trial. Adaptive EGL, decoder reorder, CP14 diagnostics. Keep Lysview closed. Rollback to 0.1.14 in Versions.",
+      "version": "0.1.16",
+      "versionCode": 18,
+      "summary": "IHU 3.2. EGL shared and direct display on first connection when supported. CP16 QR shows actual EGL use. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.15.zip",
-      "size": 113277,
-      "sha256": "66912d69ed2e652ba951d10dea2b7ffc2c858b79a1f815eda7899130d14773fe",
+      "url": "packages/0x000000DB-0.1.16.zip",
+      "size": 113871,
+      "sha256": "7ac0099d715ee0dbcfa29a81c4dafc348e6b5e1b312b053efdcab6a1ae4a2e90",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.15",
+          "versionCode": 17,
+          "url": "packages/0x000000DB-0.1.15.zip",
+          "size": 113277,
+          "sha256": "66912d69ed2e652ba951d10dea2b7ffc2c858b79a1f815eda7899130d14773fe",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.14",
           "versionCode": 16,

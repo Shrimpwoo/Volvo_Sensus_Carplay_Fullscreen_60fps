@@ -4,55 +4,57 @@
  * From SPAppstore, view/shell.cpp, by way of SensusAuto and SensusMirror. The sequence follows sls13n's sensus-sdk.
  *
  * Built with ihu/toolchain.py and no Qt headers, so the object that receives Qt signals has its
- * meta-object written out by hand below (what moc would generate for a class with a signal and eight slots). */
+ * meta-object written out by hand below (what moc would generate for a class with a signal and nine slots). */
 #include "view.h"
 #include "fps_test.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
 static const struct {
-  QByteArrayData data[11];
-  char chars[81];
+  QByteArrayData data[12];
+  char chars[88];
 } shell_strings = {
   { /* offset = where the text starts, counted from its own entry */
-    { -1, 9, 0, 11 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
-    { -1, 6, 0, 11 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
-    { -1, 0, 0, 11 * 16 - 2 * 16 + 17 },      /* 2 "" */
-    { -1, 5, 0, 11 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
-    { -1, 7, 0, 11 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
-    { -1, 6, 0, 11 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
-    { -1, 9, 0, 11 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
-    { -1, 6, 0, 11 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
-    { -1, 4, 0, 11 * 16 - 8 * 16 + 56 },      /* 8 "came" */
-    { -1, 9, 0, 11 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
-    { -1, 9, 0, 11 * 16 - 10 * 16 + 71 },     /* 10 "onRelease" */
+    { -1, 9, 0, 12 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
+    { -1, 6, 0, 12 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
+    { -1, 0, 0, 12 * 16 - 2 * 16 + 17 },      /* 2 "" */
+    { -1, 5, 0, 12 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
+    { -1, 7, 0, 12 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
+    { -1, 6, 0, 12 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
+    { -1, 9, 0, 12 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
+    { -1, 6, 0, 12 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
+    { -1, 4, 0, 12 * 16 - 8 * 16 + 56 },      /* 8 "came" */
+    { -1, 9, 0, 12 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
+    { -1, 9, 0, 12 * 16 - 10 * 16 + 71 },     /* 10 "onRelease" */
+    { -1, 6, 0, 12 * 16 - 11 * 16 + 81 },     /* 11 "onSync" */
   },
-  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture\0onRelease"
+  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture\0onRelease\0onSync"
 };
 
 static const unsigned shell_data[] = {
   7,        /* revision */
   0,        /* class name */
   0, 0,     /* class info */
-  9, 14,    /* methods: count, offset */
+  10, 14,   /* methods: count, offset */
   0, 0,     /* properties */
   0, 0,     /* enums */
   0, 0,     /* constructors */
   0,        /* flags */
   1,        /* signal count */
   /* the signal, which has to be first: name, argc, parameters, tag, flags (public signal) */
-  8, 0, 59, 2, 0x06,
+  8, 0, 64, 2, 0x06,
   /* slots: the same, flags (public slot) */
-  1, 0, 60, 2, 0x0a,
-  3, 0, 61, 2, 0x0a,
-  4, 0, 62, 2, 0x0a,
-  5, 0, 63, 2, 0x0a,
-  6, 0, 64, 2, 0x0a,
-  7, 0, 65, 2, 0x0a,
-  9, 0, 66, 2, 0x0a,
-  10, 0, 67, 2, 0x0a,
+  1, 0, 65, 2, 0x0a,
+  3, 0, 66, 2, 0x0a,
+  4, 0, 67, 2, 0x0a,
+  5, 0, 68, 2, 0x0a,
+  6, 0, 69, 2, 0x0a,
+  7, 0, 70, 2, 0x0a,
+  9, 0, 71, 2, 0x0a,
+  10, 0, 72, 2, 0x0a,
+  11, 0, 73, 2, 0x0a,
   /* parameters: return type only (QMetaType::Void) */
-  43, 43, 43, 43, 43, 43, 43, 43, 43,
+  43, 43, 43, 43, 43, 43, 43, 43, 43, 43,
   0
 };
 
@@ -116,8 +118,8 @@ public:
     id = QObject::qt_metacall(c, id, a);
     if (id < 0) return id;
     if (c == QMetaObject::InvokeMetaMethod) {
-      if (id < 9) shell_static_metacall(this, c, id, a);
-      id -= 9;
+      if (id < 10) shell_static_metacall(this, c, id, a);
+      id -= 10;
     }
     return id;
   }
@@ -152,8 +154,34 @@ public:
     return pressed || released;
   }
 
-  /* Both paths run on the GUI thread. Request once per published picture,
-   * even if a queued notification arrives after the timer. */
+  /* MouseArea still owns the gesture. When the GUI is delivering movement
+   * ahead of a queued picture or timer, use that turn for the newest buffer.
+   * Never accept the event, read its coordinates, or post another signal. */
+  bool eventFilter(QObject *watched, QEvent *e) override
+  {
+    if (eventType && pressed && !changing && allowed && shown && last.layoutState == 4 &&
+        watched == view->object() && seen != video_buffered()) {
+      QEvent::Type type = eventType(e);
+      if (type == QEvent::MouseMove || type == QEvent::TouchUpdate) requestLatest(false);
+    }
+    return false;
+  }
+
+  void watchMovement()
+  {
+    /* Keep both Qt exports optional. Older builds never had to import
+     * them to start, and the queued signal and timer work without them. */
+    typedef void (*Install)(QObject *, QObject *);
+    HANDLE core = LoadLibraryW(L"Qt5Core.dll");
+    if (!core) return;
+    Install install = (Install)GetProcAddressW(core, L"?installEventFilter@QObject@@QAAXPAV1@@Z");
+    eventType = (EventType)GetProcAddressW(core, L"?type@QEvent@@QBA?AW4Type@1@XZ");
+    if (install && eventType) install(view->object(), this);
+    LOG("[view] movement updates: %s", install && eventType ? "enabled" : "unavailable");
+  }
+
+  /* Signal, timer and movement share the GUI's generation gate. Only
+   * onPicture consumes the notification, even when another path wins. */
   void requestLatest(bool fromTimer)
   {
     if (fromTimer && screen_cleanup_requested()) view->quickWindow()->update();
@@ -161,10 +189,26 @@ public:
     unsigned generation = video_buffered();
     if (seen != generation) {
       seen = generation;
-      if (!screen_requested(counting && touchWindow(GetTickCount()))) return;
+      unsigned now = GetTickCount();
+      bool touching = last.layoutState == 4 && touchWindow(now);
+      int action = screen_requested(touching);
+      if (action == UPDATE_HELD) {
+        ++held;
+        if (touching) ++touchHeld;
+        return;
+      }
+      if (action == UPDATE_RETRY) {
+        ++retries;
+        if (touching) ++touchRetries;
+      }
       ++pictureRequests;
       if (fromTimer) ++rescued;
+      unsigned start = GetTickCount();
       view->quickWindow()->update();
+      unsigned elapsed = GetTickCount() - start;
+      ++updates;
+      updateMs += elapsed;
+      if (elapsed > updateMax) updateMax = elapsed;
     }
   }
 
@@ -190,6 +234,8 @@ public:
     unsigned empty = 0, t = GetTickCount();
     if (__atomic_compare_exchange_n(&coming, &empty, t ? t : 1u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
       QMetaObject::activate(this, &shell_meta, 0, 0);
+    else
+      __atomic_add_fetch(&merged, 1u, __ATOMIC_RELAXED);
   }
 
   /* Direct on the render thread. Keep the file operation and Qt objects on the GUI thread. */
@@ -413,6 +459,7 @@ private:
   {
     static const char *const names[6] = { "inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps" };
     const bool recording = window && fps_status()->state == FPS_ACTIVE;
+    unsigned mergedCount = __atomic_exchange_n(&merged, 0u, __ATOMIC_RELAXED);
     int maxInput = -1, longInputs = 0;
     const unsigned inputs = recording ? fps_input_sample(&maxInput, &longInputs) : carplay_inputs();
     const unsigned totals[6] = { inputs, video_decoded(), video_buffered(), pictureRequests,
@@ -493,6 +540,16 @@ private:
       values[90] = (int)touchQueue;    values[91] = (int)touchMax;
       values[92] = (int)s.touch_waits; values[93] = (int)s.touch_wait;
       values[94] = (int)s.touch_wait_max; values[95] = (int)s.cached;
+      /* CP19. A merged notification can still result in an update through
+       * the timer or input filter. Split WAIT only for matched syncs. */
+      values[96] = (int)mergedCount;    values[97] = (int)held;
+      values[98] = (int)retries;        values[99] = (int)touchHeld;
+      values[100] = (int)touchRetries;  values[101] = (int)updates;
+      values[102] = (int)updateMs;      values[103] = (int)updateMax;
+      values[104] = (int)s.sync_n;      values[105] = (int)s.sync_ms;
+      values[106] = (int)s.sync_max;    values[107] = (int)s.render_ms;
+      values[108] = (int)s.render_max;  values[109] = (int)s.touch_sync_n;
+      values[110] = (int)s.touch_sync_ms; values[111] = (int)s.touch_render_ms;
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -511,6 +568,7 @@ private:
       for (int i = 0; i < 4; ++i) priorTransfer[i] = transfer[3 + i];
     queueCount = queueTotal = queueMax = rescued = maxBeatGap = 0;
     touchCount = touchSignals = touchQueue = touchMax = 0;
+    held = retries = touchHeld = touchRetries = updates = updateMs = updateMax = 0;
     lastBeat = now;
     sampleStalls = stalls;
   }
@@ -594,6 +652,10 @@ private:
   unsigned testStarted = 0;
   bool pressed = false, released = false;
   unsigned touchEnd = 0, touchCount = 0, touchSignals = 0, touchQueue = 0, touchMax = 0;
+  typedef QEvent::Type (*EventType)(const QEvent *);
+  EventType eventType = 0;
+  unsigned merged = 0, held = 0, retries = 0, touchHeld = 0, touchRetries = 0;
+  unsigned updates = 0, updateMs = 0, updateMax = 0;
   int timerSeconds = 0;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
   unsigned priorTransfer[4] = {};
@@ -625,6 +687,7 @@ static void shell_static_metacall(QObject *o, QMetaObject::Call c, int id, void 
   else if (id == 6) screen_draw();                     /* on Qt's drawing thread: touches nothing of the object */
   else if (id == 7) s->onPicture();
   else if (id == 8) screen_release();
+  else if (id == 9) screen_sync();
   else if (id == 0) QMetaObject::activate(o, &shell_meta, 0, 0);
 }
 
@@ -671,11 +734,13 @@ ViewShell *shell_start(QQuickView *view)
   shell_meta.d.superdata = qobject_meta_import;
   ViewShell *shell = new (ihu_alloc(sizeof(ViewShell) + 64)) ViewShell(view, sysui);
   the_shell = shell;
+  shell->watchMovement();
   if (link_signal(shell, "2came()", shell, "1onPicture()", "a new picture", Qt::QueuedConnection)) video_came = picture_came;      /* queued: from the decoder's thread to the window's */
   shell->swapConnected = link_signal(view->object(), "2frameSwapped()", shell, "1onFrame()", "frameSwapped", Qt::DirectConnection);
   if (screen_start()) {
     bool release = link_signal(view->object(), "2sceneGraphInvalidated()", shell, "1onRelease()", "sceneGraphInvalidated", Qt::DirectConnection);
     screen_lifecycle(release && shell->swapConnected);
+    link_signal(view->object(), "2beforeSynchronizing()", shell, "1onSync()", "beforeSynchronizing", Qt::DirectConnection);
     link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);
   }
   if (sysui) {

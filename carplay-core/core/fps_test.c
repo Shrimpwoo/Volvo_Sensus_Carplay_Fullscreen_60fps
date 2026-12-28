@@ -6,9 +6,9 @@
 #include "fps_test.h"
 #include "test_qr.h"
 
-enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, CHUNK = 370,
+enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, FIELDS18 = 96, CHUNK = 370,
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
-       CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u };
+       CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -17,11 +17,13 @@ typedef struct {
     struct { int row[ROWS][FIELDS13]; u32 checksum; } cp13;
     struct { int row[ROWS][FIELDS14]; u32 checksum; } cp14;
     struct { int row[ROWS][FIELDS16]; u32 checksum; } cp16; /* also CP17 */
+    struct { int row[ROWS][FIELDS18]; u32 checksum; } cp18;
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
 #define SLOT_BYTES(fields) (32u + ROWS * (fields) * 4u + 4u)
 typedef char size_check[sizeof(recording) == SLOT_BYTES(FPS_FIELDS) &&
+                        __builtin_offsetof(recording, data.cp18.checksum) == SLOT_BYTES(FIELDS18) - 4 &&
                         __builtin_offsetof(recording, data.cp16.checksum) == SLOT_BYTES(FIELDS16) - 4 &&
                         __builtin_offsetof(recording, data.cp14.checksum) == SLOT_BYTES(FIELDS14) - 4 &&
                         __builtin_offsetof(recording, data.cp13.checksum) == SLOT_BYTES(FIELDS13) - 4 &&
@@ -32,11 +34,15 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-/* CP18 masks occupy 4 + 2 + 3 + 1 + 2 bytes. Only the duration delta can need
+/* CP19 masks occupy 4 + 2 + 3 + 1 + 2 + 2 bytes. Only the duration delta can need
  * four bytes. All other values stay in [-1, 1000000], so their largest
  * zig-zag delta is 2000002, below 2^21 (three LEB128 bytes). */
-static u8 wire[20 + ROWS * (FPS_FIELDS / 8 + 4 + (FPS_FIELDS - 1) * 3)];
-typedef char page_limit[sizeof wire <= 99 * CHUNK ? 1 : -1];
+#define WIRE_BYTES(fields) (20 + ROWS * ((fields) / 8 + 4 + ((fields) - 1) * 3))
+static u8 wire[WIRE_BYTES(FPS_FIELDS)];
+_Static_assert(WIRE_BYTES(FIELDS18) <= 99 * CHUNK, "two-digit legacy page numbers");
+_Static_assert(sizeof wire <= 115 * CHUNK, "CP19 page limit");
+enum { QR_CHARS = sizeof("CP19:FFFFFFFF:115:115:") - 1 + (CHUNK * 8 + 4) / 5 };
+_Static_assert(QR_CHARS <= 620, "prefix and unpadded Base32 must fit test_qr_png");
 static u32 length, packet_id;
 
 static u32 crc32_data(const void *p, u32 n)
@@ -78,7 +84,8 @@ static int field_count(u32 magic)
   if (magic == CP13) return FIELDS13;
   if (magic == CP14) return FIELDS14;
   if (magic == CP16 || magic == CP17) return FIELDS16;
-  if (magic == CP18) return FPS_FIELDS;
+  if (magic == CP18) return FIELDS18;
+  if (magic == CP19) return FPS_FIELDS;
   return 0;
 }
 
@@ -88,15 +95,32 @@ static const int *row_at(const recording *r, u32 i)
   if (r->magic == CP13) return r->data.cp13.row[i];
   if (r->magic == CP14) return r->data.cp14.row[i];
   if (r->magic == CP16 || r->magic == CP17) return r->data.cp16.row[i];
+  if (r->magic == CP18) return r->data.cp18.row[i];
   return r->data.current.row[i];
 }
 
 /* Nonnegative counts, totals and maxima are capped at one million.
  * Compare ceil(total / n) to peak to avoid overflowing n * peak. */
-static int timing_ok(const int *v)
+static int within_peak(int n, int total, int peak)
 {
-  int n = v[0], total = v[1], peak = v[2];
-  return peak <= total && (n ? (total + n - 1) / n <= peak : total == 0);
+  return n ? (total + n - 1) / n <= peak : total == 0;
+}
+
+static int timing_ok(int n, const int *ms)
+{
+  return ms[1] <= ms[0] && within_peak(n, ms[0], ms[1]);
+}
+
+/* Only fresh swaps with an ordered request, sync and draw contribute
+ * to either split time. The touch subset shares both overall maxima. */
+static int schedule_ok(const int *v)
+{
+  int updates = v[101], syncs = v[104], touches = v[109];
+  return v[99] <= v[97] && v[100] <= v[98] && v[98] <= updates &&
+         timing_ok(updates, v + 102) && syncs <= v[31] &&
+         timing_ok(syncs, v + 105) && timing_ok(syncs, v + 107) &&
+         touches <= syncs && v[110] <= v[105] && v[111] <= v[107] &&
+         within_peak(touches, v[110], v[106]) && within_peak(touches, v[111], v[108]);
 }
 
 /* Never overwrite the latest successful save before the replacement is complete. */
@@ -117,6 +141,7 @@ static void read_slot(u32 index)
       session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
       (magic == CP12 ? session.data.cp12.checksum : magic == CP13 ? session.data.cp13.checksum :
        magic == CP14 ? session.data.cp14.checksum : fields == FIELDS16 ? session.data.cp16.checksum :
+       magic == CP18 ? session.data.cp18.checksum :
        session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
   const int *first = 0;
   for (u32 i = 0; i < session.n; ++i) {
@@ -134,8 +159,10 @@ static void read_slot(u32 index)
     for (int j = FIELDS14; j < fields; ++j) if (v[j] < 0) return;
     if (v[17] < 0 || v[18] < 0 || v[17] + v[18] + v[72] + v[73] != v[31]) return;
     if (v[74] > 4 || v[75] > 14 || v[76] > 5 || v[77] > (magic == CP16 ? 255 : 8191)) return;
-    if (magic == CP18 && ((!v[80] && v[81]) || (!v[82] && v[83]) || v[95] > 32 ||
-                          !timing_ok(v + 85) || !timing_ok(v + 89) || !timing_ok(v + 92))) return;
+    if (fields >= FIELDS18 && ((!v[80] && v[81]) || (!v[82] && v[83]) || v[95] > 32 ||
+                              !timing_ok(v[85], v + 86) || !timing_ok(v[89], v + 90) ||
+                              !timing_ok(v[92], v + 93))) return;
+    if (magic == CP19 && !schedule_ok(v)) return;
     if (!first) first = v;
     if (v[78] != first[78] || v[79] != first[79]) return;
   }
@@ -202,7 +229,8 @@ static void describe(void)
     if (fields >= FIELDS13) put_changes(v + ORIGINAL, last + ORIGINAL, FIELDS13 - ORIGINAL);
     if (fields >= FIELDS14) put_changes(v + FIELDS13, last + FIELDS13, FIELDS14 - FIELDS13);
     if (fields >= FIELDS16) put_changes(v + FIELDS14, last + FIELDS14, FIELDS16 - FIELDS14);
-    if (fields == FPS_FIELDS) put_changes(v + FIELDS16, last + FIELDS16, FPS_FIELDS - FIELDS16);
+    if (fields >= FIELDS18) put_changes(v + FIELDS16, last + FIELDS16, FIELDS18 - FIELDS16);
+    if (fields == FPS_FIELDS) put_changes(v + FIELDS18, last + FIELDS18, FPS_FIELDS - FIELDS18);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -214,7 +242,7 @@ static void describe(void)
 static int export_page(int page)
 {
   static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  char text[625];
+  char text[QR_CHARS + 1];
   if (page < 1 || page > result.pages) return 0;
   u32 first = (page - 1) * CHUNK, end = first + CHUNK;
   if (end > length) end = length;
@@ -222,7 +250,8 @@ static int export_page(int page)
                        saved.magic == CP13 ? "CP13:%08x:%02d:%02d:" :
                        saved.magic == CP14 ? "CP14:%08x:%02d:%02d:" :
                        saved.magic == CP16 ? "CP16:%08x:%02d:%02d:" :
-                       saved.magic == CP17 ? "CP17:%08x:%02d:%02d:" : "CP18:%08x:%02d:%02d:";
+                       saved.magic == CP17 ? "CP17:%08x:%02d:%02d:" :
+                       saved.magic == CP18 ? "CP18:%08x:%02d:%02d:" : "CP19:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -321,7 +350,7 @@ int fps_begin(int start_pressed)
 {
   if (ui.state != FPS_ARMED || (ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = CP18;
+  session.magic = CP19;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;

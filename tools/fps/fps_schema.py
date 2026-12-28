@@ -22,12 +22,17 @@ BOTTLENECK_FIELDS = (
     "finish_n finish_ms finish_max_ms touch_n touch_queue_n touch_queue_ms touch_queue_max_ms "
     "touch_wait_n touch_wait_ms touch_wait_max_ms egl_cached"
 ).split()
+UPDATE_FIELDS = (
+    "notify_merged update_held update_retry touch_held touch_retry update_n update_ms update_max_ms "
+    "sync_n sync_ms sync_max_ms render_ms render_max_ms touch_sync_n touch_sync_ms touch_render_ms"
+).split()
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
 CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
 CP17_FIELDS = CP14_FIELDS + EGL_FIELDS
-FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
+CP18_FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
+FIELDS = CP18_FIELDS + UPDATE_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
-           "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": FIELDS}
+           "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

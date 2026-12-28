@@ -11,7 +11,8 @@ typedef unsigned short ushort_t;
 
 class QEvent {
 public:
-  enum Type { MouseButtonPress = 2, MouseButtonRelease = 3, MouseMove = 5, KeyPress = 6, KeyRelease = 7, FocusIn = 8, Wheel = 31 };
+  enum Type { MouseButtonPress = 2, MouseButtonRelease = 3, MouseMove = 5, KeyPress = 6, KeyRelease = 7, FocusIn = 8, Wheel = 31,
+              TouchUpdate = 195 };
   Type type() const;
 };
 class QTimerEvent { public: int timerId() const; };

@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.18",
-      "versionCode": 20,
-      "summary": "IHU 3.2. EGL_DIRECT only at 748x856. Reuses EGLImages. CP18 QR measures GPU and touch delays. Close Lysview. Rollback in Versions.",
+      "version": "0.1.19",
+      "versionCode": 21,
+      "summary": "IHU 3.2. Touch-aware Qt updates, CP19 timing QR. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.18.zip",
-      "size": 116074,
-      "sha256": "01b96614b797d95b45150939db124c31f2922a2c5cec9eb9d95a1041317ba813",
+      "url": "packages/0x000000DB-0.1.19.zip",
+      "size": 117315,
+      "sha256": "2efd8b10e92f369e10c93237480475e69ee74e0e015d10eb6488a04b3a30503f",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.18",
+          "versionCode": 20,
+          "url": "packages/0x000000DB-0.1.18.zip",
+          "size": 116074,
+          "sha256": "01b96614b797d95b45150939db124c31f2922a2c5cec9eb9d95a1041317ba813",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.17",
           "versionCode": 19,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.7.zip",
           "size": 67624,
           "sha256": "84759ea58b706c33f8e75825a465e8dc335f9c635dcd745be71b63c665e3a5c2",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.6",
-          "versionCode": 7,
-          "url": "packages/0x000000DB-0.1.6.zip",
-          "size": 66859,
-          "sha256": "81124dba19063f382748540e285aa4292b81e4070837ca135d092fed5b4fef12",
           "ihu": [
             "3.2"
           ]

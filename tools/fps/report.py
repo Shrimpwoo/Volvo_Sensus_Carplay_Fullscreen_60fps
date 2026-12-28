@@ -3,7 +3,7 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, DIRECT_ONLY,
+from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
                         ROUNDS, ROUTE_STOP, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
@@ -184,34 +184,64 @@ def _per_frame(total, count):
     return f"{total / count:.1f}ms" if total >= 0 and count > 0 else _DASH
 
 
+def _timing_table(title, stages, rows, low, high):
+    """Stage times are window totals. The two halves of WAIT share one sample count."""
+    def total(group, key):
+        return sum(r[key] for r in group)
+
+    body = []
+    for label, key in stages:
+        count = {"render": "sync_n", "touch_render": "touch_sync_n"}.get(key, key + "_n")
+        n = total(rows, count)
+        ms = _unit(total(rows, key + "_ms"), "ms") if n else _DASH
+        peak = max(r.get(key + "_max_ms", -1) for r in rows) if n else -1
+        avg, slow, fast = (_per_frame(total(group, key + "_ms"), total(group, count))
+                           for group in (rows, low, high))
+        body.append(f'<tr><th scope="row">{label}</th><td>{n:,}회</td><td>{ms}</td>'
+                    f'<td>{avg}</td><td>{_unit(peak, "ms")}</td><td>{slow}</td><td>{fast}</td></tr>')
+    return (
+        f'<div class="scroll"><table aria-label="{title}">'
+        '<thead><tr><th>작업</th><th>횟수</th><th>합계</th><th>평균</th><th>최대</th>'
+        '<th>20 FPS 미만 평균</th><th>30 FPS 이상 평균</th></tr></thead><tbody>' + "".join(body) +
+        '</tbody></table></div>')
+
+
+def _update_summary(rows, low, high):
+    def total(key):
+        return sum(r[key] for r in rows)
+
+    stages = (("영상 update() 호출", "update"), ("첫 요청 → 동기화", "sync"), ("동기화 → 그리기", "render"),
+              ("터치 중 첫 요청 → 동기화", "touch_sync"), ("터치 중 동기화 → 그리기", "touch_render"))
+    n, swaps = total("sync_n"), total("swaps")
+    return (
+        '<section id="updates"><h2>Qt 갱신 요청과 그리기 대기</h2>'
+        f'<p>디코더 알림 병합 {total("notify_merged"):,}회 · 갱신 보류 {total("update_held"):,}회 '
+        f'(터치 중 {total("touch_held"):,}회) · 재요청 {total("update_retry"):,}회 (터치 중 {total("touch_retry"):,}회)</p>'
+        '<p class="foot">이전 알림이 대기 중이면 새 알림을 합칩니다. Qt에 이미 갱신을 요청했다면 추가 요청을 보류하고, '
+        '대기 한도를 넘기면 다시 요청합니다. 이 횟수만으로 영상 누락 여부를 판단할 수 없습니다.</p>'
+        f'<p><b>WAIT 구간 분리 {n:,}장 / 새 영상 교환 {swaps:,}장 ({_percent(n, swaps)})</b></p>'
+        f'{_timing_table("Qt 갱신과 동기화 전후의 대기 시간", stages, rows, low, high)}'
+        '<p class="foot">첫 갱신 요청부터 그리기 시작(screen_draw)까지 Qt 동기화 시작(beforeSynchronizing)을 확인한 '
+        '새 영상만 두 단계로 나눕니다. 터치 여부는 첫 요청 시점으로 구분합니다. 표본이 없거나 최댓값을 기록하지 않은 칸은 — 로 표시합니다.</p>'
+        '<p class="foot">영상 update()는 QQuickWindow::update() 호출 자체에 걸린 시간입니다. WAIT와 겹칠 수 있어 '
+        '대기 시간에 더하지 마세요. 각 평균은 해당 구간의 시간 합계를 표본 수 합계로 나눈 값입니다.</p></section>')
+
+
 def _bottleneck_summary(rows, low, high):
     """CP18 times are per-window sums. Repaints and Qt samples have independent counts."""
     def total(key):
         return sum(r[key] for r in rows)
 
-    def average(group, key):
-        return _per_frame(sum(r[key + "_ms"] for r in group), sum(r[key + "_n"] for r in group))
-
     reuse = total("egl_reuse_n")
     attempts = reuse + total("egl_create_n")
-    body = []
-    for label, key in (("EGLImage 생성", "egl_create"), ("EGLImage 해제", "egl_destroy"),
-                       ("glFinish", "finish"), ("터치 중 Qt Q", "touch_queue"), ("터치 중 Qt WAIT", "touch_wait")):
-        n = total(key + "_n")
-        ms = _unit(total(key + "_ms"), "ms") if n else _DASH
-        peak = max(r.get(key + "_max_ms", -1) for r in rows) if n else -1
-        means = "".join(f"<td>{average(group, key)}</td>" for group in (low, high))
-        body.append(f'<tr><th scope="row">{label}</th><td>{n:,}회</td><td>{ms}</td>'
-                    f'<td>{average(rows, key)}</td><td>{_unit(peak, "ms")}</td>{means}</tr>')
+    stages = (("EGLImage 생성", "egl_create"), ("EGLImage 해제", "egl_destroy"),
+              ("glFinish", "finish"), ("터치 중 Qt Q", "touch_queue"), ("터치 중 Qt WAIT", "touch_wait"))
     return (
         '<section id="bottlenecks"><h2>EGL_DIRECT 처리 시간과 터치 중 Qt 대기</h2>'
         f'<p><b>EGLImage 재사용 {reuse:,}회 / 재사용과 생성 시도 {attempts:,}회 ({_percent(reuse, attempts)})</b> &nbsp; '
         f'마지막 유효 구간 말 보유 {rows[-1]["egl_cached"]:,}개 · 구간 말 최대 {max(r["egl_cached"] for r in rows):,}개</p>'
         f'<p>CarPlay 터치 시작 {total("touch_n"):,}회 · 측정 시작 버튼 제외</p>'
-        '<div class="scroll"><table aria-label="EGL_DIRECT와 터치 중 Qt 단계별 시간">'
-        '<thead><tr><th>작업</th><th>횟수</th><th>합계</th><th>평균</th><th>최대</th>'
-        '<th>20 FPS 미만 평균</th><th>30 FPS 이상 평균</th></tr></thead><tbody>' + "".join(body) +
-        '</tbody></table></div>'
+        f'{_timing_table("EGL_DIRECT와 터치 중 Qt 단계별 시간", stages, rows, low, high)}'
         '<p class="foot">각 평균은 해당 구간들의 시간 합계를 작업 횟수 합계로 나눈 값입니다. 표본이 없거나 최댓값을 기록하지 않은 칸은 — 로 표시합니다. '
         '생성·해제에는 직접 참조용 텍스처와 EGLImage 처리 시도가 포함됩니다. 보유 개수에는 사용 중인 객체도 포함됩니다. '
         'glFinish는 같은 영상을 다시 그릴 때도 호출될 수 있습니다.</p>'
@@ -314,12 +344,13 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp18 = meta.get("version") == VERSIONS["CP18"]
+    cp19 = meta.get("version") == VERSIONS["CP19"]
+    cp18 = cp19 or meta.get("version") == VERSIONS["CP18"]
     direct_mode = cp18 or meta.get("version") == VERSIONS["CP17"]
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp18 else CP17_FIELDS)]
+    fields = ["end_ms", *(FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
@@ -351,7 +382,8 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP18 · 0.1.18" if cp18 else "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
+        version="CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
+                "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
@@ -367,6 +399,8 @@ def render(meta, rows):
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
         egl_summary=_egl_summary(valid, direct_mode, gap_ms or meta.get("partial")) if egl else "",
+        update_summary=_update_summary(valid, low, high) if cp19 and valid else "",
+        update_charts=_UPDATE_CHARTS if cp19 else "", update_details=_UPDATE_DETAILS if cp19 else "",
         bottleneck_summary=_bottleneck_summary(valid, low, high) if cp18 and valid else "",
         cp18=json.dumps(cp18), egl=json.dumps(egl), sync_finish=SYNC_FINISH if direct_mode else 0,
         egl_states=json.dumps(CP17_STATES if direct_mode else EGL_STATES),
@@ -380,6 +414,41 @@ def render(meta, rows):
         # file path or arbitrary text from the input is evaluated as script.
         records=json.dumps(data, separators=(",", ":")), elapsed_ms=elapsed,
     )
+
+
+# Inject only for CP19 so old sessions retain byte-identical standalone reports.
+_UPDATE_CHARTS = """
+  for(const r of rows){
+    // Both sides of beforeSynchronizing use the same paired frame sample.
+    r.render_n=r.sync_n;
+    r.touch_render_n=r.touch_sync_n;
+    r.updateMean=r.update_n>0?r.update_ms/r.update_n:-1;
+    r.updatePeak=r.update_n>0?r.update_max_ms:-1;
+    r.syncMean=r.sync_n>0?r.sync_ms/r.sync_n:-1;
+    r.renderMean=r.sync_n>0?r.render_ms/r.sync_n:-1;
+    r.touchSyncMean=r.touch_sync_n>0?r.touch_sync_ms/r.touch_sync_n:-1;
+    r.touchRenderMean=r.touch_sync_n>0?r.touch_render_ms/r.touch_sync_n:-1;
+  }
+  if(rows.some(r=>r.update_held>0||r.update_retry>0))
+    chart("Qt 추가 갱신 요청 · 구간별 횟수","update_held","update_retry",10,"보류","재요청").classList.add("interactive");
+  if(rows.some(r=>r.update_n>0))
+    chart("영상 update() · 호출당 ms","updateMean","updatePeak",10,"평균","최대").classList.add("interactive");
+  if(rows.some(r=>r.sync_n>0))
+    chart("Qt 그리기 대기 · 평균 ms","syncMean","renderMean",10,"첫 요청 → 동기화","동기화 → 그리기").classList.add("interactive");
+  if(rows.some(r=>r.touch_sync_n>0))
+    chart("터치 중 Qt 그리기 대기 · 평균 ms","touchSyncMean","touchRenderMean",10,"첫 요청 → 동기화","동기화 → 그리기").classList.add("interactive");
+"""
+
+_UPDATE_DETAILS = """
+      info.unshift(
+        ["디코더 알림 병합",count(r.notify_merged),"기존 알림 대기 중"],
+        ["갱신 보류",count(r.update_held),"그중 터치 중 "+count(r.touch_held)],
+        ["재요청",count(r.update_retry),"그중 터치 중 "+count(r.touch_retry)],
+        timing("영상 update() 호출","update"),timing("첫 요청 → 동기화","sync"),
+        timing("동기화 → 그리기","render"),timing("터치 중 첫 요청 → 동기화","touch_sync"),
+        timing("터치 중 동기화 → 그리기","touch_render")
+      );
+"""
 
 
 _PAGE = Template(r"""<!doctype html>
@@ -508,7 +577,7 @@ footer{text-align:center;margin:12px}
  $route_summary
  $copy_summary
 </section>
-$bottleneck_summary
+$update_summary$bottleneck_summary
 <section id="series" $hidden>
  <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
  <div class="row"><h2>시간에 따른 변화</h2><span class="muted interactive">그래프를 누르거나 아래 슬라이더를 움직이세요.</span></div>
@@ -648,7 +717,7 @@ if (rows.length) {
     if(rows.some(r=>r.touch_queue_n>0||r.touch_wait_n>0))
       chart("터치 중 Qt 대기 · 최대 ms","queuePeak","waitPeak",10,"Q","WAIT").classList.add("interactive");
   }
-  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
+${update_charts}  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
     const box=chart("최대 간격 · ms","max_swap_ms","max_in_ms",100,"새 영상 교환","입력");
     box.classList.add("interactive");
     const note=document.createElement("small");
@@ -693,7 +762,7 @@ if (rows.length) {
         timing("glFinish","finish"),["CarPlay 터치 시작",count(r.touch_n),"측정 시작 버튼 제외"],
         timing("터치 중 Qt Q","touch_queue"),timing("터치 중 Qt WAIT","touch_wait")
       );
-    }
+${update_details}    }
     if(trials){
       const request=r.requested_buffers===0?"없음":unit(r.requested_buffers,"개");
       const avg=r.all_copies>0 && r.all_copy_ms>=0?(r.all_copy_ms/r.all_copies).toFixed(1)+"ms":"—";

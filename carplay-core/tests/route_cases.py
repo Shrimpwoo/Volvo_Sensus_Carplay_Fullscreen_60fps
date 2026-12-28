@@ -1,11 +1,11 @@
 """Recording, interruptions and counters with real ARM EGL paths selected."""
 COMMON_ROUTES = ("route_automatic", "route_camera", "route_bad_clock", "route_nosync", "route_missing",
-                 "route_gl_pause", "route_input28")
+                 "route_gl_pause", "route_input28", "route_nosyncsignal")
 BLOCKED_ROUTES = {"route_missing": 5, "route_bad_import": 11, "route_no_pool": 12}
 SHARED_ROUTES = ("route_shared", "route_shared_call", "route_shared_popup")
 DIRECT_ROUTES = ("route_direct", "route_home", "route_exit", "route_direct_call", "route_direct_popup",
                  "route_export_sync", "route_partial_sync", "route_mixed", "route_bad_import", "route_no_pool",
-                 "route_finish60")
+                 "route_finish60", "route_qttiming")
 ROUTE_CASES = COMMON_ROUTES + (DIRECT_ROUTES if BUILD_DIRECT else SHARED_ROUTES)
 EGL_CASES += ROUTE_CASES
 WIDE += ROUTE_CASES
@@ -26,7 +26,7 @@ def route_start(seconds):
 
 def direct_rows(rows):
     valid = [r for r in rows if r[0] <= 2500]
-    check("CP18 confirms direct-only policy and zero worker copies in every interval",
+    check("CP19 confirms direct-only policy and zero worker copies in every interval",
           valid and all(r[77] & 4096 and r[31] == r[73] and r[17] == r[18] == r[72] == r[78] == 0
                         and r[37] == r[38] == r[52] == r[54] == 0 for r in valid),
           [(r[31], r[37:39], r[52:55], r[72:]) for r in valid[:3]])
@@ -78,11 +78,21 @@ def route_record():
     check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
           pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
                        for r in pure), pure[:1])
-    check("CP18 attributes each fresh swap exactly once, including idle windows",
+    check("CP19 attributes each fresh swap exactly once, including idle windows",
           any(r[31] == 0 for r in rows) and all(r[17]+r[18]+r[72]+r[73] == r[31] for r in rows))
-    check("CP18 records the presented EGL path separately from legacy GL",
+    check("CP19 records the presented EGL path separately from legacy GL",
           any(r[73 if BUILD_DIRECT else 72] > 0 for r in pure) and (BUILD_DIRECT or all(r[73] == 0 for r in rows)),
           [r[72:] for r in rows])
+    if STORY == "route_nosyncsignal":
+        check("missing beforeSynchronizing leaves fresh swaps and WAIT available without a synthetic split",
+              "beforeSynchronizing()" not in links and any(r[30] and r[31] and r[101] for r in rows)
+              and all(not any(r[104:]) for r in rows), [(r[30:32], r[101:]) for r in rows])
+    else:
+        check("direct Qt synchronization measures fresh swaps only",
+              links["beforeSynchronizing()"][1:] == ("onSync()", 1) and any(r[104] for r in rows)
+              and all(r[104] == r[30] for r in rows), [(r[30:32], r[104:]) for r in rows])
+    check("no touch samples for Start or HUD repaints",
+          all(not any(r[88:95] + r[99:101] + r[109:]) for r in rows))
     if abs(seconds) == 60:
         check("pre-Start EGL counts are snapshots and never added to current swaps",
               (rows[0][78] > 0) != BUILD_DIRECT and (rows[0][79] > 0) == BUILD_DIRECT
@@ -90,10 +100,10 @@ def route_record():
     if BUILD_DIRECT:
         direct_rows(rows)
         capability = {"route_nosync": 0, "route_partial_sync": 0xB00}.get(STORY, 0xF00)
-        check("a verified direct import and the actual fence capabilities reach CP18",
+        check("a verified direct import and the actual fence capabilities reach CP19",
               active and all(r[74] == 3 and r[77] & 0xF3F == capability | 0x3F for r in active), [r[72:] for r in rows])
         if STORY == "route_automatic":
-            check("CP18 records direct creation and destruction costs, excluding probe surfaces",
+            check("CP19 records direct creation and destruction costs, excluding probe surfaces",
                   sum(r[80] for r in rows) >= POOL_TARGET and sum(r[82] for r in rows) >= POOL_TARGET
                   and all(r[80] + r[84] == r[73] and r[81] == r[80] * Share.CREATE_MS
                           and r[83] == r[82] * Share.DESTROY_MS for r in rows),
@@ -102,14 +112,13 @@ def route_record():
             check("warm imports are reused once per fresh swap and never for repaints",
                   all(not r[80] and r[84] == r[73] for r in rows) and all(r[95] > 0 for r in active),
                   [(r[73], r[80:85], r[95]) for r in rows])
-        check("Start and HUD repaints are not touches", all(not any(r[88:95]) for r in rows))
         if STORY in ("route_partial_sync", "route_export_sync"):
             check("advertised fence functions tried as DLL exports", Share.exports == set(SYNC_FUNCTIONS))
         if STORY == "route_mixed":
             check("short inputs are skipped while the next valid input still gets through",
                   any(0 < r[73] < r[2] and r[20] > 0 for r in rows), [r[:32] for r in rows])
     if STORY in FINISH_ROUTES:
-        check("CP18 reports synchronous completion when fences are unavailable",
+        check("CP19 reports synchronous completion when fences are unavailable",
               active and all(r[74] == (3 if BUILD_DIRECT else 2) and r[75] == 5 and r[77] & 128 for r in active),
               [r[72:] for r in rows])
     elif BUILD_DIRECT:
@@ -129,7 +138,7 @@ def route_record():
         for i, (row, counts, lag) in enumerate(zip(rows, batches, delays), 1):
             j, a,b,c,d,e,n,match,invalid = map(int, counts)
             k, nd,md,xd,ng,mg,xg,nq,mq,xq = map(int, lag)
-            check("CP18 and log route totals agree", i == j == k and match == 1 and
+            check("CP19 and log route totals agree", i == j == k and match == 1 and
                   (a+b,c,d,e,n) == (row[18],row[17],row[72],row[73],row[31]))
             check("same valid samples at decoder output, submission, Qt swap",
                   nd == ng == nq == n-invalid and md <= mg <= mq and xd <= xg <= xq)
@@ -139,6 +148,71 @@ def route_record():
             check("valid same-frame lag samples", any(int(x[1]) for x in delays))
     else:
         check("optional lag logging disabled", "[s90-lag]" not in the_log())
+    export_qr()
+
+
+def route_qttiming():
+    """Deliberately stall Qt once without contact and once during a swipe."""
+    route_start(60)
+    advance(1000)
+    Car.paused = True
+    advance(200)
+    for touching in (False, True):
+        if touching:
+            Car.touch(3, *[(400 - 5 * i, 500) for i in range(25)])
+            advance(3)
+            press(3, 1)
+        before = PictureSignal.requests
+        first = len(Share.fresh)
+        Textures.next_render = now + 500
+        Car.paused = False
+        for _ in range(50):
+            advance(1)
+            if PictureSignal.requests > before: break
+        check("the first fresh buffer requests a draw", PictureSignal.requests == before + 1)
+        advance(36)
+        check("only a swipe permits one retry before 40 ms",
+              PictureSignal.requests == before + 1 + touching, (touching, PictureSignal.requests - before))
+        advance(15)
+        check("the stalled draw cannot trigger repeated early retries",
+              PictureSignal.requests == before + 2, (touching, PictureSignal.requests - before))
+        advance(23)
+        check("further reminders observe the normal 40 ms cooldown",
+              PictureSignal.requests == before + 2 + touching and len(Share.fresh) == first,
+              (touching, PictureSignal.requests - before))
+        Car.paused = True
+        Textures.next_render = 0
+        advance(40)
+        check("the next render slot consumes just the newest picture", len(Share.fresh) == first + 1)
+        check_last_picture()
+        if touching: press(3, 0)
+        advance(250)
+    # One queued callback spans several decoder notifications. The GUI timer
+    # can still rescue a picture without clearing the original timestamp.
+    PictureSignal.delay = 77
+    Car.paused = False
+    advance(1400)
+    Car.paused = True
+    advance(200)
+    egl_disconnect()
+    rows = record_rows(60)
+    direct_rows(rows)
+    check("merged notifications, holds and retries reflect both stalls",
+          sum(r[96] for r in rows) > 0 and sum(r[97] for r in rows) > sum(r[99] for r in rows) > 0
+          and sum(r[98] for r in rows) == 3 and sum(r[100] for r in rows) == 2,
+          [r[96:101] for r in rows])
+    update, render = PictureSignal.update_ms, PictureSignal.render_ms
+    check("update timing covers each issued request, including retries",
+          any(r[101] for r in rows) and all(r[102] == update * r[101] and r[103] == (update if r[101] else 0)
+                                           for r in rows), [r[101:104] for r in rows])
+    check("sync and render split the original request's WAIT even after retries",
+          all(r[104] == r[30] and r[107] == render * r[104] and r[108] == (render if r[104] else 0)
+              and (not r[30] or (r[105] + r[107] + r[30] // 2) // r[30] == r[8]) for r in rows)
+          and max(r[106] for r in rows) >= 74, [(r[8], r[30], r[104:109]) for r in rows])
+    check("the swiped frame retains its first timestamp and its exact render cost",
+          sum(r[109] for r in rows) == 1 and sum(r[110] for r in rows) >= 74
+          and all(r[109] == r[92] and r[110] + r[111] == r[93] and r[111] == render * r[109] for r in rows),
+          [(r[92:95], r[109:]) for r in rows])
     export_qr()
 
 
@@ -208,7 +282,7 @@ def route_missing():
     else:
         check("legacy profile retains the reason with GL fallback",
               any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows))
-    check("CP18 never reports EGL use after rejection", not Share.fresh
+    check("CP19 never reports EGL use after rejection", not Share.fresh
           and all(r[72:74] == r[78:80] == (0, 0) and r[31] == r[17] + r[18] for r in rows),
           [r[72:] for r in rows])
     if BUILD_DIRECT:
@@ -274,6 +348,6 @@ def route_interrupt():
 
 route_direct_call = route_direct_popup = route_shared_call = route_shared_popup = route_interrupt
 route_shared = route_direct = route_automatic = route_gl_pause = route_bad_clock = route_input28 = route_nosync = route_record
-route_export_sync = route_partial_sync = route_mixed = route_record
+route_nosyncsignal = route_export_sync = route_partial_sync = route_mixed = route_record
 route_bad_import = route_no_pool = route_missing
 route_home = route_camera

@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
+from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
+                        TRIAL_FIELDS, UPDATE_FIELDS, VERSIONS)
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image
 from report import _route_summary, _unassigned, render
 
@@ -31,7 +32,8 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    return f"{data[:4].decode()}:{zlib.crc32(data):08X}:01:01:{code}"
+    number = "001" if data[:4] == b"CP19" else "01"
+    return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
 # Hand-built vectors. The second mask follows all first-group deltas.
@@ -48,16 +50,109 @@ HEAD18 = HEADER.replace(b"CP13", b"CP18")
 DIRECT = (struct.pack("<I", 0x80000041) + bytes.fromhex("d0 0f 0a 0a 00 00 00 00 30 01 01")
           + bytes.fromhex("be 0a 06 0a 02 fe 42 1a"))
 TIMINGS = bytes.fromhex("ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 0c 0c 08")
+HEAD19 = HEADER.replace(b"CP13", b"CP19")
+UPDATES = bytes.fromhex("ff ff 12 0e 02 0c 02 06 0e 0a 04 10 0a 06 06 02 06 06")
+NEXT18 = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
+          + bytes.fromhex("02 32 ff ff 03 09 01 03 30 30 68 09 01 01 10 10 04 0c 02 04"))
 
 
 class Protocol(unittest.TestCase):
+    def test_cp19_paired_timings_and_exports(self):
+        # Two complete groups of deltas. update_n is independent of the rounded UI rate,
+        # and the two sides of beforeSynchronizing use a subset of fresh swaps.
+        head = struct.pack("<4s4BIhhI", b"CP19", 1, 1, 30, 2, 34, 200, 200, 1)
+        changes = bytes.fromhex("ff ef 11 0b 01 09 01 30 30 05 10 1a 01 18 04 08 04")
+        pages = Pages()
+        pages.add(one_page(head + DIRECT + TIMINGS + UPDATES + NEXT18 + changes))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP19"])), ("0.1.19", 112))
+        self.assertEqual(FORMATS["CP19"][:96], FORMATS["CP18"])
+        self.assertEqual([rows[0][k] for k in UPDATE_FIELDS], [9, 7, 1, 6, 1, 3, 7, 5, 2, 8, 5, 3, 3, 1, 3, 3])
+        self.assertEqual([rows[1][k] for k in UPDATE_FIELDS], [0, 1, 0, 1, 0, 27, 31, 2, 10, 21, 4, 15, 3, 3, 7, 5])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf-8")
+            self.assertIn("CP19 · 0.1.19", html)
+            self.assertIn("EGL_DIRECT 35장 / 전체 35장 (100.0%)", html)
+            self.assertIn("터치 중 Qt WAIT</th><td>4회</td><td>18ms</td><td>4.5ms", html)
+            self.assertIn("디코더 알림 병합 9회 · 갱신 보류 8회 (터치 중 7회) · 재요청 1회 (터치 중 1회)", html)
+            self.assertIn("WAIT 구간 분리 12장 / 새 영상 교환 35장 (34.3%)", html)
+            self.assertIn("영상 update() 호출</th><td>30회</td><td>38ms</td><td>1.3ms</td><td>5ms</td>"
+                          "<td>2.3ms</td><td>1.1ms", html)
+            self.assertIn("첫 요청 → 동기화</th><td>12회</td><td>29ms</td><td>2.4ms</td><td>5ms", html)
+            self.assertIn("동기화 → 그리기</th><td>12회</td><td>18ms</td><td>1.5ms</td><td>3ms", html)
+            self.assertIn("터치 중 첫 요청 → 동기화</th><td>4회</td><td>10ms</td><td>2.5ms</td><td>—", html)
+            self.assertIn("터치 중 동기화 → 그리기</th><td>4회</td><td>8ms</td><td>2.0ms</td><td>—", html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                samples = list(csv.DictReader(f))
+            self.assertEqual(len(samples), 2)
+            for sample, row in zip(samples, rows):
+                self.assertTrue(all(sample[k] == str(row[k]) for k in UPDATE_FIELDS))
+
+    def test_cp19_missing_zero_and_gap(self):
+        for tail, expected in (("00 00", "0회</td><td>—</td><td>—</td><td>—"),
+                               ("20 01 02 02", "1회</td><td>0ms</td><td>0.0ms</td><td>0ms")):
+            pages = Pages()
+            pages.add(one_page(HEAD19 + DIRECT + TIMINGS + bytes.fromhex(tail)))
+            html = render(*pages.unpack())
+            for label in ("영상 update() 호출", "첫 요청 → 동기화", "동기화 → 그리기"):
+                self.assertIn(label + "</th><td>" + expected, html)
+        gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
+        for width in (2, 3, 1, 2, 2):
+            gap += b"\xff" * width + b"\x01" * (width * 8)
+        pages = Pages()
+        pages.add(one_page(HEAD19 + gap))
+        meta, rows = pages.unpack()
+        self.assertTrue(all(rows[0][key] == -1 for key in UPDATE_FIELDS))
+        self.assertNotIn('id="updates"', render(meta, rows))
+        pages = Pages()
+        pages.add(one_page(HEAD19 + gap[:-1] + b"\x02"))
+        with self.assertRaises(ValueError):
+            pages.unpack()
+
+    def test_cp19_reject_bad_masks_and_timings(self):
+        for tail in ("", "00", "00 00 00", "01 00 80 00", "00 80 01", "01 00 82 89 7a",
+                     "08 00 02", "10 00 02", "04 00 02", "40 00 02", "e0 00 04 06 02",
+                     "00 01 0c", "00 20 02", "00 07 02 02 04", "00 19 02 04 02",
+                     "00 67 04 06 04 02 06", "00 b9 04 06 04 02 06", "00 80 02"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(HEAD19 + DIRECT + TIMINGS + bytes.fromhex(tail)))
+                pages.unpack()
+        # Keep checking inherited CP18 restrictions, even if the new group is valid.
+        pages = Pages()
+        pages.add(one_page(HEAD19 + DIRECT + bytes.fromhex("00 80 42") + UPDATES))
+        with self.assertRaises(ValueError):
+            pages.unpack()
+
+    def test_cp19_transport_limit_and_prefix(self):
+        self.assertEqual(MAX_BYTES["CP19"], 42491)
+        last = MAX_BYTES["CP19"] - 114 * CHUNK
+
+        def page(i, n):
+            return f"CP19:11223344:{i:03}:115:" + base64.b32encode(bytes(n)).decode().rstrip("=")
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pages.txt"
+            path.write_text("\n".join(page(i, last if i == 115 else CHUNK) for i in range(115, 0, -1)),
+                            encoding="utf-8-sig")
+            pages = Pages()
+            for text in read_file(path):
+                pages.add(text)
+            self.assertFalse(pages.missing)
+            self.assertEqual(len(pages.parts), 115)
+        for text in (page(115, last + 1), page(1, CHUNK).replace(":115:", ":116:"),
+                     "CP19:11223344:01:01:AA", "CP19:11223344:01:001:AA",
+                     "CP19:11223344:001:01:AA", "CP18:11223344:001:001:AA"):
+            with self.subTest(prefix=text[:22]), self.assertRaises(ValueError):
+                Pages().add(text)
+
     def test_cp18_all_fields_and_weighted_costs(self):
         # A second window with 30 swaps. The press was in the preceding window.
         head = struct.pack("<4s4BIhhI", b"CP18", 1, 1, 30, 2, 34, 200, 200, 1)
-        next_row = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
-                    + bytes.fromhex("02 32 ff ff 03 09 01 03 30 30 68 09 01 01 10 10 04 0c 02 04"))
         pages = Pages()
-        pages.add(one_page(head + DIRECT + TIMINGS + next_row))
+        pages.add(one_page(head + DIRECT + TIMINGS + NEXT18))
         meta, rows = pages.unpack()
         self.assertEqual((meta["version"], len(FORMATS["CP18"])), ("0.1.18", 96))
         self.assertEqual(FORMATS["CP18"][:80], FORMATS["CP17"])
@@ -67,6 +162,7 @@ class Protocol(unittest.TestCase):
             report = export(pages, tmp)
             html = report.read_text(encoding="utf-8")
             self.assertIn("CP18 · 0.1.18", html)
+            self.assertNotIn("notify_merged", html)
             self.assertIn("EGL_DIRECT 35장 / 전체 35장 (100.0%)", html)
             self.assertIn("판정 보류 · 일부 기록", html)
             self.assertIn("최근 문제 · 펜스 미지원 · glFinish 동기화 선택", html)
@@ -460,7 +556,7 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.18")
+            self.assertEqual(meta["version"], "0.1.19")
         if meta["version"] != "0.1.12":
             direct_only = any(r.get("egl_flags", 0) & 4096 for r in rows)
             layout = [768, 864, 6, 3, 3] if direct_only else [768, 864, 6, 4, 2]
@@ -544,6 +640,19 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("glFinish</th><td>2,790회</td><td>5,612ms</td><td>2.0ms</td><td>5ms", html)
         self.assertIn("터치 중 Qt Q</th><td>7회</td><td>54ms</td><td>7.7ms</td><td>17ms", html)
         self.assertIn("터치 중 Qt WAIT</th><td>7회</td><td>25ms</td><td>3.6ms</td><td>7ms", html)
+
+    def test_cp19_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover19").is_dir():
+            self.skipTest("Earlier build has no CP19 backup scenario")
+        meta, rows = self.check_record("recordrecover19")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.19", 120000, 121))
+        self.assertEqual([rows[0][k] for k in UPDATE_FIELDS], [11, 13, 3, 4, 1, 33, 45, 5, 30, 62, 8, 38, 3, 7, 15, 10])
+        html = render(meta, rows)
+        self.assertIn("제로 카피 검증 · 통과", html)
+        self.assertIn("WAIT 구간 분리 2,790장 / 새 영상 교환 2,790장 (100.0%)", html)
+        self.assertIn("영상 update() 호출</th><td>2,793회</td><td>2,805ms</td><td>1.0ms</td><td>5ms", html)
+        self.assertIn("터치 중 첫 요청 → 동기화</th><td>7회</td><td>15ms</td><td>2.1ms", html)
+        self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

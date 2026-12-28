@@ -69,7 +69,9 @@ void screen_end(void);                                /* GUI teardown, never ass
 int screen_cleanup_requested(void);
 int screen_direct_status(void);                       /* -1 waiting, 0 ready/other size, >0 stopped reason */
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
-int screen_requested(int touching);                     /* GUI thread, false if a recent draw is pending */
+enum { UPDATE_HELD, UPDATE_FIRST, UPDATE_RETRY };
+int screen_requested(int touching);                     /* GUI thread, preserves the first request time */
+void screen_sync(void);                                 /* optional direct beforeSynchronizing callback */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
 typedef struct {
   unsigned swaps, waits, wait, upload, submit, swap;
@@ -80,6 +82,8 @@ typedef struct {
   unsigned egl_state, egl_reason, egl_flags, pre_shared, pre_imported;
   unsigned create_n, create_ms, destroy_n, destroy_ms, reuse_n, finish_n, finish_ms, finish_max, cached;
   unsigned touch_waits, touch_wait, touch_wait_max;
+  unsigned sync_n, sync_ms, sync_max, render_ms, render_max;
+  unsigned touch_sync_n, touch_sync_ms, touch_render_ms;
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
   int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;

@@ -9,8 +9,11 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * and the two pre-Start swap counts. CP17 keeps this layout and extends
  * the flags at index 77 from eight to thirteen bits. CP18 adds one group
  * at 80..95 for EGL object reuse, finish and touch timings, and the
- * current direct import count. Gaps store -1 for every metric. */
-enum { FPS_FIELDS = 96 };
+ * current direct import count. CP19 appends merged notices, held and
+ * retried updates (96..100), update call timings (101..103), request
+ * to sync and sync to draw timings (104..108), and the corresponding
+ * touch subset (109..111). Gaps store -1 for every metric. */
+enum { FPS_FIELDS = 112 };
 enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;

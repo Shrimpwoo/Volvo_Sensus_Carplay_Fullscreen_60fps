@@ -19,10 +19,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
-STORIES.extend(("latecallback", "render8"))
+STORIES.extend(("latecallback", "touchfilter", "noeventtype", "nofilter", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14",
-                "recordrecover16", "recordrecover17", "recordrecover18", "recordflags16", "recordflags17",
-                "recordflags18", "recordinvalid18", "recorderror"))
+                "recordrecover16", "recordrecover17", "recordrecover18", "recordrecover19", "recordflags16",
+                "recordflags17", "recordflags18", "recordflags19", "recordinvalid18", "recordinvalid19", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -298,6 +298,9 @@ if STORY in DIRECT + WIDE:
 class PictureSignal:
     """The GUI timer can still run while an earlier queued picture signal is delayed."""
     delay = 77 if STORY == "latecallback" else 0
+    update_ms, render_ms = (2, 5) if STORY == "route_qttiming" else (0, 0)
+    view = None
+    filters = {}
     due = None
     queued = delivered = requests = 0
 
@@ -314,6 +317,14 @@ class PictureSignal:
             cls.due = None
             cls.delivered += 1
             emit("came()")
+
+    @classmethod
+    def event(cls, kind):
+        # QObject::eventFilter immediately precedes timerEvent in the Qt 5.1 vtable.
+        receiver = cls.filters[cls.view]
+        event = SCRATCH + 160
+        w32(event, kind)
+        assert not call(u32(u32(receiver) + 20), receiver, cls.view, event), "event swallowed before it reached QML"
 
 
 class Textures:
@@ -628,6 +639,11 @@ def on_call(_uc, at, _size, _):
     elif n == "GetProcAddressW":
         symbol = wstr(arg(1))
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
+        if symbol.startswith(("?installEventFilter@", "?type@QEvent@")):
+            assert files[arg(0)].lower() == "qt5core.dll"
+            if (STORY == "noeventtype" and symbol.startswith("?type@")) or (
+                    STORY == "nofilter" and symbol.startswith("?installEventFilter@")):
+                r = 0
         if STORY == "egl_shared_noquery" and symbol == "VirtualQuery": r = 0
         if EGL_MOCK and symbol in SYNC_FUNCTIONS:
             assert files[arg(0)].lower() == "libegl.dll"
@@ -745,6 +761,7 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?utf16@"): r = u32(arg(0))
     elif n.startswith("?fromLocalFile"): w32(arg(0), u32(arg(1))); r = arg(0)
     elif n.startswith("?setSource"):
+        PictureSignal.view = arg(0)
         props["source"] = wstr(u32(arg(1)))
         for key in FPS_PROPS: props[key] = -2 if key == "videoFps" else -1
         # The direct build never updates uploadMs. Model QML's initial value.
@@ -762,13 +779,19 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?rootObject"): r = 0x7000F000
     elif n.startswith("?connect@"):
         signal = cstr(arg(2))[1:]
-        connected = not (STORY == "noswapsignal" and signal == "frameSwapped()")
+        connected = not ((STORY == "noswapsignal" and signal == "frameSwapped()") or
+                         (STORY == "route_nosyncsignal" and signal == "beforeSynchronizing()"))
         if connected: links[signal] = (arg(3), cstr(arg(4))[1:], arg(5))
         w32(arg(0), int(connected)); r = arg(0)
     elif n.startswith("?startTimer"): timers[len(timers) + 1] = [arg(1), now + arg(1), arg(0)]; r = len(timers)
     elif n.startswith("?killTimer"): timers[arg(1)][1] = NEVER
     elif n.startswith("?timerId"): r = u32(arg(0))
-    elif n.startswith("?update@"): updates += 1; PictureSignal.requests += 1
+    elif n.startswith("?installEventFilter@"): PictureSignal.filters[arg(0)] = arg(1)
+    elif n.startswith("?type@QEvent@"): r = u32(arg(0))
+    elif n.startswith("?update@"):
+        updates += 1
+        PictureSignal.requests += 1
+        now += PictureSignal.update_ms
     elif n.startswith("?activate@"): PictureSignal.post()
     elif n.startswith("?exec@"): return pause("exec", NEVER)
     elif n == "?getWidgetAttribute@QIVIBuiltInSystemUI@@QBA?AUSystemUI_LayoutInfo@@XZ": w32(arg(1), *layout); r = arg(1)
@@ -1130,6 +1153,9 @@ def advance(ms):
         PictureSignal.deliver()
         if updates and now >= Textures.next_render:
             updates = 0
+            if "beforeSynchronizing()" in links:
+                emit("beforeSynchronizing()")
+                now += PictureSignal.render_ms
             emit("afterRendering()")
             if "frameSwapped()" in links and (STORY != "missingswaps" or len(fresh_frames()) % 2 == 0):
                 emit("frameSwapped()")
@@ -1400,6 +1426,58 @@ def latecallback():
     if HAS_FPS: check_fps("immediate signal delivery recovers 60 fps", 60, 1)
 
 
+def noeventtype():
+    connected(); live(); advance(800)
+    check("missing optional Qt symbol leaves the filter disabled", not PictureSignal.filters)
+    first = len(fresh_frames())
+    press(3, 1)
+    advance(1200)
+    press(3, 0)
+    check("normal queued updates survive a missing movement filter",
+          PictureSignal.delivered > 0 and len(fresh_frames()) - first >= 50)
+
+
+nofilter = noeventtype
+
+
+def touchfilter():
+    """The GUI processes movement while the queued delivery and timer are both late."""
+    connected(); live(); advance(800)
+    Car.paused = True
+    advance(200)
+    check("the view sends events to the same shell as the picture signal",
+          PictureSignal.filters.get(PictureSignal.view) == links["came()"][0])
+    PictureSignal.delay = 77
+    for timer in timers.values():
+        if timer[0] == 20: timer[1] = now + 500
+    for move in (5, 195):  # MouseMove and TouchUpdate
+        before, fresh = PictureSignal.requests, len(fresh_frames())
+        Car.paused = False
+        for _ in range(50):
+            advance(1)
+            if PictureSignal.due is not None: break
+        Car.paused = True
+        due = PictureSignal.due
+        check("a new frame is ready for the GUI", due is not None and due > now)
+        PictureSignal.event(move)
+        press(3, 1)
+        for kind in (2, 3, 6, 31, 194, 196): PictureSignal.event(kind)
+        check("unpressed movement and non-move events cannot request a draw", PictureSignal.requests == before)
+        PictureSignal.event(move)
+        advance(1)
+        check("movement presents the latest frame before the queued signal",
+              PictureSignal.requests == before + 1 and len(fresh_frames()) == fresh + 1
+              and PictureSignal.due == due and now < due, (move, before, PictureSignal.requests, due, now))
+        for _ in range(10): PictureSignal.event(move)
+        press(3, 0)
+        advance(100)
+        check("repeated moves and late delivery do not request the same generation twice",
+              PictureSignal.requests == before + 1 and PictureSignal.queued == PictureSignal.delivered
+              and PictureSignal.due is None)
+    check_last_picture()
+    if BUILD_DIRECT: egl_disconnect()
+
+
 def render8():
     """The GUI receives signals immediately but rendering is held to eight slots per second."""
     connected(); live(); advance(500)
@@ -1621,7 +1699,7 @@ def widecadence():
     check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
     Car.unplug(); advance(1500)
     rows = record_rows(30)
-    check("CP18 distinguishes a cadence loss from a slow transfer",
+    check("CP19 distinguishes a cadence loss from a slow transfer",
           any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
               and row[68] > 0 and row[69:72] == (-1, 1, 0) for row in rows), rows[-1:])
 
@@ -1860,7 +1938,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 99, props)
+    check("a bounded nonempty result is available", 1 <= total <= 115, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -1899,11 +1977,11 @@ def arm(seconds, expect_picture=True):
 
 def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
-    layout = struct.Struct("<96i")
+    layout = struct.Struct("<112i")
     assert len(data) == 32 + 121 * layout.size + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
-    magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
-    check("CP18 header, CRC and 96-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x38315043, 1, abs(seconds), int(seconds < 0))
+    magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<4s5I2i", data)
+    check("CP19 header, CRC and 112-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (b"CP19", 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and (intervals > 0 or (BUILD_DIRECT and STORY in BLOCKED_ROUTES))
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
     rows = list(layout.iter_unpack(data[32:32 + n * layout.size]))
@@ -1911,11 +1989,17 @@ def record_rows(seconds):
     check("each swap has one route, flags fit 13 bits and pre-Start counts stay fixed",
           all(min(row[72:]) >= 0 and row[77] <= 8191 and row[17] + row[18] + row[72] + row[73] == row[31]
               for row in valid) and len({row[78:80] for row in valid}) <= 1, valid[:2])
-    check("CP18 counts, totals, peaks and cached objects are consistent",
+    check("CP19 counts, totals, peaks and cached objects are consistent",
           all(max(r[80:]) <= 1000000 and r[95] <= 32 and (r[80] or not r[81]) and (r[82] or not r[83])
-              and all(r[j+2] <= r[j+1] <= r[j] * r[j+2] for j in (85, 89, 92))
+              and all(r[j+2] <= r[j+1] <= r[j] * r[j+2] for j in (85, 89, 92, 101, 104))
+              and r[108] <= r[107] <= r[104] * r[108]
               for r in valid), [r[80:] for r in valid[:2]])
-    check("gaps only carry a duration", all(r[1:] == (-1,) * 95 for r in rows if r[0] > 2500))
+    check("touch, retry and synchronization samples are subsets of their respective totals",
+          all(r[99] <= r[97] and r[100] <= r[98] <= r[101] and r[109] <= r[104] <= r[30] <= r[31]
+              and r[109] <= r[92] and r[110] <= min(r[105], r[109] * r[106])
+              and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
+              for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
+    check("gaps only carry a duration", all(r[1:] == (-1,) * 111 for r in rows if r[0] > 2500))
     return rows
 
 
@@ -2104,11 +2188,14 @@ def recordrecover():
 recordrecover13 = recordrecover14 = recordrecover
 
 
+RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112}
+
+
 def recordrecover16():
     # A full-size valid record and a newer, CRC-correct but impossible record.
-    # CP16 mixes four routes at first. CP17 and CP18 use direct imports exclusively.
+    # CP16 mixes four routes at first. Later versions use direct imports exclusively.
     magic = ("CP" + STORY[-2:]).encode()
-    layout = struct.Struct("<96i" if magic == b"CP18" else "<80i")
+    layout = struct.Struct(f"<{RECORD_WIDTH[magic]}i")
     block = bytearray(32 + 121 * layout.size)
     struct.pack_into("<4s5I2i", block, 0, magic, 4, 120, 0, 121, 2789, 55, 66)
     for i in range(121):
@@ -2124,7 +2211,7 @@ def recordrecover16():
         else:
             row[51:55] = [0, 0, 0, 0]
             row[72:] = [0, 30 if not i else 46 * (i % 2), 3, 0, 1, 4096 | 3840 | 63, 0, 13]
-        if magic == b"CP18":
+        if magic in (b"CP18", b"CP19"):
             # The first mask sets all sixteen bits. Alternate busy and idle
             # windows while six imports remain cached in both.
             if not i:
@@ -2132,6 +2219,16 @@ def recordrecover16():
             else:
                 frames = row[73]
                 row.extend([0, 0, 0, 0, frames, frames, 2 * frames, 2 if frames else 0] + [0] * 7 + [6])
+        if magic == b"CP19":
+            # All 16 bits in the new mask, then alternating idle and busy windows.
+            n = row[73]
+            row[29:31] = [46 if not i else n, n]
+            row[8] = 3 if n else -1
+            if not i:
+                row.extend([11, 13, 3, 4, 1, 33, 45, 5, 30, 62, 8, 38, 3, 7, 15, 10])
+            else:
+                peak = int(n > 0)
+                row.extend([0, 0, 0, 0, 0, n, n, peak, n, 2*n, 2*peak, n, peak, 0, 0, 0])
         row[31] = row[17] + row[18] + row[72] + row[73]
         row[6] = round(row[31] * 1000 / row[0])
         if mixed:
@@ -2140,7 +2237,7 @@ def recordrecover16():
     put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
     struct.pack_into("<I", block, 4, 5)
     struct.pack_into("<I", block, 28, 99)
-    field, bad = (95, 33) if magic == b"CP18" else (79, 14)
+    field, bad = {b"CP18": (95, 33), b"CP19": (111, 1)}.get(magic, (79, 14))
     struct.pack_into("<I", block, 32 + 120 * layout.size + field * 4, bad)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
@@ -2149,7 +2246,8 @@ def recordrecover16():
           (121, 120000, 233, 0, 66), props)
     export_qr()
     expected = {b"CP16": "eb95c9e2c25b93bb52f9c8099cf9af8627869cc6f3bc869d8cb697ac83a7e443",
-                b"CP17": "b04e553abc4d0b7c47116b995167cd11e73069eccd662c7a8ec6c51e8089c325"}
+                b"CP17": "b04e553abc4d0b7c47116b995167cd11e73069eccd662c7a8ec6c51e8089c325",
+                b"CP18": "223150d805799baf1adfb9505a9dfa56dde9874e602d0c674267af5cc1ad25b9"}
     if magic in expected:
         digest = hashlib.sha256()
         for page in range(1, props["resultPages"] + 1):
@@ -2159,17 +2257,19 @@ def recordrecover16():
               digest.hexdigest() == expected[magic], digest.hexdigest())
 
 
-recordrecover17 = recordrecover18 = recordrecover16
+recordrecover17 = recordrecover18 = recordrecover19 = recordrecover16
 
 
 def recordflags16():
     magic = ("CP" + STORY[-2:]).encode()
     limit = 255 if magic == b"CP16" else 8191
-    block = bytearray(32 + 121 * (96 if magic == b"CP18" else 80) * 4)
-    if magic == b"CP18":
+    block = bytearray(32 + 121 * RECORD_WIDTH[magic] * 4)
+    if magic in (b"CP18", b"CP19"):
         # A valid triple whose count times peak overflows a 32-bit int.
         struct.pack_into("<3i", block, 32 + 85 * 4, 1000000, 1000000, 1000000)
         struct.pack_into("<I", block, 32 + 95 * 4, 32)
+    if magic == b"CP19":
+        struct.pack_into("<3i", block, 32 + 101 * 4, 1000000, 1000000, 1000000)
     for seq in (1, 2):
         struct.pack_into("<4s5I2i", block, 0, magic, seq, 60, 0, 1, 0, -1, -1)
         struct.pack_into("<I", block, 32, 999 + seq)
@@ -2181,25 +2281,31 @@ def recordflags16():
           now_is("resultSamples", "resultMs") == (1, 1000), props)
 
 
-recordflags17 = recordflags18 = recordflags16
+recordflags17 = recordflags18 = recordflags19 = recordflags16
 
 
 def recordinvalid18():
     # Both CRCs are valid. The first total exceeds count * peak. The second
-    # row is a gap carrying an object count instead of a missing value.
+    # row is a gap carrying a metric instead of a missing value.
+    magic = ("CP" + STORY[-2:]).encode()
+    width = RECORD_WIDTH[magic]
     for seq in (1, 2):
-        block = bytearray(32 + 121 * 96 * 4)
-        struct.pack_into("<4s5I2i", block, 0, b"CP18", seq, 60, 0, 1, 0, -1, -1)
+        block = bytearray(32 + 121 * width * 4)
+        struct.pack_into("<4s5I2i", block, 0, magic, seq, 60, 0, 1, 0, -1, -1)
         if seq == 1:
             struct.pack_into("<I", block, 32, 1000)
             struct.pack_into("<2i", block, 32 + 68 * 4, -1, -1)
-            struct.pack_into("<3i", block, 32 + 92 * 4, 2, 3, 1)
+            triple = 92 if magic == b"CP18" else 101
+            struct.pack_into("<3i", block, 32 + triple * 4, 2, 3, 1)
         else:
-            struct.pack_into("<96i", block, 32, 2501, *([-1] * 94), 0)
+            struct.pack_into(f"<{width}i", block, 32, 2501, *([-1] * (width - 2)), 0)
         put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check("invalid touch timings and populated gap metrics cannot be restored",
+    check("invalid timings and populated gap metrics cannot be restored",
           now_is("resultSamples", "resultPages") == (0, 0), props)
+
+
+recordinvalid19 = recordinvalid18
 
 
 def recorderror():

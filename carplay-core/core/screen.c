@@ -543,6 +543,7 @@ int screen_start_contact(u32 now, u32 down)
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
   int waited, touching, direct, cpu, wide;
+  u32 synced, to_sync;
   u32 path, stream, testable, route, number, received, decoded, valid, measurement, submitted;
   int native;
 } pending;
@@ -556,14 +557,33 @@ int screen_requested(int touching)
   /* Qt consumes the most recent published image at draw time. Don't wake it
    * repeatedly for the same outstanding draw. Retain the first WAIT stamp. */
   static u32 asked_at;
+  static int retried;
   u32 empty = 0, now = GetTickCount();
   /* Classify the original request in the same atomic word. WAIT is
    * bounded to 999 ms, so a 31-bit modular tick is sufficient. */
   u32 stamp = (now & 0x7fffffffu) | (touching ? 0x80000000u : 0);
-  if (!__atomic_compare_exchange_n(&requested, &empty, stamp ? stamp : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
-      && now - asked_at < 40) return 0;
+  if (__atomic_compare_exchange_n(&requested, &empty, stamp ? stamp : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    asked_at = now;
+    retried = 0;
+    return UPDATE_FIRST;
+  }
+  /* A newer picture arrived while Qt still owes us a draw. During touch,
+   * allow one reminder after about one source frame. Back off to the
+   * original interval on a stalled compositor. Never replace the stamp. */
+  if (now - asked_at < (touching && !retried ? 16u : 40u)) return UPDATE_HELD;
   asked_at = now;
-  return 1;
+  retried = 1;
+  return UPDATE_RETRY;
+}
+
+/* Both callbacks run directly on the scene graph thread. Require the same
+ * request at both edges. A later request cannot explain time already spent
+ * synchronizing. Missing signals leave the original WAIT series intact. */
+static u32 sync_request, sync_tick;
+void screen_sync(void)
+{
+  sync_request = __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+  if (sync_request) sync_tick = GetTickCount();
 }
 
 static u32 average(u32 total, u32 count) { return count ? (total + count / 2) / count : 0; }
@@ -701,6 +721,19 @@ void screen_swapped(void)
     times.touch_wait += pending.wait;
     if (pending.wait > times.touch_wait_max) times.touch_wait_max = pending.wait;
   }
+  if (pending.synced) {
+    u32 before = pending.to_sync, after = pending.wait - before;
+    ++times.sync_n;
+    times.sync_ms += before;
+    times.render_ms += after;
+    if (before > times.sync_max) times.sync_max = before;
+    if (after > times.render_max) times.render_max = after;
+    if (pending.touching) {
+      ++times.touch_sync_n;
+      times.touch_sync_ms += before;
+      times.touch_render_ms += after;
+    }
+  }
   times.submit += pending.submit;
   times.swap += now - pending.end;
   times.age += pending.age;
@@ -800,6 +833,7 @@ static void forget_gl(int owned)
 
 void screen_release(void)
 {
+  sync_request = 0;
   video_egl(0);
 #if S90_SHARED
   if (egl_close()) __atomic_store_n(&closing,0u,__ATOMIC_RELEASE);
@@ -857,7 +891,9 @@ void screen_draw(void)
   video_frame f;
   transfer cost = {0};
   int old_row = 0, old_rows = 0, old_pixels = 0;
-  u32 request = __atomic_exchange_n(&requested, 0, __ATOMIC_RELAXED);
+  u32 request = __atomic_exchange_n(&requested, 0, __ATOMIC_ACQUIRE);
+  u32 same_request = request && request == sync_request;
+  sync_request = 0;
   pending.ready = 0;
   void *ctx = current_context ? current_context() : 0;
   if (owner && owner != ctx) screen_release();
@@ -1062,6 +1098,8 @@ restore:
     pending.wait = (t - request) & 0x7fffffffu;
     pending.touching = (int)(request >> 31);
     pending.waited = request && pending.wait < 1000;
+    pending.to_sync = (sync_tick - request) & 0x7fffffffu;
+    pending.synced = same_request && pending.waited && pending.to_sync <= pending.wait;
     pending.upload = upload_ms;
     pending.submit = end - t - upload_ms;
   }

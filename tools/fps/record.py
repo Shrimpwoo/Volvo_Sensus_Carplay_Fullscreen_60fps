@@ -9,7 +9,7 @@ import struct
 import zlib
 
 from fps_schema import (BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
-                        FORMATS, REASONS, ROUNDS, STOPS, VERSIONS)
+                        FORMATS, REASONS, ROUNDS, STOPS, UPDATE_FIELDS, VERSIONS)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
@@ -19,7 +19,7 @@ MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + 4 +
                                       (len(fields) - 1) * (3 if "egl_shared" in fields else 4))
              for fmt, fields in FORMATS.items()}
 PREFIXES = tuple(fmt + ":" for fmt in VERSIONS)
-PAGE = re.compile(r"(" + "|".join(FORMATS) + r"):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
+PAGE = re.compile(r"(" + "|".join(FORMATS) + r"):([A-F0-9]{8}):([0-9]{2,3}):([0-9]{2,3}):([A-Z2-7]{2,592})")
 
 
 def require(condition, message="지원되지 않거나 손상된 측정 데이터입니다."):
@@ -31,6 +31,7 @@ def parse_page(text):
     m = PAGE.fullmatch(text.strip())
     require(m, "CarPlay Full의 " + ", ".join(FORMATS) + " QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
+    require(len(number) == len(total) == (3 if fmt == "CP19" else 2))
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
     try:
@@ -91,7 +92,7 @@ def validate_row(row, fmt):
         flags = EGL_FLAGS if fmt == "CP16" else CP17_FLAGS
         require(0 <= row["egl_pool"] < len(EGL_POOLS) and 0 <= row["egl_flags"] < 1 << len(flags))
         require(min(row["egl_pre_shared"], row["egl_pre_direct"]) >= 0)
-    if fmt == "CP18":
+    if "egl_cached" in row:
         require(all(row[key] >= 0 for key in BOTTLENECK_FIELDS) and row["egl_cached"] <= 32)
         for key in ("egl_create", "egl_destroy", "finish", "touch_queue", "touch_wait"):
             n, total = row[key + "_n"], row[key + "_ms"]
@@ -99,6 +100,17 @@ def validate_row(row, fmt):
             if key + "_max_ms" in row:
                 peak = row[key + "_max_ms"]
                 require(peak <= total <= n * peak)
+    if fmt == "CP19":
+        require(all(row[key] >= 0 for key in UPDATE_FIELDS))
+        require(row["touch_held"] <= row["update_held"])
+        require(row["touch_retry"] <= row["update_retry"] <= row["update_n"])
+        require(row["touch_sync_n"] <= row["sync_n"] <= row["swaps"])
+        for key in ("update", "sync", "render"):
+            n = row["update_n"] if key == "update" else row["sync_n"]
+            total, peak = row[key + "_ms"], row[key + "_max_ms"]
+            require(peak <= total <= n * peak)
+            if key != "update":
+                require(row["touch_" + key + "_ms"] <= min(total, row["touch_sync_n"] * peak))
     if row["trial_stop"] <= 0:
         require(row["trial_before"] != 1 and row["stop_ms"] == -1)
     if row["trial_stop"] not in (3, 5):
@@ -143,7 +155,7 @@ class Pages:
         before_start = None
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
-            for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2)):
+            for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2)):
                 if start == len(fields):
                     break
                 pos = read_group(data, pos, last, start, width)
@@ -188,7 +200,8 @@ def scan_image(image):
 def read_file(name):
     path = Path(name)
     if path.suffix.lower() == ".txt":
-        require(path.stat().st_size <= 65536, "텍스트 파일이 너무 큽니다.")
+        # CP19 can use 115 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        require(path.stat().st_size <= 72 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image
     if path.suffix.lower() in (".heic", ".heif"):

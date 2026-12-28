@@ -502,6 +502,15 @@ check("a failed page shows recovery guidance without the previous code",
       code.property("source").isEmpty() and "try again" in part("qrStatus").property("text"))
 tap("testBack"); tell(testError=0)
 check_qr("testQr", 1)
+tell(resultPages=115, qrReady=115)
+panel.setProperty("page", 115)
+wait(50)
+label = part("qrPage")
+check("CP19 high page numbers fit between the navigation buttons",
+      label.property("text") == "Page 115 of 115" and
+      label.x() > part("qrPrev").x() + part("qrPrev").width() and
+      label.x() + label.width() < part("qrNext").x() and
+      part("qrPrev").isEnabled() and not part("qrNext").isEnabled())
 tell(car=2)
 check("connection also closes QR and releases its source", not panel.isVisible() and code.property("source").isEmpty())
 tell(live=2, pictureWidth=748, pictureHeight=856); wait(600)

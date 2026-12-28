@@ -26,13 +26,26 @@ UPDATE_FIELDS = (
     "notify_merged update_held update_retry touch_held touch_retry update_n update_ms update_max_ms "
     "sync_n sync_ms sync_max_ms render_ms render_max_ms touch_sync_n touch_sync_ms touch_render_ms"
 ).split()
+PROFILE_FIELDS = (
+    "profile qt_flags move_n first_signal first_move first_timer retry_signal retry_move retry_timer "
+    "retry_early skip_newer skip_busy skip_layout skip_other hud_saved hud_writes "
+    "signal_wait_n signal_wait_ms move_wait_n move_wait_ms timer_wait_n timer_wait_ms sync_gt16 sync_gt40"
+).split()
+GAP_FIELDS = (
+    "gap_ms gap_flags gap_source gap_retries gap_input_max_ms gap_inputs gap_received_ms gap_decoded_ms "
+    "gap_buf_ms gap_request_ms gap_sync_ms gap_draw_ms gap_submit_ms gap_beat_ms gap_retry_ms gap_end_ms"
+).split()
+SOURCES = ("signal", "move", "timer")
+SOURCE_LABELS = ("영상 알림", "이동 이벤트", "타이머")
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
 CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
 CP17_FIELDS = CP14_FIELDS + EGL_FIELDS
 CP18_FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
-FIELDS = CP18_FIELDS + UPDATE_FIELDS
+CP19_FIELDS = CP18_FIELDS + UPDATE_FIELDS
+FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
-           "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": FIELDS}
+           "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
+           "CP20": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

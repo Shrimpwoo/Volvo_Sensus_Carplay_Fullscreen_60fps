@@ -5,7 +5,7 @@ BLOCKED_ROUTES = {"route_missing": 5, "route_bad_import": 11, "route_no_pool": 1
 SHARED_ROUTES = ("route_shared", "route_shared_call", "route_shared_popup")
 DIRECT_ROUTES = ("route_direct", "route_home", "route_exit", "route_direct_call", "route_direct_popup",
                  "route_export_sync", "route_partial_sync", "route_mixed", "route_bad_import", "route_no_pool",
-                 "route_finish60", "route_qttiming")
+                 "route_finish60", "route_qttiming", "route_ab0", "route_ab1", "route_ab2", "route_ab3")
 ROUTE_CASES = COMMON_ROUTES + (DIRECT_ROUTES if BUILD_DIRECT else SHARED_ROUTES)
 EGL_CASES += ROUTE_CASES
 WIDE += ROUTE_CASES
@@ -14,8 +14,8 @@ if BUILD_SHARED:
     STORIES.extend(ROUTE_CASES)
 
 
-def route_start(seconds):
-    arm(seconds)
+def route_start(seconds, setup=0):
+    arm(seconds, setup=setup)
     advance(1600)
     check("requested transfer active before manual measurement",
           Share.fresh and all(d == BUILD_DIRECT for _, d in Share.fresh), Share.fresh[-4:])
@@ -26,7 +26,7 @@ def route_start(seconds):
 
 def direct_rows(rows):
     valid = [r for r in rows if r[0] <= 2500]
-    check("CP19 confirms direct-only policy and zero worker copies in every interval",
+    check("CP20 confirms direct-only policy and zero worker copies in every interval",
           valid and all(r[77] & 4096 and r[31] == r[73] and r[17] == r[18] == r[72] == r[78] == 0
                         and r[37] == r[38] == r[52] == r[54] == 0 for r in valid),
           [(r[31], r[37:39], r[52:55], r[72:]) for r in valid[:3]])
@@ -38,13 +38,13 @@ def direct_rows(rows):
 
 def route_record():
     seconds = -60 if STORY == "route_direct" else 30 if STORY == "route_automatic" else 60
-    route_start(seconds)
+    route_start(seconds, setup=8)  # select the transfer HUD whose label is checked below
     if STORY == "route_gl_pause": Textures.rate = 28
     advance(2200)
     if abs(seconds) == 60:
         check_overlay("TIME over imported texture", 88, 0 if seconds < 0 else 288)
-    check("EGL badge tracks imported images regardless of display cadence",
-          props.get("otherFrames", 0) > 0 and "cost-cadence-or-delay" not in the_log(), props)
+    check("EGL badge tracks imported images when visible",
+          (seconds < 0 or props.get("otherFrames", 0) > 0) and "cost-cadence-or-delay" not in the_log(), props)
     if STORY == "route_automatic" and BUILD_DIRECT:
         # Force both destroy and create inside the capture, even if the first
         # import or final cleanup happened outside its measurement window.
@@ -64,11 +64,14 @@ def route_record():
         emit("frameSwapped()")
     advance(2300)
     check("unpaired Qt notifications and HUD do not increase fresh swaps",
-          len(Share.fresh) == first and props["videoFps"] == 0, props)
+          len(Share.fresh) == first and (seconds < 0 or props["videoFps"] == 0), props)
     Car.paused = False
     advance(1300)
     egl_disconnect()
     rows = record_rows(seconds)
+    if seconds < 0:
+        check("no hidden HUD writes, actual imports still counted",
+              all(r[127] == 0 for r in rows) and any(r[126] and r[73] for r in rows))
     if STORY == "route_input28":
         check("low input cannot turn into duplicate display frames",
               all(r[1] < 34 and r[6] < 34 for r in rows if r[0] >= 900), [r[:7] for r in rows])
@@ -78,21 +81,21 @@ def route_record():
     check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
           pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
                        for r in pure), pure[:1])
-    check("CP19 attributes each fresh swap exactly once, including idle windows",
+    check("CP20 attributes each fresh swap exactly once, including idle windows",
           any(r[31] == 0 for r in rows) and all(r[17]+r[18]+r[72]+r[73] == r[31] for r in rows))
-    check("CP19 records the presented EGL path separately from legacy GL",
+    check("CP20 records the presented EGL path separately from legacy GL",
           any(r[73 if BUILD_DIRECT else 72] > 0 for r in pure) and (BUILD_DIRECT or all(r[73] == 0 for r in rows)),
           [r[72:] for r in rows])
     if STORY == "route_nosyncsignal":
         check("missing beforeSynchronizing leaves fresh swaps and WAIT available without a synthetic split",
               "beforeSynchronizing()" not in links and any(r[30] and r[31] and r[101] for r in rows)
-              and all(not any(r[104:]) for r in rows), [(r[30:32], r[101:]) for r in rows])
+              and all(not any(r[104:112]) for r in rows), [(r[30:32], r[101:112]) for r in rows])
     else:
         check("direct Qt synchronization measures fresh swaps only",
               links["beforeSynchronizing()"][1:] == ("onSync()", 1) and any(r[104] for r in rows)
               and all(r[104] == r[30] for r in rows), [(r[30:32], r[104:]) for r in rows])
     check("no touch samples for Start or HUD repaints",
-          all(not any(r[88:95] + r[99:101] + r[109:]) for r in rows))
+          all(not any(r[88:95] + r[99:101] + r[109:112]) for r in rows))
     if abs(seconds) == 60:
         check("pre-Start EGL counts are snapshots and never added to current swaps",
               (rows[0][78] > 0) != BUILD_DIRECT and (rows[0][79] > 0) == BUILD_DIRECT
@@ -100,10 +103,10 @@ def route_record():
     if BUILD_DIRECT:
         direct_rows(rows)
         capability = {"route_nosync": 0, "route_partial_sync": 0xB00}.get(STORY, 0xF00)
-        check("a verified direct import and the actual fence capabilities reach CP19",
+        check("a verified direct import and the actual fence capabilities reach CP20",
               active and all(r[74] == 3 and r[77] & 0xF3F == capability | 0x3F for r in active), [r[72:] for r in rows])
         if STORY == "route_automatic":
-            check("CP19 records direct creation and destruction costs, excluding probe surfaces",
+            check("CP20 records direct creation and destruction costs, excluding probe surfaces",
                   sum(r[80] for r in rows) >= POOL_TARGET and sum(r[82] for r in rows) >= POOL_TARGET
                   and all(r[80] + r[84] == r[73] and r[81] == r[80] * Share.CREATE_MS
                           and r[83] == r[82] * Share.DESTROY_MS for r in rows),
@@ -118,7 +121,7 @@ def route_record():
             check("short inputs are skipped while the next valid input still gets through",
                   any(0 < r[73] < r[2] and r[20] > 0 for r in rows), [r[:32] for r in rows])
     if STORY in FINISH_ROUTES:
-        check("CP19 reports synchronous completion when fences are unavailable",
+        check("CP20 reports synchronous completion when fences are unavailable",
               active and all(r[74] == (3 if BUILD_DIRECT else 2) and r[75] == 5 and r[77] & 128 for r in active),
               [r[72:] for r in rows])
     elif BUILD_DIRECT:
@@ -138,7 +141,7 @@ def route_record():
         for i, (row, counts, lag) in enumerate(zip(rows, batches, delays), 1):
             j, a,b,c,d,e,n,match,invalid = map(int, counts)
             k, nd,md,xd,ng,mg,xg,nq,mq,xq = map(int, lag)
-            check("CP19 and log route totals agree", i == j == k and match == 1 and
+            check("CP20 and log route totals agree", i == j == k and match == 1 and
                   (a+b,c,d,e,n) == (row[18],row[17],row[72],row[73],row[31]))
             check("same valid samples at decoder output, submission, Qt swap",
                   nd == ng == nq == n-invalid and md <= mg <= mq and xd <= xg <= xq)
@@ -149,6 +152,68 @@ def route_record():
     else:
         check("optional lag logging disabled", "[s90-lag]" not in the_log())
     export_qr()
+
+
+def route_ab0():
+    """Hold the same start trigger, publication, callback and render schedule."""
+    profile = int(STORY[-1])
+    arm(60, setup=profile | 4)
+    start_manual(False)
+    Car.paused = True
+    advance(250)
+    PictureSignal.delay = 77
+    for timer in timers.values():
+        if timer[0] == 20: timer[1] = now + 500
+    press(3, 1)
+    before = PictureSignal.requests
+    Car.paused = False
+    for _ in range(50):
+        advance(1)
+        if PictureSignal.due is not None: break
+    Car.paused = True
+    PictureSignal.event(5)
+    PictureSignal.event(195)
+    advance(1)
+    check("only Move on can issue the pending frame ahead of its signal",
+          PictureSignal.requests == before + (not (profile & 1)))
+    advance(120)
+    check("both profiles consume the same publication exactly once", PictureSignal.requests == before + 1)
+    PictureSignal.delay = 0
+    # Put the synthetic input pause and the GUI stall in different samples.
+    Car.paused = False
+    advance(1250)
+    Car.paused = True
+    advance(30)
+    Textures.next_render = now + 500
+    Car.paused = False
+    before = PictureSignal.requests
+    for _ in range(50):
+        advance(1)
+        if PictureSignal.requests > before: break
+    advance(36)
+    check("only the 16 ms setting can issue an early retry",
+          PictureSignal.requests == before + 1 + (not (profile & 2)))
+    advance(100)
+    Textures.next_render = 0
+    advance(50)
+    press(3, 0)
+    advance(1600)
+    egl_disconnect()
+    rows = record_rows(60)
+    check("installed filter observes moves even when movement requests are disabled",
+          all(r[112] == profile and r[113] & 1 for r in rows) and sum(r[114] for r in rows) == 2)
+    check("first and completed movement requests agree",
+          sum(r[116] for r in rows) == sum(r[130] for r in rows) == int(not (profile & 1)))
+    check("retry, sync and heartbeat evidence survives the slow draw",
+          sum(r[121] for r in rows) == int(not (profile & 2)) and
+          any(r[135] and r[136] >= 130 and r[137] & 30 == 30 and r[139] and r[141] > 2 and
+              r[145] >= r[150] >= r[147] and r[145] > 100 for r in rows), [r[134:] for r in rows])
+    check("hidden HUD groups save writes while recording all rate fields",
+          sum(r[126] for r in rows) > 0 and sum(r[127] for r in rows) > 0 and any(r[1] and r[6] for r in rows))
+    export_qr()
+
+
+route_ab1 = route_ab2 = route_ab3 = route_ab0
 
 
 def route_qttiming():
@@ -282,7 +347,7 @@ def route_missing():
     else:
         check("legacy profile retains the reason with GL fallback",
               any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows))
-    check("CP19 never reports EGL use after rejection", not Share.fresh
+    check("CP20 never reports EGL use after rejection", not Share.fresh
           and all(r[72:74] == r[78:80] == (0, 0) and r[31] == r[17] + r[18] for r in rows),
           [r[72:] for r in rows])
     if BUILD_DIRECT:

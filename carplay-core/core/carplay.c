@@ -610,11 +610,24 @@ unsigned carplay_queue_stalls(void) { return __atomic_load_n(&queue_stalls, __AT
 static lock gap_lock;
 static int tracking;
 static struct { u32 previous; int have, longest, slow; } input_gaps;
+/* Independent of the 1 s counters. Rotated at accepted swap boundaries,
+ * including when the closing frame belongs to the next sample. */
+static u32 interval_inputs, interval_longest;
+
+void fps_inputs_since_swap(u32 *count, u32 *longest)
+{
+  lock_in(&gap_lock);
+  *count = interval_inputs;
+  *longest = interval_longest;
+  interval_inputs = interval_longest = 0;
+  lock_out(&gap_lock);
+}
 
 void fps_input_track(int enabled)
 {
   lock_in(&gap_lock);
   input_gaps.have = input_gaps.slow = 0;
+  interval_inputs = interval_longest = 0;
   input_gaps.longest = -1;
   __atomic_store_n(&tracking, enabled, __ATOMIC_RELEASE);
   lock_out(&gap_lock);
@@ -638,8 +651,10 @@ static void count_input(u32 now)
   if (track) lock_in(&gap_lock);
   __atomic_add_fetch(&inputs, 1u, __ATOMIC_RELAXED);
   if (!track) return;
+  ++interval_inputs;
   if (input_gaps.have) {
     u32 gap = now - input_gaps.previous;
+    if (gap > interval_longest) interval_longest = gap;
     if (gap > 100) ++input_gaps.slow;
     if ((int)gap > input_gaps.longest) input_gaps.longest = (int)gap;
   }

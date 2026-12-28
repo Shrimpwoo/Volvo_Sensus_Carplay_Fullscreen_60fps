@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.19",
-      "versionCode": 21,
-      "summary": "IHU 3.2. Touch-aware Qt updates, CP19 timing QR. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
+      "version": "0.1.20",
+      "versionCode": 22,
+      "summary": "IHU 3.2. Touch A/B tests, CP20 frame timing, lighter HUD. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.19.zip",
-      "size": 117315,
-      "sha256": "2efd8b10e92f369e10c93237480475e69ee74e0e015d10eb6488a04b3a30503f",
+      "url": "packages/0x000000DB-0.1.20.zip",
+      "size": 119280,
+      "sha256": "4ee996ed0af5452f0d2b20cbf33eb24d8b2a016daaeed2070835e6ebe9ad25a6",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.19",
+          "versionCode": 21,
+          "url": "packages/0x000000DB-0.1.19.zip",
+          "size": 117315,
+          "sha256": "2efd8b10e92f369e10c93237480475e69ee74e0e015d10eb6488a04b3a30503f",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.18",
           "versionCode": 20,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.8.zip",
           "size": 68549,
           "sha256": "d6df403627899e1cf1a03585aa9c5affff3b60a26a81bf5f6486adca600f2173",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.7",
-          "versionCode": 8,
-          "url": "packages/0x000000DB-0.1.7.zip",
-          "size": 67624,
-          "sha256": "84759ea58b706c33f8e75825a465e8dc335f9c635dcd745be71b63c665e3a5c2",
           "ihu": [
             "3.2"
           ]

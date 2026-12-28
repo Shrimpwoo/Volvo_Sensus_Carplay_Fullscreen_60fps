@@ -12,11 +12,11 @@ if BUILD_DIRECT and BUILD_REORDER:
 STORIES.extend(REORDER_CASES)
 STORIES.append("decoder_callbacks")
 if BUILD_DIRECT:
-    CLOSE_CASES = ("egl_direct_late_close", "egl_direct_idle_close")
-    STORIES.extend(CLOSE_CASES)
-    EGL_CASES += CLOSE_CASES
-    WIDE += CLOSE_CASES
-    NATIVE += CLOSE_CASES
+    LOAN_CASES = ("egl_direct_late_close", "egl_direct_idle_close", "decoder_skip_counts")
+    STORIES.extend(LOAN_CASES)
+    EGL_CASES += LOAN_CASES
+    WIDE += LOAN_CASES
+    NATIVE += LOAN_CASES
 order_calls = []
 
 
@@ -123,6 +123,49 @@ def decoder_callbacks():
     advance(1500)
     check("no leaked or double-returned buffers after duplicate callbacks",
           Decoder.freed == 1 and not any(Decoder.buffers.values()) and not Decoder.client)
+
+
+def decoder_skip_counts():
+    """Supersession, ineligible layout and GPU pressure in one ARM recording."""
+    global decode
+    original_decode, original_call = decode, Share.call
+    bad = 0
+
+    def outputs(d):
+        nonlocal bad
+        if phase == "pairs" and len(d.inputs) < 2:
+            return
+        first = len(pending)
+        original_decode(d)
+        if phase == "short" and d.made % 3 == 0:
+            for fn, (_, _, out) in pending[first:]:
+                if fn == u32(d.cb + 8):
+                    # Complete visible NV12, missing one byte of EGL row padding.
+                    w32(out + 0x10, PITCH * (864 + 428) - 1)
+                    bad += 1
+
+    def fences(name):
+        result = original_call(name)
+        if phase == "busy" and name == "eglCreateSyncKHR":
+            address, _ = Share.pending[result]
+            Share.pending[result] = (address, now + 150)
+        return result
+
+    arm(30)
+    decode, Share.call = outputs, staticmethod(fences)
+    for phase in ("pairs", "short", "busy", "normal"):
+        advance(2200)
+    egl_disconnect()
+    rows = [r for r in record_rows(30) if r[0] <= 2500]
+    counts = [r[122:126] for r in rows]
+    check("CP20 separates newer outputs, occupied leases and rejected layouts",
+          any(a and not b and not c for a, b, c, _ in counts)
+          and any(b and not a and not c for a, b, c, _ in counts)
+          and sum(c for _, _, c, _ in counts) == bad > 10
+          and not any(d for _, _, _, d in counts), (counts, bad))
+    check("CP20 interval SKIP counts reproduce the rounded rate and reset after pressure",
+          all(r[20] == (sum(r[122:126]) * 1000 + r[0] // 2) // r[0] for r in rows)
+          and not any(counts[-1]), [(r[0], r[20], r[122:126]) for r in rows])
 
 
 def egl_direct_late_close():

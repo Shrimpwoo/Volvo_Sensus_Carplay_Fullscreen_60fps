@@ -191,6 +191,8 @@ Item {
                 Key {
                     objectName: "timingToggle"
                     width: parent.width; height: box.keyHeight
+                    enabled: plane.testState !== 1 && plane.testState !== 2
+                    opacity: enabled ? 1 : 0.45
                     label: ["Show timings (ms)", "Show copy & upload", "Show load", "Show frame rates"][plane.diagnosticMode]
                     onTapped: plane.diagnosticMode = (plane.diagnosticMode + 1) % 4
                 }
@@ -218,6 +220,7 @@ Item {
             property bool open: false
             property int seconds: 60
             property bool hideCounter: false
+            property int profile: 0
             property int page: 0
             property bool cleared: false
             property bool armed: plane.testState === 1
@@ -281,10 +284,32 @@ Item {
                         }
                     }
                 }
+                Row {
+                    y: 233; spacing: 12
+                    Repeater {
+                        model: 2
+                        Rectangle {
+                            objectName: index === 0 ? "testMovement" : "testRetry"
+                            width: 332; height: 64; radius: 14
+                            color: toggle.pressed ? T.primaryDown : "#322959"
+                            opacity: tests.canArm ? 1 : 0.65
+                            Text {
+                                anchors.centerIn: parent; color: T.text; font.pixelSize: 27
+                                text: index === 0 ? (tests.profile & 1 ? "Move off" : "Move on")
+                                                  : (tests.profile & 2 ? "Retry 40 ms" : "Retry 16 ms")
+                            }
+                            MouseArea {
+                                id: toggle
+                                anchors.fill: parent; enabled: tests.canArm
+                                onClicked: tests.profile = tests.profile ^ (1 << index)
+                            }
+                        }
+                    }
+                }
                 Item {
                     id: hide
                     objectName: "testHide"
-                    y: 228; width: parent.width; height: 72
+                    y: 310; width: 206; height: 84
                     property bool checked: tests.armed ? plane.testHidden !== 0 : tests.hideCounter
                     Rectangle {
                         x: 4; anchors.verticalCenter: parent.verticalCenter; width: 36; height: 36; radius: 8
@@ -293,19 +318,22 @@ Item {
                         Rectangle { visible: hide.checked; x: 7; y: 19; width: 11; height: 4; rotation: 45; color: T.text }
                         Rectangle { visible: hide.checked; x: 12; y: 16; width: 18; height: 4; rotation: -45; color: T.text }
                     }
-                    Text { x: 57; anchors.verticalCenter: parent.verticalCenter; text: "Hide FPS counter during the test"; font.pixelSize: 27; color: T.text }
+                    Text { x: 54; anchors.verticalCenter: parent.verticalCenter; text: "Hide FPS"; font.pixelSize: 27; color: T.text }
                     MouseArea { anchors.fill: parent; enabled: tests.canArm; onClicked: tests.hideCounter = !tests.hideCounter }
                 }
                 Key {
                     objectName: "testArm"
-                    y: 305; width: parent.width; height: 84
+                    x: 222; y: 310; width: parent.width - x; height: 84
                     enabled: tests.armed || tests.canArm
                     opacity: enabled ? 1 : 0.45
                     label: tests.armed ? "Cancel test" : "Arm " + tests.seconds + " s test"
                     onTapped: {
                         if (!tests.visible) return
                         if (tests.armed) plane.command(4, 0)
-                        else if (tests.canArm) plane.command(4, tests.hideCounter ? -tests.seconds : tests.seconds)
+                        else if (tests.canArm) {
+                            plane.command(7, tests.profile + 4 * plane.diagnosticMode)
+                            plane.command(4, tests.hideCounter ? -tests.seconds : tests.seconds)
+                        }
                     }
                 }
 

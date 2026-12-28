@@ -69,8 +69,10 @@ void screen_end(void);                                /* GUI teardown, never ass
 int screen_cleanup_requested(void);
 int screen_direct_status(void);                       /* -1 waiting, 0 ready/other size, >0 stopped reason */
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
-enum { UPDATE_HELD, UPDATE_FIRST, UPDATE_RETRY };
-int screen_requested(int touching);                     /* GUI thread, preserves the first request time */
+enum { UPDATE_HELD, UPDATE_FIRST, UPDATE_RETRY, UPDATE_EARLY };
+enum { REQUEST_SIGNAL = 1, REQUEST_MOVE, REQUEST_TIMER };
+int screen_requested(int touching, unsigned source, int slow_retry);
+void screen_beat(unsigned tick);
 void screen_sync(void);                                 /* optional direct beforeSynchronizing callback */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
 typedef struct {
@@ -84,6 +86,8 @@ typedef struct {
   unsigned touch_waits, touch_wait, touch_wait_max;
   unsigned sync_n, sync_ms, sync_max, render_ms, render_max;
   unsigned touch_sync_n, touch_sync_ms, touch_render_ms;
+  unsigned by_source[3][2], sync_gt16, sync_gt40;
+  unsigned gap[16];                                    /* longest >100 ms interval in this window */
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
   int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;
@@ -97,6 +101,7 @@ unsigned carplay_queue_stalls(void);                   /* read passes stopped by
 unsigned video_decoded(void);                          /* nonempty decoder outputs, before dropping older frames */
 unsigned video_buffered(void);                         /* frames published for display, packed or direct */
 unsigned video_skipped(void);                          /* superseded before publication */
+void video_skip_counts(unsigned out[4]);               /* newer, busy, layout, other */
 unsigned video_replaced(void);                         /* published but not taken */
 unsigned screen_fresh_draws(void);                     /* new frames submitted to GL */
 unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */

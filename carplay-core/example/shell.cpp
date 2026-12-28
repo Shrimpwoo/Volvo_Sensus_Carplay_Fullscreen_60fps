@@ -160,15 +160,22 @@ public:
   bool eventFilter(QObject *watched, QEvent *e) override
   {
     if (eventType && pressed && !changing && allowed && shown && last.layoutState == 4 &&
-        watched == view->object() && seen != video_buffered()) {
+        watched == view->object() && (fps_status()->state == FPS_ACTIVE || seen != video_buffered())) {
       QEvent::Type type = eventType(e);
-      if (type == QEvent::MouseMove || type == QEvent::TouchUpdate) requestLatest(false);
+      if (type == QEvent::MouseMove || type == QEvent::TouchUpdate) {
+        ++moves;
+        if (!(activeProfile() & 1) && seen != video_buffered()) requestLatest(REQUEST_MOVE);
+      }
     }
     return false;
   }
 
   void watchMovement()
   {
+    /* Compare locally. Never store or export the underlying thread IDs. */
+    HANDLE ce = LoadLibraryW(L"coredll.dll");
+    if (ce) threadId = (ThreadId)GetProcAddressW(ce, L"GetCurrentThreadId");
+    if (threadId) guiId = threadId();
     /* Keep both Qt exports optional. Older builds never had to import
      * them to start, and the queued signal and timer work without them. */
     typedef void (*Install)(QObject *, QObject *);
@@ -177,13 +184,17 @@ public:
     Install install = (Install)GetProcAddressW(core, L"?installEventFilter@QObject@@QAAXPAV1@@Z");
     eventType = (EventType)GetProcAddressW(core, L"?type@QEvent@@QBA?AW4Type@1@XZ");
     if (install && eventType) install(view->object(), this);
+    else eventType = 0;
     LOG("[view] movement updates: %s", install && eventType ? "enabled" : "unavailable");
   }
 
   /* Signal, timer and movement share the GUI's generation gate. Only
    * onPicture consumes the notification, even when another path wins. */
-  void requestLatest(bool fromTimer)
+  unsigned activeProfile() const { return fps_status()->state == FPS_ACTIVE ? profile : 0; }
+
+  void requestLatest(unsigned source)
   {
+    bool fromTimer = source == REQUEST_TIMER;
     if (fromTimer && screen_cleanup_requested()) view->quickWindow()->update();
     if (!shown || !allowed) return;
     unsigned generation = video_buffered();
@@ -191,14 +202,16 @@ public:
       seen = generation;
       unsigned now = GetTickCount();
       bool touching = last.layoutState == 4 && touchWindow(now);
-      int action = screen_requested(touching);
+      int action = screen_requested(touching, source, activeProfile() & 2);
       if (action == UPDATE_HELD) {
         ++held;
         if (touching) ++touchHeld;
         return;
       }
-      if (action == UPDATE_RETRY) {
+      ++origins[(action == UPDATE_FIRST ? 0 : 3) + source - 1];
+      if (action != UPDATE_FIRST) {
         ++retries;
+        if (action == UPDATE_EARLY) ++early;
         if (touching) ++touchRetries;
       }
       ++pictureRequests;
@@ -226,7 +239,7 @@ public:
         }
       }
     }
-    requestLatest(false);
+    requestLatest(REQUEST_SIGNAL);
   }
 
   /* Only delivery of the actual signal may clear its pending timestamp. */
@@ -242,6 +255,13 @@ public:
   void onFrame() {
     screen_swapped();
     __atomic_add_fetch(&frames, 1u, __ATOMIC_RELAXED);
+  }
+  void onSync() {
+    screen_sync();
+    if (guiId) {
+      unsigned id = threadId();
+      if (id) __atomic_fetch_or(&syncThreads, id == guiId ? 2u : 4u, __ATOMIC_RELAXED);
+    }
   }
   unsigned frameCount() const { return __atomic_load_n(&frames, __ATOMIC_RELAXED); }
 
@@ -328,6 +348,12 @@ public:
         released = true;
         touchEnd = GetTickCount();
       }
+    }
+    else if (what == 7 && v >= 0 && v < 16 && open() && carplay_link == LINK_READY &&
+             carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
+      /* Set immediately before arming. Frozen across Start, reconnect and save. */
+      profile = (unsigned)v & 3u;
+      hudMode = v >> 2;
     }
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
       bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
@@ -448,6 +474,24 @@ private:
     if (value != saved && root()) { set(name, value); saved = value; }
   }
 
+  /* The previous sample and the published value can differ for many
+   * windows. Only count actual changes suppressed while hidden. */
+  struct HudValue { int sample = -2, visible = -2; };
+  void hudProperty(int group, const char *name, int value, HudValue &cache)
+  {
+    bool changed = cache.sample != value;
+    cache.sample = value;
+    if (fps_status()->state == FPS_ACTIVE &&
+        (fps_status()->hidden || (group >= 0 && group != hudMode))) {
+      if (changed) ++hudSaved;
+      return;
+    }
+    if (cache.visible != value) {
+      updateProperty(name, value, cache.visible);
+      ++hudWrites;
+    }
+  }
+
   static int meanMs(unsigned total, unsigned count)
   {
     return count ? (int)((total + count / 2) / count) : -1;
@@ -460,6 +504,7 @@ private:
     static const char *const names[6] = { "inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps" };
     const bool recording = window && fps_status()->state == FPS_ACTIVE;
     unsigned mergedCount = __atomic_exchange_n(&merged, 0u, __ATOMIC_RELAXED);
+    unsigned threads = __atomic_exchange_n(&syncThreads, 0u, __ATOMIC_RELAXED);
     int maxInput = -1, longInputs = 0;
     const unsigned inputs = recording ? fps_input_sample(&maxInput, &longInputs) : carplay_inputs();
     const unsigned totals[6] = { inputs, video_decoded(), video_buffered(), pictureRequests,
@@ -470,28 +515,31 @@ private:
     unsigned transfer[12] = {};
     if (!window || recording) video_transfer(transfer);
     sampleTime = now;
+    int rates[6];
     for (int i = 0; i < 6; ++i) {
       unsigned delta = totals[i] - sampleFrames[i];
       sampleFrames[i] = totals[i];
-      int rate = elapsed ? (int)((delta * 1000u + elapsed / 2) / elapsed) : -1;
-      updateProperty(names[i], rate, lastFps[i]);
+      rates[i] = elapsed ? (int)((delta * 1000u + elapsed / 2) / elapsed) : -1;
+      hudProperty(i == 5 ? -1 : 0, names[i], rates[i], lastFps[i]);
     }
-    updateProperty("queueBlocked", elapsed && stalls != sampleStalls, lastBlocked);
+    hudProperty(0, "queueBlocked", elapsed && stalls != sampleStalls, lastBlocked);
     static const char *const timingNames[5] = { "queueMs", "waitMs", "uploadMs", "submitMs", "swapMs" };
     const unsigned uploads = s.direct + s.copies;
     const int ms[5] = { meanMs(queueTotal, queueCount), meanMs(s.wait, s.waits),
                         meanMs(s.upload, uploads), meanMs(s.submit, s.swaps), meanMs(s.swap, s.swaps) };
     for (int i = 0; i < 5; ++i)
-      updateProperty(timingNames[i], elapsed ? ms[i] : -1, lastMs[i]);
+      hudProperty(1, timingNames[i], elapsed ? ms[i] : -1, lastMs[i]);
     static const char *const transferNames[5] = { "ageMs", "copyMs", "yMs", "uvMs", "pairCount" };
     const int path[5] = { meanMs(s.age, s.swaps), meanMs(s.copy, s.copies), meanMs(s.y, uploads),
                           meanMs(s.uv, uploads), uploads ? (int)s.pairs : -1 };
     for (int i = 0; i < 5; ++i)
-      updateProperty(transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
-    updateProperty("directFrames", elapsed ? (int)s.direct : 0, lastDirect);
-    updateProperty("otherFrames", elapsed ? (int)(s.shared + s.imported) : 0, lastOther);
-    updateProperty("transferReason", elapsed && s.swaps ? (int)s.path : 0, lastReason);
-    const unsigned skipped = video_skipped(), replaced = video_replaced();
+      hudProperty(2, transferNames[i], elapsed ? path[i] : -1, lastTransfer[i]);
+    hudProperty(2, "directFrames", elapsed ? (int)s.direct : 0, lastDirect);
+    hudProperty(2, "otherFrames", elapsed ? (int)(s.shared + s.imported) : 0, lastOther);
+    hudProperty(2, "transferReason", elapsed && s.swaps ? (int)s.path : 0, lastReason);
+    unsigned counts[4];
+    video_skip_counts(counts);
+    const unsigned skipped = counts[0] + counts[1] + counts[2] + counts[3], replaced = video_replaced();
     static const char *const loadNames[5] = { "skippedRate", "replacedRate", "beatMaxMs", "cpuMs", "wallMs" };
     const int load[5] = {
       elapsed ? (int)(((skipped - lastSkipped) * 1000u + elapsed / 2) / elapsed) : -1,
@@ -499,7 +547,7 @@ private:
       maxBeatGap ? (int)maxBeatGap : -1, meanMs(s.cpu_ms, s.cpu_samples), meanMs(s.cpu_wall, s.cpu_samples)
     };
     for (int i = 0; i < 5; ++i)
-      updateProperty(loadNames[i], elapsed ? load[i] : -1, lastLoad[i]);
+      hudProperty(3, loadNames[i], elapsed ? load[i] : -1, lastLoad[i]);
     lastSkipped = skipped;
     lastReplaced = replaced;
     if (recording) {
@@ -507,7 +555,7 @@ private:
        * Long UI pauses get a duration-only gap rather than zero FPS. */
       int values[FPS_FIELDS] = {
         (int)(window > 3600000 ? 3600000 : window),
-        lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5],
+        rates[0], rates[1], rates[2], rates[3], rates[4], rates[5],
         ms[0], ms[1], ms[2], ms[3], ms[4],
         path[0], path[1], path[2], path[3], path[4], (int)s.direct, (int)s.copies, (int)s.path,
         load[0], load[1], load[2], load[3], load[4], (int)s.cpu_samples,
@@ -550,6 +598,20 @@ private:
       values[106] = (int)s.sync_max;    values[107] = (int)s.render_ms;
       values[108] = (int)s.render_max;  values[109] = (int)s.touch_sync_n;
       values[110] = (int)s.touch_sync_ms; values[111] = (int)s.touch_render_ms;
+      /* CP20. Issued updates and completed waits have different boundaries. */
+      values[112] = (int)profile;
+      values[113] = (int)(threads | (eventType ? 1u : 0u));
+      values[114] = (int)moves;
+      for (int i = 0; i < 6; ++i) values[115 + i] = (int)origins[i];
+      values[121] = (int)early;
+      for (int i = 0; i < 4; ++i) values[122 + i] = (int)(counts[i] - skipBase[i]);
+      values[126] = (int)hudSaved; values[127] = (int)hudWrites;
+      for (int i = 0; i < 3; ++i) {
+        values[128 + 2*i] = (int)s.by_source[i][0];
+        values[129 + 2*i] = (int)s.by_source[i][1];
+      }
+      values[134] = (int)s.sync_gt16; values[135] = (int)s.sync_gt40;
+      for (int i = 0; i < 16; ++i) values[136 + i] = (int)s.gap[i];
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -560,7 +622,7 @@ private:
       LOGD("[transfer] age=%d copy=%d y=%d uv=%d pairs=%d direct=%u packed=%u",
            path[0], path[1], path[2], path[3], path[4], s.direct, s.copies);
       LOGD("[pipeline] span=%u in=%d dec=%d buf=%d ui=%d gl=%d fps=%d stalls=%u timer=%u",
-           elapsed, lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5], stalls - sampleStalls, rescued);
+           elapsed, rates[0], rates[1], rates[2], rates[3], rates[4], rates[5], stalls - sampleStalls, rescued);
       LOGD("[timing] queue=%d peak=%u beatmax=%u wait=%d upload=%d submit=%d swap=%d signals=%u waits=%u swaps=%u",
            ms[0], queueMax, maxBeatGap, ms[1], ms[2], ms[3], ms[4], queueCount, s.waits, s.swaps);
     }
@@ -569,6 +631,9 @@ private:
     queueCount = queueTotal = queueMax = rescued = maxBeatGap = 0;
     touchCount = touchSignals = touchQueue = touchMax = 0;
     held = retries = touchHeld = touchRetries = updates = updateMs = updateMax = 0;
+    for (int i = 0; i < 4; ++i) skipBase[i] = counts[i];
+    for (int i = 0; i < 6; ++i) origins[i] = 0;
+    moves = early = hudSaved = hudWrites = 0;
     lastBeat = now;
     sampleStalls = stalls;
   }
@@ -609,9 +674,10 @@ private:
       unsigned now = GetTickCount(), gap = now - lastBeat;
       if (gap > maxBeatGap) maxBeatGap = gap;
       lastBeat = now;
+      if (fps_status()->state == FPS_ACTIVE) screen_beat(now);
       if (manualTest(FPS_ACTIVE)) manualBeat(now);
     }
-    requestLatest(true);
+    requestLatest(REQUEST_TIMER);
     if (beats++ % (video_came ? 10u : 20u)) return;
     resumeAfterCamera();
     if (fps_poll()) publishTest();
@@ -654,17 +720,21 @@ private:
   unsigned touchEnd = 0, touchCount = 0, touchSignals = 0, touchQueue = 0, touchMax = 0;
   typedef QEvent::Type (*EventType)(const QEvent *);
   EventType eventType = 0;
+  typedef DWORD (*ThreadId)();
+  ThreadId threadId = 0;
+  unsigned guiId = 0, syncThreads = 0;
+  unsigned profile = 0, moves = 0, origins[6] = {}, early = 0, skipBase[4] = {};
+  int hudMode = 0;
+  unsigned hudSaved = 0, hudWrites = 0;
   unsigned merged = 0, held = 0, retries = 0, touchHeld = 0, touchRetries = 0;
   unsigned updates = 0, updateMs = 0, updateMax = 0;
   int timerSeconds = 0;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
   unsigned priorTransfer[4] = {};
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
-  int lastMs[5] = { -1, -1, -1, -1, -1 };
-  int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1, lastOther = -1;
+  HudValue lastMs[5], lastTransfer[5], lastDirect, lastOther;
   unsigned lastSkipped = 0, lastReplaced = 0;
-  int lastLoad[5] = { -2, -2, -2, -2, -2 }, lastReason = -1;
-  int lastFps[6] = { -1, -1, -1, -1, -1, -1 }, lastBlocked = -1;
+  HudValue lastLoad[5], lastReason, lastFps[6], lastBlocked;
   int lastCar = -99, lastSize = -99, lastLive = -99, lastRestore = -99;
   int lastDirectStatus = 0;
   int beat;                                            /* the timer of onBeat */
@@ -687,7 +757,7 @@ static void shell_static_metacall(QObject *o, QMetaObject::Call c, int id, void 
   else if (id == 6) screen_draw();                     /* on Qt's drawing thread: touches nothing of the object */
   else if (id == 7) s->onPicture();
   else if (id == 8) screen_release();
-  else if (id == 9) screen_sync();
+  else if (id == 9) s->onSync();
   else if (id == 0) QMetaObject::activate(o, &shell_meta, 0, 0);
 }
 

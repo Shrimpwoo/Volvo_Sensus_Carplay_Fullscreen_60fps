@@ -422,10 +422,20 @@ did("opening setup never starts recording")
 tap("testBack")
 check("back restores the existing controls", entry.isVisible() and restore.isVisible() and mode.isVisible())
 tap("fpsTest"); asked("a full screen needs no layout request", 0)
+tell(diagnosticMode=2)
+for key, expected in (("testMovement", 1), ("testRetry", 3), ("testMovement", 2), ("testRetry", 0)):
+    tap(key)
+    check("independent movement and retry controls", panel.property("profile") == expected)
+    tap("testArm"); did("lock profile and visible HUD before arming", (7, 8 + expected), (4, 60))
+    tell(testState=1, testDuration=60)
+    tap("testMovement"); tap("testRetry")
+    check("armed profile stays fixed", panel.property("profile") == expected)
+    tap("testArm"); did("only cancellation is accepted", (4, 0))
+    tell(testState=0)
 for seconds in (30, 60, 120):
     tap("testDuration%d" % seconds)
     check("selected duration %d s" % seconds, arm.property("label") == "Arm %d s test" % seconds)
-    tap("testArm"); did("arm for %d seconds with HUD visible" % seconds, (4, seconds))
+    tap("testArm"); did("arm for %d seconds with HUD visible" % seconds, (7, 8), (4, seconds))
     tell(testState=1, testDuration=seconds)
     check("manual Start hint applies only to the 60 s preset", ("tap Start" in part("testHint").property("text")) == (seconds == 60))
     check("the pending test can be cancelled", arm.property("label") == "Cancel test" and str(seconds) in part("testHint").property("text"))
@@ -437,9 +447,10 @@ tell(size=2, videoFps=-2); check("no arm without fresh swap support", not arm.is
 tell(videoFps=-1, testError=4); check("unsupported tests cannot be armed", not arm.isEnabled())
 tell(testError=0)
 tap("testHide"); check("the checkbox selects a counter-free test", hide.property("checked"))
-tap("testArm"); did("the hidden HUD is encoded by a negative duration", (4, -120))
+tap("testArm"); did("the hidden HUD is encoded by a negative duration", (7, 8), (4, -120))
 tell(testState=1, testDuration=120, testHidden=1); look("test armed")
 tap("testBack"); check("armed status survives closing setup", "120 s" in says())
+check("armed HUD selection stays aligned with the native profile", not mode.isEnabled())
 tap("fpsTest"); did("navigation never cancels an armed test")
 tell(car=2); check("connecting closes setup immediately", not panel.isVisible() and not entry.isVisible())
 wait(600); did("normal playback still starts on connection", (2, 1))
@@ -502,12 +513,12 @@ check("a failed page shows recovery guidance without the previous code",
       code.property("source").isEmpty() and "try again" in part("qrStatus").property("text"))
 tap("testBack"); tell(testError=0)
 check_qr("testQr", 1)
-tell(resultPages=115, qrReady=115)
-panel.setProperty("page", 115)
+tell(resultPages=156, qrReady=156)
+panel.setProperty("page", 156)
 wait(50)
 label = part("qrPage")
-check("CP19 high page numbers fit between the navigation buttons",
-      label.property("text") == "Page 115 of 115" and
+check("CP20 high page numbers fit between the navigation buttons",
+      label.property("text") == "Page 156 of 156" and
       label.x() > part("qrPrev").x() + part("qrPrev").width() and
       label.x() + label.width() < part("qrNext").x() and
       part("qrPrev").isEnabled() and not part("qrNext").isEnabled())

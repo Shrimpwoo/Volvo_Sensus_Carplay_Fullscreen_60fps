@@ -1,4 +1,4 @@
-"""Offline decoder for CarPlay Full 0.1.12 through 0.1.19 diagnostic QR pages."""
+"""Offline decoder for CarPlay Full 0.1.12 through 0.1.20 diagnostic QR pages."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ from fps_schema import VERSIONS
 from record import PREFIXES, Pages, export, read_file, scan_image
 
 APP = "Sensus FPS Analyzer"
-VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP19"]
+VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP20"]
 FORMATS_TEXT = "·".join(reversed(VERSIONS))
 FROZEN = getattr(sys, "frozen", False)
 DEFAULT_DIR = (Path(sys.executable).parent if FROZEN else Path.cwd()) / "measurements"
@@ -67,7 +67,8 @@ def gui(target):
         for i in range(count):
             progress.create_rectangle(i*width, 0, (i+1)*width-2, 7, outline="",
                                       fill="#63e4bf" if i+1 in pages.parts else "#314354")
-        details["text"] = ("모든 페이지를 읽었습니다. 갱신 요청과 터치 중 Qt 동기화 전후의 대기를 확인하세요." if ready and pages.fmt == "CP19" else
+        details["text"] = ("모든 페이지를 읽었습니다. 터치 시험 조건, 갱신 경로와 긴 공백을 확인하세요." if ready and pages.fmt == "CP20" else
+                           "모든 페이지를 읽었습니다. 갱신 요청과 터치 중 Qt 동기화 전후의 대기를 확인하세요." if ready and pages.fmt == "CP19" else
                            "모든 페이지를 읽었습니다. EGLImage 재사용, glFinish와 터치 중 Qt 대기를 확인하세요." if ready and pages.fmt == "CP18" else
                            "모든 페이지를 읽었습니다. 보고서에서 EGL_DIRECT 비율과 제로 카피 판정을 확인하세요." if ready and pages.fmt == "CP17" else
                            "모든 페이지를 읽었습니다. 보고서에서 EGL 사용 여부와 경로별 교환 장수를 확인하세요." if ready and pages.fmt == "CP16" else

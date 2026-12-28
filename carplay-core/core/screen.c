@@ -77,7 +77,7 @@ int screen_cleanup_requested(void)
   return 1;
 }
 volatile unsigned screen_drawn;
-static lock timing_lock;
+static lock timing_lock, request_lock;
 static screen_timing times;
 /* Protected by timing_lock. Do not sample renderer-owned pick on the GUI
  * thread. Freeze pre-Start counts once, even across decoder restarts. */
@@ -145,6 +145,7 @@ void screen_read_timing(screen_timing *out, int review_window)
 int screen_start(void)
 {
   lock_init(&timing_lock);
+  lock_init(&request_lock);
   HANDLE dll = LoadLibraryW(L"libGLESv2.dll");
   if (!dll) { LOGE("[screen] libGLESv2.dll cannot be loaded, error %u", GetLastError()); return 0; }
 #define X(ret, name, args) if (!(gl##name = GetProcAddressW(dll, L"gl" L## #name))) { LOGE("[screen] no gl%s", #name); return 0; }
@@ -523,7 +524,14 @@ static void tune_transfer(int direct, int wide, u32 copy, u32 ms, u32 tick)
 
 /* Draw and swap are direct callbacks from the same render loop. The
  * GUI reads atomic counters and a short locked snapshot of the times. */
-static u32 requested, fresh_swaps, fps_corner;
+static u32 fresh_swaps, fps_corner, heartbeat;
+void screen_beat(u32 tick) { __atomic_store_n(&heartbeat, tick, __ATOMIC_RELAXED); }
+/* A draw takes ownership of the entire request, including reminders.
+ * Keep this lock separate from GPU accounting. Never call Qt under it. */
+typedef struct {
+  u32 id, first, source, touching, reminders, last;
+} update_request;
+static update_request outstanding;
 unsigned screen_fresh_draws(void) { return __atomic_load_n(&screen_drawn, __ATOMIC_RELAXED); }
 unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMIC_RELAXED); }
 static u32 start_closed;
@@ -545,6 +553,8 @@ static struct {
   int waited, touching, direct, cpu, wide;
   u32 synced, to_sync;
   u32 path, stream, testable, route, number, received, decoded, valid, measurement, submitted;
+  u32 published, drawn;
+  update_request origin;
   int native;
 } pending;
 #include "screen_trial.h"
@@ -552,28 +562,26 @@ static struct {
   u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, uploads, submit, swap;
 } pace;
 
-int screen_requested(int touching)
+int screen_requested(int touching, u32 source, int slow_retry)
 {
-  /* Qt consumes the most recent published image at draw time. Don't wake it
-   * repeatedly for the same outstanding draw. Retain the first WAIT stamp. */
-  static u32 asked_at;
-  static int retried;
-  u32 empty = 0, now = GetTickCount();
-  /* Classify the original request in the same atomic word. WAIT is
-   * bounded to 999 ms, so a 31-bit modular tick is sufficient. */
-  u32 stamp = (now & 0x7fffffffu) | (touching ? 0x80000000u : 0);
-  if (__atomic_compare_exchange_n(&requested, &empty, stamp ? stamp : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-    asked_at = now;
-    retried = 0;
-    return UPDATE_FIRST;
+  static u32 serial;
+  int action = UPDATE_HELD;
+  lock_in(&request_lock);
+  u32 now = GetTickCount();
+  if (!outstanding.id) {
+    if (!++serial) ++serial;
+    outstanding = (update_request){serial, now, source, !!touching, 0, now};
+    action = UPDATE_FIRST;
+  } else {
+    u32 elapsed = now - outstanding.last;
+    if (elapsed >= 40 || (!slow_retry && touching && !outstanding.reminders && elapsed >= 16)) {
+      ++outstanding.reminders;
+      outstanding.last = now;
+      action = elapsed < 40 ? UPDATE_EARLY : UPDATE_RETRY;
+    }
   }
-  /* A newer picture arrived while Qt still owes us a draw. During touch,
-   * allow one reminder after about one source frame. Back off to the
-   * original interval on a stalled compositor. Never replace the stamp. */
-  if (now - asked_at < (touching && !retried ? 16u : 40u)) return UPDATE_HELD;
-  asked_at = now;
-  retried = 1;
-  return UPDATE_RETRY;
+  lock_out(&request_lock);
+  return action;
 }
 
 /* Both callbacks run directly on the scene graph thread. Require the same
@@ -582,7 +590,9 @@ int screen_requested(int touching)
 static u32 sync_request, sync_tick;
 void screen_sync(void)
 {
-  sync_request = __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+  lock_in(&request_lock);
+  sync_request = outstanding.id;
+  lock_out(&request_lock);
   if (sync_request) sync_tick = GetTickCount();
 }
 
@@ -616,14 +626,54 @@ void screen_egl_cost(int operation, u32 start, u32 elapsed)
 }
 #endif
 
+/* One bounded, same-swap snapshot per sample. Ages run backwards from
+ * the closing fresh swap, so 0 ms is meaningful even at tick rollover.
+ * The latest buffer may have been published AFTER the original request. */
+static void describe_gap(u32 now, u32 delta, u32 inputs, u32 longest)
+{
+  u32 *d = times.gap;
+  memset(d, 0, sizeof times.gap);
+  d[0] = delta;
+  d[4] = longest;
+  d[5] = inputs;
+  d[11] = now - pending.drawn;
+  d[12] = now - pending.submitted;
+  d[15] = now - began;
+  u32 received = now - pending.received, decoded = now - pending.decoded, buf = now - pending.published;
+  if (pending.valid && received <= d[15] && received >= decoded && decoded >= buf && buf >= d[11]) {
+    d[1] |= 1u;
+    d[6] = received; d[7] = decoded; d[8] = buf;
+  }
+  const update_request *r = &pending.origin;
+  u32 request = now - r->first, retry = now - r->last;
+  if (r->id && request <= d[15] && request >= retry && retry >= d[11]) {
+    d[1] |= 2u | (r->touching ? 8u : 0u);
+    d[2] = r->source;
+    d[3] = r->reminders;
+    d[9] = request;
+    if (r->reminders) d[14] = retry;
+    if (pending.synced) {
+      d[1] |= 4u;
+      d[10] = request - pending.to_sync;
+    }
+  }
+  u32 age = now - __atomic_load_n(&heartbeat, __ATOMIC_RELAXED);
+  if (age <= d[15]) { d[1] |= 16u; d[13] = age; }
+}
+
 static void fps_swap_tick(u32 now)
 {
   if (!gaps.enabled) return;
+  u32 inputs, longest;
+  fps_inputs_since_swap(&inputs, &longest);
   if (gaps.seen) {
     u32 delta = now - gaps.last;
     interval_seen = 1;
     if (delta > times.max_swap_ms) times.max_swap_ms = delta;
-    if (delta > 100) ++times.swap_long;
+    if (delta > 100) {
+      ++times.swap_long;
+      if (delta > times.gap[0]) describe_gap(now, delta, inputs, longest);
+    }
     ++gaps.bins[delta > 2500 ? 2501 : delta];
     ++gaps.count;
   }
@@ -649,7 +699,9 @@ void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
 #endif
   if (start) {
     began = GetTickCount();
-    __atomic_store_n(&requested,0u,__ATOMIC_RELEASE);
+    lock_in(&request_lock);
+    outstanding.id = 0;
+    lock_out(&request_lock);
     u32 stream = video_stream_id();
     pre_shared = stream_totals.stream == stream ? stream_totals.shared : 0;
     pre_imported = stream_totals.stream == stream ? stream_totals.imported : 0;
@@ -715,7 +767,14 @@ void screen_swapped(void)
               pending.decoded,pending.submitted,now);
 #endif
   fps_swap_tick(now);
-  if (pending.waited) { times.waits++; times.wait += pending.wait; }
+  if (pending.waited) {
+    times.waits++; times.wait += pending.wait;
+    u32 slot = pending.origin.source - 1;
+    if (slot < 3) {
+      ++times.by_source[slot][0];
+      times.by_source[slot][1] += pending.wait;
+    }
+  }
   if (pending.waited && pending.touching) {
     ++times.touch_waits;
     times.touch_wait += pending.wait;
@@ -724,6 +783,8 @@ void screen_swapped(void)
   if (pending.synced) {
     u32 before = pending.to_sync, after = pending.wait - before;
     ++times.sync_n;
+    if (before > 16) ++times.sync_gt16;
+    if (before > 40) ++times.sync_gt40;
     times.sync_ms += before;
     times.render_ms += after;
     if (before > times.sync_max) times.sync_max = before;
@@ -891,8 +952,11 @@ void screen_draw(void)
   video_frame f;
   transfer cost = {0};
   int old_row = 0, old_rows = 0, old_pixels = 0;
-  u32 request = __atomic_exchange_n(&requested, 0, __ATOMIC_ACQUIRE);
-  u32 same_request = request && request == sync_request;
+  lock_in(&request_lock);
+  update_request request = outstanding;
+  outstanding.id = 0;
+  lock_out(&request_lock);
+  u32 same_request = request.id && request.id == sync_request;
   sync_request = 0;
   pending.ready = 0;
   void *ctx = current_context ? current_context() : 0;
@@ -1035,9 +1099,7 @@ draw_quad:
                          hud == (HUD_TIMER | HUD_FPS) ? with_both : hud == HUD_FPS ? with_counter : corners;
     glVertexAttribPointer(0, 2, FLOAT, 0, 0, strip);
     glDrawArrays(TRIANGLE_STRIP, 0, (strip == with_both || strip == with_start) ? 12 : strip == corners ? 4 : 6);
-#if S90_TRACE
     if (fresh) pending.submitted = GetTickCount();
-#endif
 #if S90_SHARED
     if (route) {
       int submitted = egl_submit(fresh ? &f : 0);
@@ -1061,6 +1123,7 @@ draw_quad:
       pending.native = native;
       pending.number = f.number; pending.received = f.received;
       pending.decoded = f.decoded; pending.valid = f.valid;
+      pending.published = f.published;
       pending.testable = !cost.allocated && cw == FULL_W && ch == FULL_H;
 #if S90_SHARED
       if (egl_testing() || (!route && f.route >= EGL_SHARED)) pending.testable = 0;
@@ -1095,10 +1158,12 @@ restore:
   u32 end = GetTickCount();
   if (pending.ready) {
     pending.end = end;
-    pending.wait = (t - request) & 0x7fffffffu;
-    pending.touching = (int)(request >> 31);
-    pending.waited = request && pending.wait < 1000;
-    pending.to_sync = (sync_tick - request) & 0x7fffffffu;
+    pending.drawn = t;
+    pending.origin = request;
+    pending.wait = t - request.first;
+    pending.touching = (int)request.touching;
+    pending.waited = request.id && pending.wait < 1000;
+    pending.to_sync = sync_tick - request.first;
     pending.synced = same_request && pending.waited && pending.to_sync <= pending.wait;
     pending.upload = upload_ms;
     pending.submit = end - t - upload_ms;

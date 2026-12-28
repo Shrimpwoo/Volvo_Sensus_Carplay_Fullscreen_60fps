@@ -21,8 +21,9 @@ STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale",
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "touchfilter", "noeventtype", "nofilter", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14",
-                "recordrecover16", "recordrecover17", "recordrecover18", "recordrecover19", "recordflags16",
-                "recordflags17", "recordflags18", "recordflags19", "recordinvalid18", "recordinvalid19", "recorderror"))
+                "recordrecover16", "recordrecover17", "recordrecover18", "recordrecover19", "recordrecover20",
+                "recordflags16", "recordflags17", "recordflags18", "recordflags19", "recordflags20",
+                "recordinvalid18", "recordinvalid19", "recordinvalid20", "recordprofile20", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -650,6 +651,8 @@ def on_call(_uc, at, _size, _):
             Share.exports.add(symbol)
             if STORY == "route_partial_sync" and symbol == "eglClientWaitSyncKHR": r = 0
         if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
+    elif n == "GetCurrentThreadId":
+        r = 0x456 if current is gui else 0x567
     elif n == "GetCurrentThread":
         assert current is gui
         r = 1234
@@ -1699,7 +1702,7 @@ def widecadence():
     check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
     Car.unplug(); advance(1500)
     rows = record_rows(30)
-    check("CP19 distinguishes a cadence loss from a slow transfer",
+    check("CP20 distinguishes a cadence loss from a slow transfer",
           any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
               and row[68] > 0 and row[69:72] == (-1, 1, 0) for row in rows), rows[-1:])
 
@@ -1938,7 +1941,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 115, props)
+    check("a bounded nonempty result is available", 1 <= total <= 156, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -1952,12 +1955,14 @@ def export_qr():
           and open(real(HOME + "data\\fps-qr.png"), "rb").read() == open(os.path.join(out, "01.png"), "rb").read())
 
 
-def arm(seconds, expect_picture=True):
+def arm(seconds, expect_picture=True, setup=0):
     start(); place(4); advance(900)
     press(4, 17); check("ignore unsupported duration", props["testState"] == 0)
     press(4, -60); press(4, 0)
     check("cancel before connection", now_is("testState", "testHidden") == (0, 0))
+    press(7, setup)
     press(4, seconds)
+    press(7, setup ^ 3)  # already armed, cannot change the profile
     check("armed but idle", now_is("testState", "testDuration") == (1, abs(seconds)), props)
     if abs(seconds) == 60:
         press(6, 1)
@@ -1975,13 +1980,13 @@ def arm(seconds, expect_picture=True):
     check("connected commands do not affect capture", props["testState"] == 2)
 
 
-def record_rows(seconds):
+def record_rows(seconds, expected=b"CP20"):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
-    layout = struct.Struct("<112i")
+    layout = struct.Struct(f"<{RECORD_WIDTH[expected]}i")
     assert len(data) == 32 + 121 * layout.size + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<4s5I2i", data)
-    check("CP19 header, CRC and 112-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (b"CP19", 1, abs(seconds), int(seconds < 0))
+    check("record header, CRC and column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (expected, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and (intervals > 0 or (BUILD_DIRECT and STORY in BLOCKED_ROUTES))
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
     rows = list(layout.iter_unpack(data[32:32 + n * layout.size]))
@@ -1989,7 +1994,7 @@ def record_rows(seconds):
     check("each swap has one route, flags fit 13 bits and pre-Start counts stay fixed",
           all(min(row[72:]) >= 0 and row[77] <= 8191 and row[17] + row[18] + row[72] + row[73] == row[31]
               for row in valid) and len({row[78:80] for row in valid}) <= 1, valid[:2])
-    check("CP19 counts, totals, peaks and cached objects are consistent",
+    check("counts, totals, peaks and cached objects are consistent",
           all(max(r[80:]) <= 1000000 and r[95] <= 32 and (r[80] or not r[81]) and (r[82] or not r[83])
               and all(r[j+2] <= r[j+1] <= r[j] * r[j+2] for j in (85, 89, 92, 101, 104))
               and r[108] <= r[107] <= r[104] * r[108]
@@ -1999,7 +2004,29 @@ def record_rows(seconds):
               and r[109] <= r[92] and r[110] <= min(r[105], r[109] * r[106])
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
-    check("gaps only carry a duration", all(r[1:] == (-1,) * 111 for r in rows if r[0] > 2500))
+    check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
+    if magic == b"CP20":
+        check("raw skip reasons reproduce the rounded skip rate",
+              all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
+              [(r[0], r[20], r[122:126]) for r in valid[:2]])
+        check("one profile, all updates attributed and all wait sources bounded",
+              len({r[112] for r in valid}) <= 1 and
+              all(r[112] <= 3 and r[113] <= 7 and sum(r[115:121]) == r[101] and
+                  r[121] <= sum(r[118:121]) == r[98] and r[128]+r[130]+r[132] <= r[30] and
+                  all(r[j+1] <= 999*r[j] for j in (128, 130, 132)) and r[135] <= r[134] <= r[104]
+                  for r in valid), [r[96:136] for r in valid[:2]])
+        for r in valid:
+            if not r[44]:
+                check("no stale swap snapshot", not any(r[136:]), r)
+                continue
+            flags, draw = r[137], r[147]
+            check("the longest fresh-swap gap retains ordered timings",
+                  r[44] <= r[31] and r[136] == r[42] > 100 and flags <= 31 and r[138] <= 3 and draw >= r[148]
+                  and (r[142] >= r[143] >= r[144] >= draw if flags & 1 else not any(r[142:145]))
+                  and (r[145] >= draw if flags & 2 else not (r[145] or r[138] or r[139] or flags & 12))
+                  and (r[145] >= r[146] >= draw if flags & 4 else not r[146])
+                  and (r[145] >= r[150] >= draw if r[139] else not r[150])
+                  and (flags & 16 or not r[149]), r)
     return rows
 
 
@@ -2062,6 +2089,9 @@ def recordmanual():
     rows = record_rows(60)
     check("first sample excludes wait time and includes only post-click input",
           1000 <= rows[0][0] <= 1100 and 0 < rows[0][41] < 100, rows[0])
+    check("a paused source leaves one long input interval in the closing swap snapshot",
+          any(r[136] > 50000 and r[140] > 50000 and r[141] == 1 and 57000 <= r[151] < 59000
+              for r in rows), [r[136:] for r in rows if r[136]])
     check("only two post-Start taps are counted and touch sampling ends on release",
           sum(r[88] for r in rows) == 2 and any(r[89] and r[92] for r in rows)
           and rows[0][88:95] == rows[-1][88:95] == (0,) * 7, [r[88:95] for r in rows if any(r[88:95])])
@@ -2088,7 +2118,9 @@ def recordhidden():
     check("disconnecting after Start saves only the active interval",
           now_is("testState", "resultPartial", "testError") == (0, 1, 0)
           and 2000 <= props["resultMs"] <= 3200, props)
-    record_rows(-60)
+    rows = record_rows(-60)
+    check("hidden HUD skips writes while retaining fresh counts",
+          all(not r[127] for r in rows) and any(r[126] and r[31] for r in rows), [r[126:128] for r in rows])
 
 
 def recordnostart():
@@ -2133,6 +2165,11 @@ def recording():
                   and row[45:48] == (0, 0, 0) for row in samples), samples[1:3])
     check("a slow renderer produces long fresh-swap gaps without long input gaps",
           any(0 < row[41] < 100 < row[42] and row[43] == 0 < row[44] for row in samples), samples[:2])
+    check("the longest gap retains incoming pictures, original request and a later reminder",
+          any(r[44] > 1 and r[136] > 100 and 0 < r[140] < 100 and r[141] >= 2 and
+              r[137] & 2 and r[139] and r[145] >= r[150] + 40 for r in samples), samples[0][136:])
+    check("hidden measurements suppress HUD writes", all(not r[127] for r in samples)
+          and any(r[126] for r in samples), [r[126:128] for r in samples[:2]])
     check("multiple QR pages", props["resultPages"] >= 2, props)
     export_qr()
 
@@ -2188,7 +2225,7 @@ def recordrecover():
 recordrecover13 = recordrecover14 = recordrecover
 
 
-RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112}
+RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152}
 
 
 def recordrecover16():
@@ -2211,7 +2248,7 @@ def recordrecover16():
         else:
             row[51:55] = [0, 0, 0, 0]
             row[72:] = [0, 30 if not i else 46 * (i % 2), 3, 0, 1, 4096 | 3840 | 63, 0, 13]
-        if magic in (b"CP18", b"CP19"):
+        if magic in (b"CP18", b"CP19", b"CP20"):
             # The first mask sets all sixteen bits. Alternate busy and idle
             # windows while six imports remain cached in both.
             if not i:
@@ -2219,7 +2256,7 @@ def recordrecover16():
             else:
                 frames = row[73]
                 row.extend([0, 0, 0, 0, frames, frames, 2 * frames, 2 if frames else 0] + [0] * 7 + [6])
-        if magic == b"CP19":
+        if magic in (b"CP19", b"CP20"):
             # All 16 bits in the new mask, then alternating idle and busy windows.
             n = row[73]
             row[29:31] = [46 if not i else n, n]
@@ -2229,6 +2266,18 @@ def recordrecover16():
             else:
                 peak = int(n > 0)
                 row.extend([0, 0, 0, 0, 0, n, n, peak, n, 2*n, 2*peak, n, peak, 0, 0, 0])
+        if magic == b"CP20":
+            row[41:45] = [17, 33 if n else -1, 0, 0]
+            if not i:
+                row[8], row[42], row[44] = 4, 166, 1
+                row[93:95] = [53, 25]
+                row[105:107], row[110] = [87, 22], 43
+                row.extend([0, 3, 14, 24, 5, 1, 1, 1, 1, 1, 3, 2, 1, 1, 27, 6,
+                            24, 72, 5, 50, 1, 3, 1, 0])
+                # A new picture arrived after the request, before this swap.
+                row.extend([166, 31, 2, 1, 17, 10, 20, 14, 9, 29, 7, 4, 1, 12, 10, 870])
+            else:
+                row.extend([0, 3, 0, n] + [0] * 12 + [n, 3*n] + [0] * 22)
         row[31] = row[17] + row[18] + row[72] + row[73]
         row[6] = round(row[31] * 1000 / row[0])
         if mixed:
@@ -2237,7 +2286,7 @@ def recordrecover16():
     put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
     struct.pack_into("<I", block, 4, 5)
     struct.pack_into("<I", block, 28, 99)
-    field, bad = {b"CP18": (95, 33), b"CP19": (111, 1)}.get(magic, (79, 14))
+    field, bad = {b"CP18": (95, 33), b"CP19": (111, 1), b"CP20": (151, 1)}.get(magic, (79, 14))
     struct.pack_into("<I", block, 32 + 120 * layout.size + field * 4, bad)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
@@ -2247,7 +2296,8 @@ def recordrecover16():
     export_qr()
     expected = {b"CP16": "eb95c9e2c25b93bb52f9c8099cf9af8627869cc6f3bc869d8cb697ac83a7e443",
                 b"CP17": "b04e553abc4d0b7c47116b995167cd11e73069eccd662c7a8ec6c51e8089c325",
-                b"CP18": "223150d805799baf1adfb9505a9dfa56dde9874e602d0c674267af5cc1ad25b9"}
+                b"CP18": "223150d805799baf1adfb9505a9dfa56dde9874e602d0c674267af5cc1ad25b9",
+                b"CP19": "ccd9513b54c7273a0a4707248db08c2fc425058a61e2adb20be4d9e183beaa4c"}
     if magic in expected:
         digest = hashlib.sha256()
         for page in range(1, props["resultPages"] + 1):
@@ -2257,19 +2307,21 @@ def recordrecover16():
               digest.hexdigest() == expected[magic], digest.hexdigest())
 
 
-recordrecover17 = recordrecover18 = recordrecover19 = recordrecover16
+recordrecover17 = recordrecover18 = recordrecover19 = recordrecover20 = recordrecover16
 
 
 def recordflags16():
     magic = ("CP" + STORY[-2:]).encode()
     limit = 255 if magic == b"CP16" else 8191
     block = bytearray(32 + 121 * RECORD_WIDTH[magic] * 4)
-    if magic in (b"CP18", b"CP19"):
+    if magic in (b"CP18", b"CP19", b"CP20"):
         # A valid triple whose count times peak overflows a 32-bit int.
         struct.pack_into("<3i", block, 32 + 85 * 4, 1000000, 1000000, 1000000)
         struct.pack_into("<I", block, 32 + 95 * 4, 32)
-    if magic == b"CP19":
+    if magic in (b"CP19", b"CP20"):
         struct.pack_into("<3i", block, 32 + 101 * 4, 1000000, 1000000, 1000000)
+    if magic == b"CP20":
+        struct.pack_into("<4I", block, 32 + 112 * 4, 3, 7, 1000000, 1000000)
     for seq in (1, 2):
         struct.pack_into("<4s5I2i", block, 0, magic, seq, 60, 0, 1, 0, -1, -1)
         struct.pack_into("<I", block, 32, 999 + seq)
@@ -2281,7 +2333,7 @@ def recordflags16():
           now_is("resultSamples", "resultMs") == (1, 1000), props)
 
 
-recordflags17 = recordflags18 = recordflags19 = recordflags16
+recordflags17 = recordflags18 = recordflags19 = recordflags20 = recordflags16
 
 
 def recordinvalid18():
@@ -2305,7 +2357,29 @@ def recordinvalid18():
           now_is("resultSamples", "resultPages") == (0, 0), props)
 
 
-recordinvalid19 = recordinvalid18
+recordinvalid19 = recordinvalid20 = recordinvalid18
+
+
+def recordprofile20():
+    # The IDs, sizes and checksums are valid. A profile change between
+    # windows and an out-of-order swap snapshot both invalidate a slot.
+    layout = struct.Struct("<152i")
+    for seq in (1, 2):
+        block = bytearray(32 + 121 * layout.size)
+        struct.pack_into("<4s5I2i", block, 0, b"CP20", seq, 60, 0, 2, 1, 105, 105)
+        row = [0] * RECORD_WIDTH[b"CP20"]
+        row[0], row[6], row[31], row[73] = 1000, 1, 1, 1
+        row[68:70] = [-1, -1]
+        layout.pack_into(block, 32, *row)
+        row[42], row[44] = 105, 1
+        row[136:] = [105, 1, 0, 0, 30, 3, 12, 10, 8, 0, 0, 7, 2, 0, 0, 1850]
+        if seq == 1: row[112] = 1
+        else: row[143] = 13
+        layout.pack_into(block, 32 + layout.size, *row)
+        put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
+    start(); place(4); advance(1000)
+    check("inconsistent profiles and inverted gap times cannot be restored",
+          now_is("resultSamples", "resultPages") == (0, 0), props)
 
 
 def recorderror():

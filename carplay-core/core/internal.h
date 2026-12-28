@@ -42,8 +42,9 @@ typedef struct {
   int w, h, pitch, fresh, direct;
   u32 age, copy, path;
   u32 route, stream, number, received, decoded, valid;
-  u32 rows, token, extent, allocated, output_index;
+  u32 rows, token, extent, allocated, output_index, published;
 } video_frame;
+void fps_inputs_since_swap(u32 *count, u32 *longest);
 void video_egl(int mode);
 void video_gpu_hold(const video_frame *f);
 void video_gpu_done(u32 stream, u32 token);

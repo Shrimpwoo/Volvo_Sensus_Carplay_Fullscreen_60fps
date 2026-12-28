@@ -12,8 +12,12 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * current direct import count. CP19 appends merged notices, held and
  * retried updates (96..100), update call timings (101..103), request
  * to sync and sync to draw timings (104..108), and the corresponding
- * touch subset (109..111). Gaps store -1 for every metric. */
-enum { FPS_FIELDS = 112 };
+ * touch subset (109..111). CP20 adds the profile and request sources
+ * (112..121), skip causes and HUD writes (122..127), source wait times
+ * and sync thresholds (128..135), and a snapshot of the longest fresh
+ * swap interval over 100 ms in each window (136..151). Windows longer
+ * than 2500 ms store -1 for every metric. */
+enum { FPS_FIELDS = 152 };
 enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;

@@ -4,8 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
-                        ROUNDS, ROUTE_STOP, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
+                        CP19_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
+                        ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
 _DASH = "—"
 
@@ -227,6 +227,101 @@ def _update_summary(rows, low, high):
         '대기 시간에 더하지 마세요. 각 평균은 해당 구간의 시간 합계를 표본 수 합계로 나눈 값입니다.</p></section>')
 
 
+def _profile_summary(rows):
+    """Compare runs at a consistent workload, with the active condition visible."""
+    def total(key):
+        return sum(r[key] for r in rows)
+
+    profile = rows[0]["profile"]
+    movement = "Move off" if profile & 1 else "Move on"
+    retry = 40 if profile & 2 else 16
+    installed = sum(bool(r["qt_flags"] & 1) for r in rows)
+    threads = [label for bit, label in ((2, "GUI와 같은 스레드"), (4, "GUI와 다른 스레드"))
+               if any(r["qt_flags"] & bit for r in rows)]
+    if not installed:
+        status = '<p class="notice">이동 필터 설치가 확인되지 않아 이동 요청을 켜고 끈 효과를 비교할 수 없습니다.</p>'
+    elif installed != len(rows):
+        status = '<p class="notice">일부 구간에서만 이동 필터가 확인됐습니다. 시험 조건을 확인하세요.</p>'
+    elif profile & 1:
+        status = '<p class="foot">이동 이벤트를 관측하되 이 경로에서 갱신을 요청하지 않는 조건입니다.</p>'
+    else:
+        status = ""
+    route_rows = []
+    for key, label in zip(SOURCES, SOURCE_LABELS):
+        n = total(key + "_wait_n")
+        route_rows.append(
+            f'<tr><th scope="row">{label}</th><td>{total("first_" + key):,}회</td>'
+            f'<td>{total("retry_" + key):,}회</td><td>{n:,}장</td>'
+            f'<td>{_per_frame(total(key + "_wait_ms"), n)}</td></tr>')
+    # Require positive denominators for both classifications. Windows with sparse
+    # input, mixed touch or no observations still contribute to the full results.
+    touch = [r for r in rows if r["in"] >= 50 and r["touch_queue_n"] == r["signals"] > 0
+             and r["touch_wait_n"] == r["waits"] > 0]
+    duration = _duration(touch)
+    if duration:
+        fps = sum(r["swaps"] for r in touch) * 1000 / duration
+        gaps = sum(r["swap_long"] for r in touch)
+        comparison = (f'연속 터치 {_seconds(duration)} · 평균 입력 {_mean(touch, "in")}장/초 · '
+                      f'<b>{fps:.2f} FPS</b> · 100ms 초과 {gaps}회 (초당 {1000 * gaps / duration:.3f}회)')
+    else:
+        comparison = "입력량과 터치 조건을 모두 만족한 구간이 없습니다."
+    saved, writes = total("hud_saved"), total("hud_writes")
+    skips = sum(total("skip_" + key) for key in ("newer", "busy", "layout", "other"))
+    return (
+        '<section id="profile"><h2>터치 시험 조건과 갱신 경로</h2>'
+        f'<p><b>조건 {profile} · {movement} · Retry {retry} ms</b></p>'
+        f'<p>이동 필터 설치 {installed}/{len(rows)}구간 · 이동 이벤트 {total("move_n"):,}회 · '
+        f'동기화 콜백 {" 및 ".join(threads) or "미관측"}</p>{status}'
+        f'<div class="transfer"><p>{comparison}</p></div>'
+        '<p class="foot">IN 50 이상이며 Q와 WAIT가 각각 한 건 이상 있고 모두 터치로 분류된 구간만 모았습니다. '
+        '같은 장면과 길이로 시험하고, 이동 요청 또는 첫 재요청 기준 중 한 가지만 바꿔 세션을 비교하세요.</p>'
+        '<div class="scroll"><table aria-label="첫 요청 경로별 그리기 대기">'
+        '<thead><tr><th>요청 경로</th><th>첫 요청</th><th>재요청</th><th>WAIT 표본</th>'
+        '<th>평균 WAIT</th></tr></thead><tbody>' + "".join(route_rows) + '</tbody></table></div>'
+        f'<p class="foot">재요청 중 40ms 미만 {total("retry_early"):,}회 · 첫 요청부터 동기화까지 '
+        f'16ms 초과 {total("sync_gt16"):,}장 (그중 40ms 초과 {total("sync_gt40"):,}장) · '
+        f'동기화 표본 {total("sync_n"):,}장</p>'
+        '<p class="foot">경로별 WAIT는 첫 요청 경로를 확인한 새 영상의 그리기 시작 전 대기입니다. '
+        '재요청 경로가 바뀌어도 첫 경로에 포함합니다. 요청과 교환은 서로 다른 구간에서 발생할 수 있습니다.</p>'
+        f'<div class="transfer"><p><b>영상 전달 전 생략 {skips:,}장</b> · 최신 출력 우선 {total("skip_newer"):,}장 · '
+        f'버퍼 사용 중 {total("skip_busy"):,}장 · 배치 조건 {total("skip_layout"):,}장 · 기타 {total("skip_other"):,}장</p>'
+        f'<p><b>HUD 속성 쓰기</b> · 실행 {writes:,}회 · 생략 {saved:,}회 ({_percent(saved, saved + writes)})</p></div>'
+        '<p class="foot">생략 장수는 유효 구간에서 센 실제 횟수입니다. HUD의 SKIP은 초당 환산값입니다. '
+        '속성 쓰기 생략 횟수만으로 절감된 시간이나 FPS 증가량을 알 수 없습니다.</p></section>')
+
+
+def _gap_summary(data):
+    """Show a single coherent incident per window, never unrelated stage maxima."""
+    events = [(i, r) for i, r in enumerate(data) if r["gap_ms"] > 0]
+    total = sum(r["swap_long"] for _, r in events)
+    title = f'<section id="gaps"><h2>100ms 초과 교환 공백 · {total:,}회</h2>'
+    if not events:
+        return title + '<p>유효 구간에 100ms를 초과한 새 영상 교환 간격이 없습니다.</p></section>'
+    body = []
+    for i, r in events:
+        flags = r["gap_flags"]
+        source = ("미확인", *SOURCE_LABELS)[r["gap_source"]] if flags & 2 else _DASH
+        if flags & 8:
+            source += " · 터치"
+        pre = _unit(r["gap_request_ms"] - r["gap_sync_ms"], "ms") if flags & 4 else _DASH
+        post = _unit(r["gap_sync_ms"] - r["gap_draw_ms"], "ms") if flags & 4 else _DASH
+        beat = _unit(r["gap_beat_ms"], "ms") if flags & 16 else _DASH
+        body.append(
+            f'<tr><th scope="row"><button type="button" class="jump" data-gap-at="{i}" '
+            f'aria-label="{_seconds(r["gap_end_ms"])} 구간 보기">{_seconds(r["gap_end_ms"])}</button></th>'
+            f'<td>{r["gap_ms"]}ms</td><td>{r["gap_inputs"]}장</td><td>{r["gap_input_max_ms"]}ms</td>'
+            f'<td>{source}</td><td>{pre} / {post}</td><td>{beat}</td></tr>')
+    return (
+        title + f'<p>구간별 가장 긴 공백 {len(events)}건의 상세 기록 · 나머지 {total - len(events)}건은 횟수만 기록</p>'
+        '<div class="scroll"><table aria-label="긴 교환 공백별 기록"><thead><tr><th>종료 시각</th><th>공백</th>'
+        '<th>입력</th><th>입력 최장</th><th>첫 요청</th><th>동기화 전 / 후</th><th>직전 GUI 틱 경과</th>'
+        '</tr></thead><tbody>' + "".join(body) + '</tbody></table></div>'
+        '<p class="foot">입력은 직전 새 영상 교환 이후 들어온 장수이며 입력 최장은 그사이 끝난 입력 간격의 최댓값입니다. '
+        '완료된 간격이 없어도 0ms가 될 수 있습니다. 동기화 전후 대기는 공백을 끝낸 영상의 요청과 그리기 시각을 사용합니다. '
+        '공백 시작 전의 입력이나 요청이 포함될 수 있습니다. 이 값만으로 원인을 확정할 수 없습니다.</p>'
+        '<p class="foot interactive">종료 시각을 누르면 해당 구간의 처리 단계별 시각을 볼 수 있습니다.</p></section>')
+
+
 def _bottleneck_summary(rows, low, high):
     """CP18 times are per-window sums. Repaints and Qt samples have independent counts."""
     def total(key):
@@ -344,13 +439,14 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp19 = meta.get("version") == VERSIONS["CP19"]
+    cp20 = meta.get("version") == VERSIONS["CP20"]
+    cp19 = cp20 or meta.get("version") == VERSIONS["CP19"]
     cp18 = cp19 or meta.get("version") == VERSIONS["CP18"]
     direct_mode = cp18 or meta.get("version") == VERSIONS["CP17"]
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
+    fields = ["end_ms", *(FIELDS if cp20 else CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
@@ -382,7 +478,7 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
+        version="CP20 · 0.1.20" if cp20 else "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
@@ -399,6 +495,8 @@ def render(meta, rows):
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
         egl_summary=_egl_summary(valid, direct_mode, gap_ms or meta.get("partial")) if egl else "",
+        profile_summary=_profile_summary(valid) + _gap_summary(data) if cp20 and valid else "",
+        profile_charts=_PROFILE_CHARTS if cp20 else "", profile_details=_PROFILE_DETAILS if cp20 else "",
         update_summary=_update_summary(valid, low, high) if cp19 and valid else "",
         update_charts=_UPDATE_CHARTS if cp19 else "", update_details=_UPDATE_DETAILS if cp19 else "",
         bottleneck_summary=_bottleneck_summary(valid, low, high) if cp18 and valid else "",
@@ -416,7 +514,7 @@ def render(meta, rows):
     )
 
 
-# Inject only for CP19 so old sessions retain byte-identical standalone reports.
+# Inject only for supporting versions so old sessions retain byte-identical standalone reports.
 _UPDATE_CHARTS = """
   for(const r of rows){
     // Both sides of beforeSynchronizing use the same paired frame sample.
@@ -448,6 +546,47 @@ _UPDATE_DETAILS = """
         timing("동기화 → 그리기","render"),timing("터치 중 첫 요청 → 동기화","touch_sync"),
         timing("터치 중 동기화 → 그리기","touch_render")
       );
+"""
+
+
+_PROFILE_CHARTS = """
+  if(rows.some(r=>r.move_n>0))
+    chart("이동 이벤트와 갱신 · 구간별 횟수","move_n","first_move",10,"이동 이벤트","이동으로 첫 요청").classList.add("interactive");
+  if(rows.some(r=>r.sync_gt16>0))
+    chart("동기화 시작 지연 · 구간별 장수","sync_gt16","sync_gt40",10,"16ms 초과","40ms 초과").classList.add("interactive");
+  if(rows.some(r=>r.skip_newer>0||r.skip_busy>0))
+    chart("영상 전달 전 생략 · 구간별 장수","skip_newer","skip_busy",10,"최신 출력 우선","버퍼 사용 중").classList.add("interactive");
+  for(const button of document.querySelectorAll("[data-gap-at]")) button.onclick=()=>{
+    select(+button.dataset.gapAt);
+    scrub.focus({preventScroll:true});
+    byId("sample").scrollIntoView({block:"start"});
+  };
+"""
+
+_PROFILE_DETAILS = """
+      info.unshift(
+        ["이동 필터",r.qt_flags&1?"설치 확인":"설치 미확인","이벤트 "+count(r.move_n)],
+        ["영상 알림","첫 요청 "+count(r.first_signal),"재요청 "+count(r.retry_signal)],
+        ["이동 이벤트","첫 요청 "+count(r.first_move),"재요청 "+count(r.retry_move)],
+        ["타이머","첫 요청 "+count(r.first_timer),"재요청 "+count(r.retry_timer)],
+        timing("영상 알림 WAIT","signal_wait"),timing("이동 이벤트 WAIT","move_wait"),timing("타이머 WAIT","timer_wait"),
+        ["동기화 시작 지연","16ms 초과 "+unit(r.sync_gt16,"장"),"그중 40ms 초과 "+unit(r.sync_gt40,"장")],
+        ["전달 전 생략 · 장","최신 출력 우선 "+r.skip_newer+" · 버퍼 사용 중 "+r.skip_busy,
+          "배치 "+r.skip_layout+" · 기타 "+r.skip_other],
+        ["HUD 속성 쓰기","실행 "+count(r.hud_writes),"생략 "+count(r.hud_saved)]
+      );
+      if(r.gap_ms>0){
+        const f=r.gap_flags,age=(key,ok=true)=>ok?ms(r["gap_"+key+"_ms"]):"—";
+        const source=["미확인","영상 알림","이동 이벤트","타이머"][r.gap_source];
+        info.unshift(
+          ["최장 공백 · "+ms(r.gap_ms),sec(r.gap_end_ms)+"에 종료","아래 시각은 종료 전 경과 시간"],
+          ["입력 "+unit(r.gap_inputs,"장"),"입력 최장 간격 "+ms(r.gap_input_max_ms),"직전 GUI 틱 "+age("beat",f&16)],
+          ["교환된 영상","수신 "+age("received",f&1)+" · 디코드 "+age("decoded",f&1),"버퍼 공개 "+age("buf",f&1)],
+          ["첫 요청"+(f&8?" · 터치":""),source+" "+age("request",f&2),"동기화 "+age("sync",f&4)],
+          ["재요청",count(r.gap_retries),"마지막 "+age("retry",r.gap_retries)],
+          ["그리기와 제출","그리기 "+age("draw"),"제출 "+age("submit")]
+        );
+      }
 """
 
 
@@ -577,7 +716,7 @@ footer{text-align:center;margin:12px}
  $route_summary
  $copy_summary
 </section>
-$update_summary$bottleneck_summary
+$profile_summary$update_summary$bottleneck_summary
 <section id="series" $hidden>
  <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
  <div class="row"><h2>시간에 따른 변화</h2><span class="muted interactive">그래프를 누르거나 아래 슬라이더를 움직이세요.</span></div>
@@ -717,7 +856,7 @@ if (rows.length) {
     if(rows.some(r=>r.touch_queue_n>0||r.touch_wait_n>0))
       chart("터치 중 Qt 대기 · 최대 ms","queuePeak","waitPeak",10,"Q","WAIT").classList.add("interactive");
   }
-${update_charts}  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
+${update_charts}${profile_charts}  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
     const box=chart("최대 간격 · ms","max_swap_ms","max_in_ms",100,"새 영상 교환","입력");
     box.classList.add("interactive");
     const note=document.createElement("small");
@@ -762,7 +901,7 @@ ${update_charts}  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_
         timing("glFinish","finish"),["CarPlay 터치 시작",count(r.touch_n),"측정 시작 버튼 제외"],
         timing("터치 중 Qt Q","touch_queue"),timing("터치 중 Qt WAIT","touch_wait")
       );
-${update_details}    }
+${update_details}${profile_details}    }
     if(trials){
       const request=r.requested_buffers===0?"없음":unit(r.requested_buffers,"개");
       const avg=r.all_copies>0 && r.all_copy_ms>=0?(r.all_copy_ms/r.all_copies).toFixed(1)+"ms":"—";

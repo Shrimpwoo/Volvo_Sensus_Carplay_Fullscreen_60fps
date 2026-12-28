@@ -50,10 +50,21 @@ static u32 slot_in, slot_out, slots_full;
 static u8 *picture[4];
 static u32 picture_room;
 static int newest = -1, showing = -1, is_fresh, picture_mode;
-static u32 published_at, taken_at, last_gap, next_gap, copy_lead;
+static u32 taken_at, last_gap, next_gap, copy_lead;
 static u32 skipped_total, replaced_total;
 unsigned video_skipped(void) { return __atomic_load_n(&skipped_total, __ATOMIC_RELAXED); }
 unsigned video_replaced(void) { return __atomic_load_n(&replaced_total, __ATOMIC_RELAXED); }
+/* CP20 order. The picture worker holds lk while counting each skip once.
+ * These lifetime totals survive stream changes and stats log resets. */
+enum { SKIP_NEWER, SKIP_BUSY, SKIP_LAYOUT, SKIP_STATE, OFFER_OK };
+static u32 skipped_by_reason[4];
+void video_skip_counts(unsigned out[4])
+{
+  if (!work) { memset(out, 0, sizeof skipped_by_reason); return; }
+  lock_in(&lk);
+  memcpy(out, skipped_by_reason, sizeof skipped_by_reason);
+  lock_out(&lk);
+}
 static int deferred;
 /* At most one borrowed OMX output. The picture thread alone calls FillThisBuffer.
  * lk protects transitions, upload_guard protects the client's GL read from shut(). */
@@ -872,9 +883,10 @@ static void recycle(omx_buffer *b)
   if (e) LOGE("[video] giving an output buffer back: %x", e);
 }
 
-static void skipped_picture(void)
+static void skipped_picture(unsigned reason)
 {
   stats.skipped++;
+  ++skipped_by_reason[reason];
   __atomic_add_fetch(&skipped_total, 1u, __ATOMIC_RELAXED);
 }
 
@@ -911,7 +923,7 @@ static void publish(omx_buffer *loan, const video_frame *f, int index)
   offered_at = f->decoded;
   newest = index;
   is_fresh = 1;
-  published_at = GetTickCount();
+  latest.published = GetTickCount();
   __atomic_add_fetch(&buffered, 1u, __ATOMIC_RELEASE);
   lock_out(&lk);
   recycle(stale);
@@ -941,20 +953,26 @@ static int reserve_pictures(void)
 #if S90_SHARED
 /* Only an OMX allocation can be offered to EGL; never a cropped pointer
  * or a packed slot whose row padding and chroma origin were discarded.
- * Each loan has a distinct identity even when OMX reuses its address. */
+ * Each loan has a distinct identity even when OMX reuses its address.
+ * Capture the reason at the decision, before the renderer can release a
+ * loan. A successful packed fallback is not a skip. */
 static u32 lease;
 static int offer_image(omx_buffer *b, video_frame *f)
 {
   const u32 *p = port[1];
   u32 pitch = (u32)f->pitch;
-  if (!full_picture() || !f->stream || !b->room || b->room > p[6] || p[20] != NV12 ||
+  if (!f->stream) return SKIP_STATE;
+  if (!full_picture() || !b->room || b->room > p[6] || p[20] != NV12 ||
       p[12] != (u32)now.w || p[13] != (u32)now.h || p[14] != pitch || p[15] != f->rows ||
       pitch < FULL_W || pitch > MAX_PITCH || pitch % 4 ||
       f->rows < FULL_H || f->rows > 1024 || f->rows % 2 || (u32)f->y % 16 ||
-      f->extent < pitch * (f->rows + FULL_H / 2)) return 0;
+      f->extent < pitch * (f->rows + FULL_H / 2)) return SKIP_LAYOUT;
   lock_in(&lk);
-  if ((!S90_DIRECT && !egl_mode) || reading || finished || f->stream != live_stream || gpu_count == LEND_SLOTS) {
-    lock_out(&lk); return 0;
+  if ((!S90_DIRECT && !egl_mode) || f->stream != live_stream) {
+    lock_out(&lk); return SKIP_STATE;
+  }
+  if (reading || finished || gpu_count == LEND_SLOTS) {
+    lock_out(&lk); return SKIP_BUSY;
   }
 #if S90_DIRECT
   /* Full allocation backs the pixmap. Only visible UV rows must be
@@ -962,7 +980,7 @@ static int offer_image(omx_buffer *b, video_frame *f)
   f->output_index = buffer_index(out_all,b);
   if (!lendable || pitch != 768 || f->allocated < pitch * f->rows * 3 / 2 ||
       f->output_index >= p[4] || b->data != out_data[f->output_index]) {
-    lock_out(&lk); return 0;
+    lock_out(&lk); return SKIP_LAYOUT;
   }
   f->route = EGL_DIRECT;
 #else
@@ -971,16 +989,16 @@ static int offer_image(omx_buffer *b, video_frame *f)
   if (++lease == 0) ++lease;
   f->token = lease;
   publish(b, f, -1);
-  return 1;
+  return OFFER_OK;
 }
 
 #if S90_DIRECT
 /* Wake the renderer for fence polling and diagnostics without exposing a
  * pointer or retaining a buffer. Do not displace an existing valid loan. */
-static int skip_direct(const receipt *stamp)
+static int skip_direct(const receipt *stamp, unsigned reason)
 {
   lock_in(&lk);
-  skipped_picture();
+  skipped_picture(reason);
   if (offered || reading || finished) {
     lock_out(&lk);
     ++video_pictures;
@@ -1001,7 +1019,7 @@ static int skip_direct(const receipt *stamp)
 static int pack_if_hidden(u32 *wait)
 {
   if (!offered || latest.route < EGL_SHARED || newer_output(out_got)) return 0;
-  u32 age = GetTickCount() - published_at;
+  u32 age = GetTickCount() - latest.published;
   if (egl_mode && age < 80) { *wait = 80 - age; return 0; }
   omx_buffer *b = offered;
   video_frame f = latest;
@@ -1038,7 +1056,7 @@ static int keep(omx_buffer *b, const receipt *stamp)
   if (!complete(b) || w > FULL_W || h > FULL_H) {
     LOGE("[video] short NV12 buffer: %u bytes, row %u, rows %u", b->room, row, rows);
 #if S90_DIRECT
-    if (w == FULL_W && h == FULL_H) return skip_direct(stamp);
+    if (w == FULL_W && h == FULL_H) return skip_direct(stamp, SKIP_LAYOUT);
 #endif
     return 0;
   }
@@ -1053,13 +1071,14 @@ static int keep(omx_buffer *b, const receipt *stamp)
   /* From the very first full-size output, including after a reconnect,
    * never reserve or fill a packed slot, even while EGL is warming up. */
   if (w == FULL_W && h == FULL_H) {
-    if (offer_image(b, &f)) return 1;
-    return skip_direct(stamp);
+    int offer = offer_image(b, &f);
+    if (offer == OFFER_OK) return 1;
+    return skip_direct(stamp, offer);
   }
 #endif
   if (!reserve_pictures()) return 0;
 #if S90_SHARED && !S90_DIRECT
-  if (offer_image(b, &f)) return 1;
+  if (offer_image(b, &f) == OFFER_OK) return 1;
 #endif
   u32 mode = __atomic_load_n(&direct_mode, __ATOMIC_ACQUIRE);
   /* The ordinary packed path reads only the visible bytes. Both wide paths
@@ -1160,7 +1179,7 @@ static omx_buffer *next_output(u32 *wait, int *newer, receipt *stamp)
     if (!(S90_DIRECT && full_picture()) && !*newer && !offered && !reading && !finished &&
         next_gap >= 32 && out_put - out_got == 1 &&
         port[1][4] >= 3 && port[1][5] && port[1][4] > port[1][5]) {
-      u32 t = GetTickCount(), age = t - published_at, since = t - taken_at;
+      u32 t = GetTickCount(), age = t - latest.published, since = t - taken_at;
       u32 cutoff = next_gap - copy_lead - 5;  /* lead <= 24, plus scheduling margin */
       u32 start = __atomic_load_n(&uploading_at, __ATOMIC_ACQUIRE);
       if (!is_fresh && start && t - start < 6 && since < cutoff && copy_lead >= 16 &&
@@ -1235,7 +1254,7 @@ static DWORD taker(void *unused)
       u32 a = stamp.decoded - stamp.received;
       lock_in(&lk);
       if (stamp.valid) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
-      if (newer) skipped_picture();
+      if (newer) skipped_picture(SKIP_NEWER);
       lock_out(&lk);
       if (newer) video_pictures++;
       else if (keep(b, &stamp)) b = 0;

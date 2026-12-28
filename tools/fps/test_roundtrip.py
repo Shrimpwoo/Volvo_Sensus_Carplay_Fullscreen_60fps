@@ -10,9 +10,9 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
+from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, GAP_FIELDS, PROFILE_FIELDS,
                         TRIAL_FIELDS, UPDATE_FIELDS, VERSIONS)
-from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image
+from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
 from report import _route_summary, _unassigned, render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
@@ -32,7 +32,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] == b"CP19" else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -51,12 +51,111 @@ DIRECT = (struct.pack("<I", 0x80000041) + bytes.fromhex("d0 0f 0a 0a 00 00 00 00
           + bytes.fromhex("be 0a 06 0a 02 fe 42 1a"))
 TIMINGS = bytes.fromhex("ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 0c 0c 08")
 HEAD19 = HEADER.replace(b"CP13", b"CP19")
+HEAD20 = HEADER.replace(b"CP13", b"CP20")
+# CP20 with a 150ms gap closed by a newer frame published after the first
+# request. The closing frame's WAIT is 30 - 10 ms (before/after sync 17/3).
+WINDOW20 = bytes.fromhex(
+    "43 00 00 e0 d0 0f 70 0a 04 02 0a 00 14 ac 02 02 00 00 30 01 01 be 0a 06 0a 02 fe 42 1a "
+    "ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 28 28 08 "
+    "ff ff 12 0e 02 0c 02 06 0e 0a 02 22 22 06 06 02 22 06 "
+    "9e ee 43 06 08 02 02 02 02 06 04 02 c8 01 50 02 28 02 "
+    "ff ff ac 02 3e 02 02 a0 02 06 26 22 1e 3c 1a 14 0e 2c 18 88 0e")
 UPDATES = bytes.fromhex("ff ff 12 0e 02 0c 02 06 0e 0a 04 10 0a 06 06 02 06 06")
 NEXT18 = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
           + bytes.fromhex("02 32 ff ff 03 09 01 03 30 30 68 09 01 01 10 10 04 0c 02 04"))
 
 
 class Protocol(unittest.TestCase):
+    def test_cp20_profile_and_event(self):
+        pages = Pages()
+        pages.add(one_page(HEAD20 + WINDOW20))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP20"])), ("0.1.20", 152))
+        self.assertEqual(FORMATS["CP20"][:112], FORMATS["CP19"])
+        self.assertEqual([rows[0][k] for k in PROFILE_FIELDS],
+                         [0, 3, 4, 1, 1, 0, 0, 1, 0, 1, 3, 2, 0, 1, 100, 40, 1, 20, 0, 0, 0, 0, 1, 0])
+        self.assertEqual([rows[0][k] for k in GAP_FIELDS],
+                         [150, 31, 1, 1, 144, 3, 19, 17, 15, 30, 13, 10, 7, 22, 12, 900])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf8")
+            for label in ("CP20 · 0.1.20", "Move on · Retry 16 ms", "이동 필터 설치 1/1구간", "연속 터치 1초",
+                          "5.00 FPS", "영상 전달 전 생략 6장", "생략 100회 (71.4%)", "영상 알림 · 터치",
+                          "0.9초", "17ms / 3ms", "22ms", 'data-gap-at="0"', "20.0ms"):
+                self.assertIn(label, html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                sample, = csv.DictReader(f)
+            self.assertTrue(all(sample[k] == str(rows[0][k]) for k in PROFILE_FIELDS + GAP_FIELDS))
+
+    def test_cp20_optional_stages_and_profiles(self):
+        for profile in range(4):
+            with self.subTest(profile=profile):
+                pages = Pages()
+                mask = bytes([1, 0, 0, profile * 2]) if profile else bytes(3)
+                pages.add(one_page(HEAD20 + DIRECT + TIMINGS + bytes(2) + mask + bytes(2)))
+                html = render(*pages.unpack())
+                self.assertIn("Move off" if profile & 1 else "Move on", html)
+                self.assertIn("Retry 40 ms" if profile & 2 else "Retry 16 ms", html)
+                self.assertIn("이동 필터 설치가 확인되지 않아", html)
+                self.assertIn("100ms 초과 교환 공백 · 0회", html)
+                self.assertIn("입력량과 터치 조건을 모두 만족한 구간이 없습니다.", html)
+        gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
+        for width in (2, 3, 1, 2, 2, 3, 2):
+            gap += b"\xff" * width + b"\x01" * (width * 8)
+        pages = Pages()
+        pages.add(one_page(HEAD20 + gap))
+        meta, rows = pages.unpack()
+        self.assertTrue(all(rows[0][k] == -1 for k in PROFILE_FIELDS + GAP_FIELDS))
+        self.assertNotIn('id="profile"', render(meta, rows))
+
+    def test_cp20_malformed_profiles_and_gaps(self):
+        pages = Pages()
+        pages.add(one_page(HEAD20 + WINDOW20))
+        row = pages.unpack()[1][0]
+        for key, value in (("profile", 4), ("qt_flags", 8), ("first_timer", 1), ("retry_signal", 1),
+                           ("retry_early", 2), ("skip_newer", -1), ("hud_writes", -1), ("sync_gt40", 2),
+                           ("sync_gt16", 2), ("signal_wait_ms", 1000), ("move_wait_ms", 1), ("move_wait_n", 1),
+                           ("gap_ms", 100), ("gap_flags", 32), ("gap_flags", 30), ("gap_flags", 29),
+                           ("gap_flags", 27), ("gap_flags", 15), ("gap_source", 4), ("gap_retries", 0),
+                           ("gap_received_ms", 16), ("gap_buf_ms", 9), ("gap_request_ms", 12),
+                           ("gap_submit_ms", 11), ("gap_retry_ms", 31), ("gap_retry_ms", 9),
+                           ("gap_sync_ms", 9), ("swap_long", 0), ("swap_long", 6), ("max_swap_ms", 149)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                validate_row({**row, key: value}, "CP20")
+        # The second row must use the same profile even when all other counters are unchanged.
+        head = struct.pack("<4s4BIhhI", b"CP20", 1, 1, 30, 2, 9, 100, 150, 1)
+        for wire in (HEAD20 + WINDOW20[:-1], HEAD20 + WINDOW20[:-21], HEAD20 + WINDOW20 + b"\0",
+                     head + WINDOW20 + bytes(14) + bytes.fromhex("01 00 00 02 00 00")):
+            with self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(wire))
+                pages.unpack()
+
+    def test_cp20_transport_limit(self):
+        self.assertEqual(MAX_BYTES["CP20"], 57616)
+        last = MAX_BYTES["CP20"] - 155 * CHUNK
+
+        def page(i, n):
+            return f"CP20:11223344:{i:03}:156:" + base64.b32encode(bytes(n)).decode().rstrip("=")
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pages.txt"
+            path.write_bytes(("\r\n".join(page(i, last if i == 156 else CHUNK) for i in range(156, 0, -1))
+                              + "\r\n").encode("utf-8-sig"))
+            pages = Pages()
+            for text in read_file(path):
+                pages.add(text)
+            self.assertFalse(pages.missing)
+            self.assertEqual(len(pages.parts), 156)
+            path.write_bytes(bytes(96 * 1024 + 1))
+            with self.assertRaises(ValueError):
+                read_file(path)
+        for text in (page(156, last + 1), page(1, CHUNK).replace(":156:", ":157:"),
+                     "CP20:11223344:01:01:AA", "CP20:11223344:001:01:AA"):
+            with self.assertRaises(ValueError):
+                Pages().add(text)
+
     def test_cp19_paired_timings_and_exports(self):
         # Two complete groups of deltas. update_n is independent of the rounded UI rate,
         # and the two sides of beforeSynchronizing use a subset of fresh swaps.
@@ -556,7 +655,7 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.19")
+            self.assertEqual(meta["version"], "0.1.20")
         if meta["version"] != "0.1.12":
             direct_only = any(r.get("egl_flags", 0) & 4096 for r in rows)
             layout = [768, 864, 6, 3, 3] if direct_only else [768, 864, 6, 4, 2]
@@ -653,6 +752,20 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("영상 update() 호출</th><td>2,793회</td><td>2,805ms</td><td>1.0ms</td><td>5ms", html)
         self.assertIn("터치 중 첫 요청 → 동기화</th><td>7회</td><td>15ms</td><td>2.1ms", html)
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
+
+    def test_cp20_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover20").is_dir():
+            self.skipTest("Earlier build has no CP20 backup scenario")
+        meta, rows = self.check_record("recordrecover20")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.20", 120000, 121))
+        self.assertEqual([rows[0][k] for k in PROFILE_FIELDS],
+                         [0, 3, 14, 24, 5, 1, 1, 1, 1, 1, 3, 2, 1, 1, 27, 6, 24, 72, 5, 50, 1, 3, 1, 0])
+        self.assertEqual([rows[0][k] for k in GAP_FIELDS],
+                         [166, 31, 2, 1, 17, 10, 20, 14, 9, 29, 7, 4, 1, 12, 10, 870])
+        html = render(meta, rows)
+        self.assertIn("이동 이벤트 · 터치", html)
+        self.assertIn("22ms / 3ms", html)
+        self.assertIn("영상 전달 전 생략 7장", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

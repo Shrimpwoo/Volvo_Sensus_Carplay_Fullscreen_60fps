@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.22",
-      "versionCode": 24,
-      "summary": "IHU 3.2. Parked touch checks, one optional drag, CP22. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
+      "version": "0.1.23",
+      "versionCode": 25,
+      "summary": "IHU 3.2. Parked read-only Screen check and CP23. EGL_DIRECT at 748x856. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.22.zip",
-      "size": 130937,
-      "sha256": "26e9e17f3049c8862ac0c34954e83e6360f79083c267976d5cbfba048a89d956",
+      "url": "packages/0x000000DB-0.1.23.zip",
+      "size": 135749,
+      "sha256": "fbeb1c4e4b3274d7668c618948d1a53ea9d6bfe5985cbda72ed58994ff44181d",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.22",
+          "versionCode": 24,
+          "url": "packages/0x000000DB-0.1.22.zip",
+          "size": 130937,
+          "sha256": "26e9e17f3049c8862ac0c34954e83e6360f79083c267976d5cbfba048a89d956",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.21",
           "versionCode": 23,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.11.zip",
           "size": 74440,
           "sha256": "a6b3512f53e236094500b6ab5859dd5bdd0476adc4eb1f28949bb6779ff0eb3f",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.10",
-          "versionCode": 11,
-          "url": "packages/0x000000DB-0.1.10.zip",
-          "size": 72744,
-          "sha256": "1b4123fbf4fc7011df2a14b38b60464e7d853e7fb948e101933b9ffa14a12a9a",
           "ihu": [
             "3.2"
           ]

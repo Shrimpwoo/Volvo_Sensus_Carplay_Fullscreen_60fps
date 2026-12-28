@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import (BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, GAP_FIELDS,
+from fps_schema import (BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
+                        GAP_FIELDS, LIVE_FIELDS,
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
@@ -33,7 +34,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -55,6 +56,7 @@ HEAD19 = HEADER.replace(b"CP13", b"CP19")
 HEAD20 = HEADER.replace(b"CP13", b"CP20")
 HEAD21 = struct.pack("<4s4BIhhI", b"CP21", 1, 1, 10, 1, 4, 100, 150, 1)
 HEAD22 = HEAD21.replace(b"CP21", b"CP22")
+HEAD23 = HEAD21.replace(b"CP21", b"CP23")
 # CP20 with a 150ms gap closed by a newer frame published after the first
 # request. The closing frame's WAIT is 30 - 10 ms (before/after sync 17/3).
 WINDOW20 = bytes.fromhex(
@@ -66,9 +68,88 @@ WINDOW20 = bytes.fromhex(
 UPDATES = bytes.fromhex("ff ff 12 0e 02 0c 02 06 0e 0a 04 10 0a 06 06 02 06 06")
 NEXT18 = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
           + bytes.fromhex("02 32 ff ff 03 09 01 03 30 30 68 09 01 01 10 10 04 0c 02 04"))
+# Read-only CP23. Before connection GDI is present but unsuccessful, GL
+# is absent and the native window starts at (-10, 56). On the live map
+# both GDI and GL report 768 x 1024 even though metrics reports 1 x 1.
+SCREEN = WINDOW20 + bytes.fromhex(
+    "0b 00 06 06 d6 03 1f fe 0e 3c 04 02 02 "
+    "e7 ff 01 be 1d 02 02 ec ff 03 f0 80 04 80 0c 80 10 80 80 04 80 80 04 80 0c 80 10 94 80 04 f0 80 04 d8 0b b0 0d "
+    "ff ff 7f fe 3f 02 02 80 0c 80 10 ec ff 03 f0 80 04 80 0c 80 10 80 80 04 80 80 04 80 0c 80 10 94 80 04 f0 80 04 "
+    "d8 0b b0 0d 80 80 04 80 80 04 80 0c 80 10 7e 2a")
 
 
 class Protocol(unittest.TestCase):
+    def test_cp23_screen_and_export(self):
+        head = struct.pack("<4s4BIhhI", b"CP23", 1, 1, 10, 3, 14, 100, 150, 1)
+        # A temporary change to 768 x 1024 and 0/21, then back. Test
+        # negative deltas and ensure the intermediate change is reported.
+        changed = bytes(25) + bytes.fromhex("06 00 e0 fe 0b fe 0f 3f 29 d0 0f")
+        end = bytes(19) + bytes.fromhex("02 00 02 00 00 00 00 06 00 e0 fd 0b fd 0f 40 2a d0 0f")
+        pages = Pages()
+        pages.add(one_page(head + SCREEN + changed + end))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP23"])), ("0.1.23", 224))
+        self.assertEqual(FORMATS["CP23"][:176], FORMATS["CP22"])
+        self.assertEqual([r["live_metrics_w"] for r in rows], [1, 768, 1])
+        self.assertEqual([r["live_path_matches"] for r in rows], [21, 0, 21])
+        self.assertEqual([r["live_ms"] for r in rows], [0, 1000, 2000])
+        self.assertEqual(rows[-1]["before_window_x_bias"], 32758)
+        self.assertEqual(rows[-1]["probe_state"], 4)
+        for flags, verdict in ((51, "미실행"), (55, "불일치"), (63, "일치")):
+            sample = {**rows[0], "live_target_flags": flags}
+            validate_row(sample, "CP23")
+            self.assertIn(f'앱 창 소유 스레드와 GUI</th><td>—</td><td>{verdict}</td>', render(meta, [sample]))
+        with TemporaryDirectory() as temp:
+            report = export(pages, temp)
+            html = report.read_text(encoding="utf-8")
+            for label in ("CP23 · 0.1.23", "10초 화면 진단", "읽기 전용", "SendInput 미시도 · 호출 0회",
+                          "연결 전후 화면과 창 비교", "GetSystemMetrics가 1 × 1", "GetDeviceCaps의 결과가 서로 다른", "측정값 없음",
+                          "768 × 1024 · (-10, 56)", "748 × 856 · (10, 56)", "GL 뷰포트", "표본 없음",
+                          "21/21점 일치", "1초 · GetSystemMetrics · 1 × 1 → 768 × 1024",
+                          "2초 · 앱 창의 경로 일치 · 0/21점 일치 → 21/21점 일치", "실제 터치 좌표 범위"):
+                self.assertIn(label, html)
+            for label in ("실제 지도 이동을 화면에서 확인하세요", "Qt 이동을 확인하지 못했습니다", "수동 기준"):
+                self.assertNotIn(label, html)
+            samples = list(csv.DictReader(report.with_name("samples.csv").read_text(encoding="utf-8-sig").splitlines()))
+            self.assertTrue(all(int(sample[k]) == r[k] for sample, r in zip(samples, rows)
+                                for k in BEFORE_FIELDS + LIVE_FIELDS))
+
+    def test_cp23_other_modes(self):
+        for tail, label in (("03 00 02 08 00", "수동 기준"), ("03 80 04 08 2c 00", "자동 드래그")):
+            pages = Pages()
+            pages.add(one_page(HEAD23 + WINDOW20 + bytes.fromhex(tail) + bytes(6)))
+            meta, rows = pages.unpack()
+            html = render(meta, rows)
+            self.assertIn("10초 터치 시험 · " + label, html)
+            self.assertIn("연결 전후 화면과 창 비교", html)
+            self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
+            self.assertNotIn("연결 중 변경", html)
+
+    def test_cp23_invalid_snapshots(self):
+        pages = Pages()
+        pages.add(one_page(HEAD23 + SCREEN))
+        row = pages.unpack()[1][0]
+        for key, value in (("probe_mode", 4), ("probe_attempts", 1), ("probe_sent", 1), ("probe_expected", 22),
+                           ("probe_state", 1), ("probe_state", 2), ("probe_state", 5), ("probe_state", 7),
+                           ("before_mask", 4096), ("before_mask", 1886), ("before_gl_w", 1), ("before_qt_w", 0),
+                           ("before_target_flags", 1), ("before_path_matches", 3), ("before_ms", 1),
+                           ("live_gdi_w", 65536), ("live_window_y_bias", -1), ("live_path_matches", 22),
+                           ("live_target_flags", 64), ("live_target_flags", 62), ("live_target_flags", 59),
+                           ("live_target_flags", 47), ("live_target_flags", 31), ("live_path_matches", 20),
+                           ("live_ms", -1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                validate_row({**row, key: value}, "CP23")
+        two = struct.pack("<4s4BIhhI", b"CP23", 1, 1, 10, 2, 9, 100, 150, 1)
+        three = struct.pack("<4s4BIhhI", b"CP23", 1, 1, 10, 3, 9, 100, 150, 1)
+        for data in (HEAD23 + SCREEN[:-1], HEAD23 + SCREEN + bytes(1), HEAD22 + WINDOW20 + bytes.fromhex("03 00 06 08 00"),
+                     HEAD23[:6] + bytes([60]) + HEAD23[7:] + SCREEN,
+                     two + SCREEN + bytes(22) + bytes.fromhex("02 00 00 02 00 00 00"),
+                     three + SCREEN + bytes(27) + bytes.fromhex("80 04") + bytes(27) + bytes.fromhex("80 01")):
+            with self.assertRaises(ValueError):
+                bad = Pages()
+                bad.add(one_page(data))
+                bad.unpack()
+
     def test_cp22_snapshot_and_export(self):
         # Independent 10-second wire vector. The first UP failed and its one retry succeeded.
         head = struct.pack("<4s4BIhhI", b"CP22", 1, 0, 10, 10, 49, 100, 150, 1)
@@ -227,13 +308,14 @@ class Protocol(unittest.TestCase):
         gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
         for width in (2, 3, 1, 2, 2, 3, 2, 2):
             gap += b"\xff" * width + b"\x01" * (width * 8)
-        for head, tail in ((HEAD21, b""), (HEAD22, b"\xff" + b"\x01" * 8)):
+        detail = b"\xff" + b"\x01" * 8
+        for head, tail in ((HEAD21, b""), (HEAD22, detail), (HEAD23, detail + (b"\xff" * 3 + b"\x01" * 24) * 2)):
             with self.subTest(head=head):
                 pages = Pages()
                 pages.add(one_page(head + gap + tail))
                 meta, rows = pages.unpack()
                 self.assertTrue(all(v == -1 for k, v in rows[0].items() if k.startswith("probe_")))
-                self.assertIn("유효한 터치 기록이 없어", render(meta, rows))
+                self.assertIn("유효한 기록이 없어" if head == HEAD23 else "유효한 터치 기록이 없어", render(meta, rows))
 
     def test_cp21_malformed_snapshots(self):
         auto = bytes.fromhex("13 80 04 06 2c 2c")
@@ -260,7 +342,7 @@ class Protocol(unittest.TestCase):
                 pages.unpack()
 
     def test_probe_transport_limit(self):
-        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181)):
+        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -280,7 +362,7 @@ class Protocol(unittest.TestCase):
                 pages.add(text)
             self.assertFalse(pages.missing)
             self.assertEqual(len(pages.parts), total)
-            path.write_bytes(bytes(112 * 1024 + 1))
+            path.write_bytes(bytes(144 * 1024 + 1))
             with self.assertRaises(ValueError):
                 read_file(path)
         for text in (page(total, last + 1), page(1, CHUNK).replace(f":{total}:", f":{total + 1}:"),
@@ -973,7 +1055,7 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -983,19 +1065,25 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 self.assertEqual(meta["requested_s"], 10)
-                if name == "recordrecover21":
-                    self.assertEqual(meta["version"], "0.1.21")
+                if name.startswith("recordrecover"):
+                    self.assertEqual(meta["version"], "0.1." + name[-2:])
                 elif "SENSUS_TEST_ROOT" in os.environ:
-                    self.assertIn(meta["version"], ("0.1.21", "0.1.22"))
+                    self.assertIn(meta["version"], ("0.1.21", "0.1.22", "0.1.23"))
                 else:
-                    self.assertEqual(meta["version"], "0.1.22")
+                    self.assertEqual(meta["version"], "0.1.23")
                 html = render(meta, rows)
                 self.assertIn('id="probe"', html)
                 valid = [r for r in rows if r["fps"] >= 0]
                 if valid:
                     last = valid[-1]
                     self.assertIn(f'전달 호출 {last["probe_forwarded"]:,}회', html)
-                    self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
+                    if last["probe_mode"] == 3:
+                        self.assertIn("10초 화면 진단", html)
+                        self.assertIn("SendInput 미시도 · 호출 0회", html)
+                    else:
+                        self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
+                    if meta["version"] == "0.1.23":
+                        self.assertIn("연결 전후 화면과 창 비교", html)
 
     def test_cp20_backup(self):
         if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover20").is_dir():

@@ -7,10 +7,11 @@
 #include "test_qr.h"
 
 enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, FIELDS18 = 96,
-       FIELDS19 = 112, GAP_START = 136, FIELDS20 = 152, FIELDS21 = 168, CHUNK = 370,
+       FIELDS19 = 112, GAP_START = 136, FIELDS20 = 152, FIELDS21 = 168, FIELDS22 = 176,
+       CHUNK = 370,
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
-       CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u };
+       CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u, CP23 = 0x33325043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -23,11 +24,13 @@ typedef struct {
     struct { int row[ROWS][FIELDS19]; u32 checksum; } cp19;
     struct { int row[ROWS][FIELDS20]; u32 checksum; } cp20;
     struct { int row[ROWS][FIELDS21]; u32 checksum; } cp21;
+    struct { int row[ROWS][FIELDS22]; u32 checksum; } cp22;
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
 #define SLOT_BYTES(fields) (32u + ROWS * (fields) * 4u + 4u)
 typedef char size_check[sizeof(recording) == SLOT_BYTES(FPS_FIELDS) &&
+                        __builtin_offsetof(recording, data.cp22.checksum) == SLOT_BYTES(FIELDS22) - 4 &&
                         __builtin_offsetof(recording, data.cp21.checksum) == SLOT_BYTES(FIELDS21) - 4 &&
                         __builtin_offsetof(recording, data.cp20.checksum) == SLOT_BYTES(FIELDS20) - 4 &&
                         __builtin_offsetof(recording, data.cp19.checksum) == SLOT_BYTES(FIELDS19) - 4 &&
@@ -42,7 +45,7 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-/* CP22 masks occupy 4 + 2 + 3 + 1 + 2 + 2 + 3 + 2 + 2 + 1 bytes. Only the duration delta can need
+/* CP23 masks occupy 4 + 2 + 3 + 1 + 2 + 2 + 3 + 2 + 2 + 1 + 3 + 3 bytes. Only the duration delta can need
  * four bytes. All other values stay in [-1, 1000000], so their largest
  * zig-zag delta is 2000002, below 2^21 (three LEB128 bytes). */
 #define WIRE_BYTES(fields) (20 + ROWS * ((fields) / 8 + 4 + ((fields) - 1) * 3))
@@ -51,8 +54,11 @@ _Static_assert(WIRE_BYTES(FIELDS18) <= 99 * CHUNK, "two-digit legacy page number
 _Static_assert(WIRE_BYTES(FIELDS19) <= 115 * CHUNK, "CP19 page limit");
 _Static_assert(WIRE_BYTES(FIELDS20) <= 156 * CHUNK, "CP20 page limit");
 _Static_assert(WIRE_BYTES(FIELDS21) <= 173 * CHUNK, "CP21 page limit");
-_Static_assert(sizeof wire <= 181 * CHUNK, "CP22 page limit");
-enum { QR_CHARS = sizeof("CP22:FFFFFFFF:181:181:") - 1 + (CHUNK * 8 + 4) / 5 };
+_Static_assert(WIRE_BYTES(FIELDS22) <= 181 * CHUNK, "CP22 page limit");
+_Static_assert(FIELDS22 + 2 * DISPLAY_FIELDS == FPS_FIELDS &&
+               sizeof result.display == 2 * DISPLAY_FIELDS * sizeof(int), "CP23 field count");
+_Static_assert(sizeof wire <= 230 * CHUNK, "CP23 page limit");
+enum { QR_CHARS = sizeof("CP23:FFFFFFFF:230:230:") - 1 + (CHUNK * 8 + 4) / 5 };
 _Static_assert(QR_CHARS <= 620, "prefix and unpadded Base32 must fit test_qr_png");
 static u32 length, packet_id;
 
@@ -99,7 +105,8 @@ static int field_count(u32 magic)
   if (magic == CP19) return FIELDS19;
   if (magic == CP20) return FIELDS20;
   if (magic == CP21) return FIELDS21;
-  if (magic == CP22) return FPS_FIELDS;
+  if (magic == CP22) return FIELDS22;
+  if (magic == CP23) return FPS_FIELDS;
   return 0;
 }
 
@@ -113,6 +120,7 @@ static const int *row_at(const recording *r, u32 i)
   if (r->magic == CP19) return r->data.cp19.row[i];
   if (r->magic == CP20) return r->data.cp20.row[i];
   if (r->magic == CP21) return r->data.cp21.row[i];
+  if (r->magic == CP22) return r->data.cp22.row[i];
   return r->data.current.row[i];
 }
 
@@ -177,13 +185,14 @@ static int gap_ok(const int *v)
 
 /* The probe records totals since Start. A duration-only gap carries no
  * snapshot, so compare successive valid rows even when they straddle a gap. */
-static int probe_ok(const int *v, const int *prev)
+static int probe_ok(const int *v, const int *prev, int screen_check)
 {
   int mode = v[152];
-  if ((mode != 1 && mode != 2) || v[153] < 1 || v[153] > 7 ||
+  if (mode < 1 || mode > (screen_check ? PROBE_SCREEN : 2) || v[153] < 1 || v[153] > 7 ||
       v[154] > 15 || v[155] > 255 || v[156] > 32 || v[157] > 1 ||
       v[166] > 1 || v[167] != (mode == 2 ? 22 : 0)) return 0;
-  if (mode == 1 && (v[156] || v[157])) return 0;
+  if (mode != 2 && (v[156] || v[157])) return 0;
+  if (mode == PROBE_SCREEN && v[153] != 3 && v[153] != 4 && v[153] != 6) return 0;
   if (prev) {
     if (mode != prev[152]) return 0;
     for (int j = 156; j <= 163; ++j) if (v[j] < prev[j]) return 0;
@@ -197,11 +206,41 @@ static int diagnostics_ok(const int *v, const int *prev)
 {
   int sent = v[156], up = v[157], calls = v[173], ups = v[174], rejected = v[175];
   if (v[168] > 1023 || v[169] > 1023 || v[170] > 3 || v[171] > 65535 || v[172] > 65535 ||
-      calls > 23 || ups > 2 || rejected > 3 || (v[152] == 1 && calls) ||
+      calls > 23 || ups > 2 || rejected > 3 || (v[152] != 2 && calls) ||
       calls != sent + rejected || up > ups || ups > calls || ups - up > rejected ||
       rejected - (ups - up) > 1 || calls - ups > 21 || (ups && sent <= up)) return 0;
   if (prev)
     for (int j = 173; j <= 175; ++j) if (v[j] < prev[j]) return 0;
+  return 1;
+}
+
+/* Availability and a usable reading are distinct. The first two sources
+ * carry width and height. Each subsequent source also has an origin
+ * biased by 32768 so even negative offsets survive the gap sentinel. */
+static int display_ok(const int *d)
+{
+  if (d[0] > 4095 || ((d[0] >> 6) & ~d[0])) return 0;
+  int j = 1;
+  for (int source = 0; source < 6; ++source) {
+    int valid = d[0] & (64 << source);
+    int end = j + (source < 2 ? 2 : 4);
+    if (valid && (!d[end - 2] || !d[end - 1])) return 0;
+    for (; j < end; ++j)
+      if (d[j] > 65535 || (!valid && d[j])) return 0;
+  }
+  int flags = d[21], hits = d[22];
+  return flags <= 63 && (flags & 3) != 2 && (flags & 12) != 8 &&
+         hits <= 21 && (!hits || (flags & 16)) && !!(flags & 32) == (hits == 21);
+}
+
+static int displays_ok(const int *v, const int *prev)
+{
+  const int *before = v + FIELDS22, *live = before + DISPLAY_FIELDS;
+  if (before[21] || before[22] || before[23] || !display_ok(before) || !display_ok(live)) return 0;
+  if (prev) {
+    for (int j = 0; j < DISPLAY_FIELDS; ++j) if (before[j] != prev[FIELDS22 + j]) return 0;
+    if (live[23] < prev[FPS_FIELDS - 1]) return 0;
+  }
   return 1;
 }
 
@@ -226,7 +265,8 @@ static void read_slot(u32 index)
        magic == CP14 ? session.data.cp14.checksum : fields == FIELDS16 ? session.data.cp16.checksum :
        magic == CP18 ? session.data.cp18.checksum : magic == CP19 ? session.data.cp19.checksum :
        magic == CP20 ? session.data.cp20.checksum : magic == CP21 ? session.data.cp21.checksum :
-       session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
+       magic == CP22 ? session.data.cp22.checksum : session.data.current.checksum) !=
+          crc32_data(&session, bytes - 4)) return;
   const int *first = 0, *previous = 0;
   for (u32 i = 0; i < session.n; ++i) {
     const int *v = row_at(&session, i);
@@ -249,8 +289,9 @@ static void read_slot(u32 index)
     if (fields >= FIELDS19 && !schedule_ok(v)) return;
     if (!first) first = v;
     if (fields >= FIELDS20 && (v[112] != first[112] || !profile_ok(v) || !gap_ok(v))) return;
-    if (fields >= FIELDS21 && !probe_ok(v, previous)) return;
-    if (magic == CP22 && !diagnostics_ok(v, previous)) return;
+    if (fields >= FIELDS21 && !probe_ok(v, previous, magic == CP23)) return;
+    if (fields >= FIELDS22 && !diagnostics_ok(v, previous)) return;
+    if (magic == CP23 && !displays_ok(v, previous)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
     previous = v;
   }
@@ -318,14 +359,15 @@ static void describe(void)
         result.probe_reason = v[154];
         result.probe_sent = v[156];
         result.probe_up = v[157];
-        result.probe_apis = saved.magic == CP22 ? v[168] : -1;
-        result.probe_checks = saved.magic == CP22 ? v[169] : -1;
-        result.probe_route = saved.magic == CP22 ? v[170] : -1;
-        result.probe_width = saved.magic == CP22 ? v[171] : -1;
-        result.probe_height = saved.magic == CP22 ? v[172] : -1;
-        result.probe_attempts = saved.magic == CP22 ? v[173] : -1;
-        result.probe_up_attempts = saved.magic == CP22 ? v[174] : -1;
-        result.probe_rejected = saved.magic == CP22 ? v[175] : -1;
+        result.probe_apis = fields >= FIELDS22 ? v[168] : -1;
+        result.probe_checks = fields >= FIELDS22 ? v[169] : -1;
+        result.probe_route = fields >= FIELDS22 ? v[170] : -1;
+        result.probe_width = fields >= FIELDS22 ? v[171] : -1;
+        result.probe_height = fields >= FIELDS22 ? v[172] : -1;
+        result.probe_attempts = fields >= FIELDS22 ? v[173] : -1;
+        result.probe_up_attempts = fields >= FIELDS22 ? v[174] : -1;
+        result.probe_rejected = fields >= FIELDS22 ? v[175] : -1;
+        if (saved.magic == CP23) memcpy(result.display, v + FIELDS22, sizeof result.display);
       }
     }
     put_changes(v, last, ORIGINAL);
@@ -339,7 +381,10 @@ static void describe(void)
       put_changes(v + GAP_START, last + GAP_START, FIELDS20 - GAP_START);
     }
     if (fields >= FIELDS21) put_changes(v + FIELDS20, last + FIELDS20, FIELDS21 - FIELDS20);
-    if (saved.magic == CP22) put_changes(v + FIELDS21, last + FIELDS21, FPS_FIELDS - FIELDS21);
+    if (fields >= FIELDS22) put_changes(v + FIELDS21, last + FIELDS21, FIELDS22 - FIELDS21);
+    if (saved.magic == CP23)
+      for (int j = FIELDS22; j < FPS_FIELDS; j += DISPLAY_FIELDS)
+        put_changes(v + j, last + j, DISPLAY_FIELDS);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -363,7 +408,8 @@ static int export_page(int page)
                        saved.magic == CP18 ? "CP18:%08x:%02d:%02d:" :
                        saved.magic == CP19 ? "CP19:%08x:%03d:%03d:" :
                        saved.magic == CP20 ? "CP20:%08x:%03d:%03d:" :
-                       saved.magic == CP21 ? "CP21:%08x:%03d:%03d:" : "CP22:%08x:%03d:%03d:";
+                       saved.magic == CP21 ? "CP21:%08x:%03d:%03d:" :
+                       saved.magic == CP22 ? "CP22:%08x:%03d:%03d:" : "CP23:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -468,7 +514,7 @@ int fps_begin(int start_pressed)
   int probe = ui.duration == FPS_PROBE_SECONDS;
   if (ui.state != FPS_ARMED || (probe || ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = probe ? CP22 : CP20;
+  session.magic = probe ? CP23 : CP20;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;

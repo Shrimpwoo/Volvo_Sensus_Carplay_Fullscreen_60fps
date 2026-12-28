@@ -78,6 +78,29 @@ int screen_cleanup_requested(void)
 }
 volatile unsigned screen_drawn;
 static lock timing_lock, request_lock;
+/* Only the renderer can query GL. Cache the parent Qt viewport, before
+ * glViewport selects the smaller phone picture. Do not carry a measurement
+ * through context loss or into a different stream. */
+static struct { int box[4], valid; u32 stream; } parent_view;
+
+static void remember_viewport(const int *box, u32 stream)
+{
+  lock_in(&request_lock);
+  parent_view.valid = box != 0;
+  if (box) memcpy(parent_view.box, box, sizeof parent_view.box);
+  parent_view.stream = stream;
+  lock_out(&request_lock);
+}
+
+int screen_viewport(int *out, int live)
+{
+  u32 stream = live ? video_stream_id() : 0;
+  lock_in(&request_lock);
+  int valid = parent_view.valid && parent_view.stream == stream && (!live || stream);
+  if (valid) memcpy(out, parent_view.box, sizeof parent_view.box);
+  lock_out(&request_lock);
+  return valid;
+}
 static screen_timing times;
 /* Protected by timing_lock. Do not sample renderer-owned pick on the GUI
  * thread. Freeze pre-Start counts once, even across decoder restarts. */
@@ -894,6 +917,7 @@ static void forget_gl(int owned)
 
 void screen_release(void)
 {
+  remember_viewport(0, 0);
   sync_request = 0;
   video_egl(0);
 #if S90_SHARED
@@ -976,7 +1000,13 @@ void screen_draw(void)
    * Do not claim a new loan or permanently reject the stream while draining. */
   if (S90_DIRECT && needs_close()) return;
 #endif
-  if ((!S90_DIRECT && state < 0) || w <= 0 || h <= 0 || __atomic_load_n(&ended, __ATOMIC_ACQUIRE)) return;
+  if (__atomic_load_n(&ended, __ATOMIC_ACQUIRE)) return;
+  if (carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
+    int idle_view[4] = {0};
+    if (ctx) glGetIntegerv(VIEWPORT, idle_view);
+    remember_viewport(ctx ? idle_view : 0, 0);
+  }
+  if ((!S90_DIRECT && state < 0) || w <= 0 || h <= 0) return;
   owner = ctx;
   pending.measurement = __atomic_load_n(&measurement,__ATOMIC_ACQUIRE);
   if (!video_take(&f)) return;
@@ -988,6 +1018,8 @@ void screen_draw(void)
   if (fresh && stream != trial.stream) reset_trial(stream, 1, t);
 
   glGetIntegerv(VIEWPORT, view);
+  if (__atomic_load_n(&fps_corner, __ATOMIC_ACQUIRE) & HUD_START)
+    remember_viewport(view, stream);
   glGetIntegerv(PROGRAM, &prog);
   glGetIntegerv(ARRAY_BINDING, &buffer);
   glGetIntegerv(ACTIVE, &unit);

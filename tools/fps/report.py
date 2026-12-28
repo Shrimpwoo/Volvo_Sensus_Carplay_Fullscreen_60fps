@@ -4,7 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
+                        CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, DISPLAY_SOURCES,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS,
                         PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
@@ -230,6 +231,8 @@ def _update_summary(rows, low, high):
 
 def _probe_input(r):
     """Classify only the OS boundary. CP21 did not count attempts or retries."""
+    if r["probe_mode"] == 3:
+        return "읽기 전용 · SendInput 미시도 · 호출 0회"
     if r["probe_mode"] == 1:
         return "수동 시험에서는 자동 입력을 보내지 않습니다."
     sent, expected, up = r["probe_sent"], r["probe_expected"], r["probe_up"]
@@ -286,11 +289,14 @@ def _probe_dependencies(rows):
         geometry = f'{width or _DASH} × {height or _DASH} · ' + ("통과" if caps & 4 else "실패")
     target = checks & 512
     conflict = " · CE와 Qt 스레드 식별 결과 충돌" if checks & 256 else ""
+    gates = (f'<p>전면 창 조회 {check(target, 32)} · 창 소유권 검사 {check(target and checks & 32, 64)} · '
+             f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>')
+    if r["probe_mode"] == 3:
+        gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
     return (
         '<div class="transfer"><h3>자동 입력 사전 검사</h3>'
         f'<p>화면 크기 {geometry} · 창 확인 경로 {PROBE_ROUTES[r["probe_route"]]}{conflict}</p>'
-        f'<p>전면 창 조회 {check(target, 32)} · 창 소유권 검사 {check(target and checks & 32, 64)} · '
-        f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>'
+        f'{gates}'
         f'<p>CE GUI 스레드 조회 {check(apis & 64, 1)} · Qt GUI 스레드 조회 {check(apis & 128, 2)} · '
         f'Qt 창 확인 {check(apis & 256, 4)} · 동기화 스레드 조회 {"확인" if checks & 8 else "미확인"}</p>'
         f'<p>사용 가능 · {api_list(True)}</p><p>사용 불가 · {api_list(False)}</p>'
@@ -298,21 +304,107 @@ def _probe_dependencies(rows):
         '창 핸들과 스레드 ID 값은 기록하지 않습니다.</p></div>')
 
 
-def _probe_summary(rows, incomplete):
+def _display_values(r, stage):
+    """Render sizes and signed origins without changing the original slot values."""
+    mask = r[stage + "_mask"]
+    values = []
+    for i, source in enumerate(DISPLAY_SOURCES):
+        prefix = stage + "_" + source
+        if not mask & (1 << i):
+            values.append("사용 불가" if source != "gl" else "표본 없음")
+        elif not mask & (64 << i):
+            values.append("측정값 없음")
+        else:
+            size = f'{r[prefix + "_w"]} × {r[prefix + "_h"]}'
+            if prefix + "_x_bias" in r:
+                x, y = r[prefix + "_x_bias"] - 32768, r[prefix + "_y_bias"] - 32768
+                size += f" · ({x}, {y})"
+            values.append(size)
+    if stage == "before":
+        return values + [_DASH] * 3
+    flags = r["live_target_flags"]
+    foreground = "미확인"
+    if flags & 1 and r["probe_checks"] & 4:
+        foreground = "일치" if flags & 2 else "불일치"
+    values.extend((
+        foreground,
+        "일치" if flags & 8 else "불일치" if flags & 4 else "미실행",
+        f'{r["live_path_matches"]}/21점 일치' if flags & 16 else "미실행",
+    ))
+    return values
+
+
+def _display_summary(rows):
+    """A matching window or viewport cannot establish SendInput coordinates."""
+    labels = ("GetSystemMetrics", "GetDeviceCaps", "GetWindowRect", "QWindow", "SysUI 앱 영역",
+              "GL 뷰포트", "전면 창과 앱 창", "앱 창 소유 스레드와 GUI", "앱 창의 경로 일치")
+    before = _display_values(rows[0], "before")
+    live = [_display_values(r, "live") for r in rows]
+    table, changes = [], []
+    repeated = len({r["live_ms"] for r in rows}) > 1
+    for i, label in enumerate(labels):
+        values = [sample[i] for sample in live]
+        differing = [j for j in range(1, len(values)) if values[j] != values[j-1]]
+        for j in differing:
+            changes.append((rows[j]["live_ms"], label, values[j-1], values[j]))
+        extra = f'<td>{values[-1]}</td><td>{len(differing)}회</td>' if repeated else ""
+        table.append(f'<tr><th scope="row">{label}</th><td>{before[i]}</td><td>{values[0]}</td>{extra}</tr>')
+    reasons = []
+    readings = [(rows[0], "before")] + [(r, "live") for r in rows]
+    metrics = [(r[s + "_metrics_w"], r[s + "_metrics_h"]) for r, s in readings]
+    if before[0] != live[0][0]:
+        reasons.append(f'연결 전후 GetSystemMetrics 변화 · {before[0]} → {live[0][0]}.')
+    if (1, 1) in metrics:
+        reasons.append("GetSystemMetrics가 1 × 1을 보고한 시점에는 자동 드래그의 768 × 1024 조건을 충족하지 않습니다.")
+    elif any(size != (768, 1024) for size in metrics):
+        reasons.append("GetSystemMetrics로 768 × 1024를 확인하지 못한 시점이 있습니다.")
+    else:
+        reasons.append("기록된 GetSystemMetrics는 모두 768 × 1024입니다.")
+    if any(r[s + "_mask"] & 192 == 192 and size != (r[s + "_gdi_w"], r[s + "_gdi_h"])
+           for (r, s), size in zip(readings, metrics)):
+        reasons.append("GetSystemMetrics와 GetDeviceCaps의 결과가 서로 다른 시점이 있습니다.")
+    reasons.append("창·영상 영역과 경로 일치만으로 실제 터치 좌표 범위나 아이폰의 입력 수신을 확인할 수 없습니다.")
+    history = ""
+    if changes:
+        history = ('<details><summary>연결 중 변경 내역</summary>' +
+                   "".join(f'<p>{_seconds(ms)} · {label} · {old} → {new}</p>'
+                           for ms, label, old, new in sorted(changes)) + '</details>')
+    columns = f'<th>연결 후 · {_seconds(rows[0]["live_ms"])}</th>'
+    if repeated:
+        columns = (f'<th>연결 후 처음 · {_seconds(rows[0]["live_ms"])}</th>'
+                   f'<th>연결 후 마지막 · {_seconds(rows[-1]["live_ms"])}</th><th>연결 중 변경</th>')
+    return (
+        '<div id="display" class="transfer"><h3>연결 전후 화면과 창 비교</h3>'
+        f'<p class="notice">{" ".join(reasons)}</p>'
+        '<div class="scroll"><table aria-label="화면 크기와 앱 창의 연결 전후 관측값">'
+        f'<thead><tr><th>조회 항목</th><th>연결 전</th>{columns}</tr></thead>'
+        f'<tbody>{"".join(table)}</tbody></table></div>{history}'
+        '<p class="foot">가로 × 세로 · (원점 x, y)로 표시합니다. SysUI는 앱에 할당한 영역이고 GL은 그리기 영역입니다. '
+        '두 화면 크기 함수가 같은 정보를 이용할 수 있습니다. 경로는 예상 지점 21곳에서 앱 창이 확인된 수입니다. '
+        '시간은 시험 시작 기준이며, 첫 유효 조회부터 마지막 유효 조회까지 관측된 변화만 셉니다.</p></div>')
+
+
+def _probe_summary(rows, incomplete, cp23=False):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
+        if cp23:
+            return ('<section id="probe"><h2>10초 시험</h2>'
+                    '<p class="notice">유효한 기록이 없어 화면 정보와 입력 여부를 판단할 수 없습니다.</p></section>')
         return title + '</h2><p class="notice">유효한 터치 기록이 없어 입력과 화면 반응을 판정할 수 없습니다.</p></section>'
     r = rows[-1]
     auto = r["probe_mode"] == 2
+    screen = r["probe_mode"] == 3
     mode = "자동 드래그" if auto else "수동 기준"
     state, reason, caps = r["probe_state"], r["probe_reason"], r["probe_caps"]
+    heading = "10초 화면 진단 · Screen check" if screen else "10초 터치 시험 · " + mode
+    title = f'<section id="probe"><h2>{heading}</h2>'
     sent = _probe_input(r)
     if auto:
         release = "수락" if r["probe_up"] else "미확인" if r["probe_sent"] else "해당 없음"
         sent += f' · 입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
     start, end = r["probe_start_ms"], r["probe_end_ms"]
-    timing = f'시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
+    timing = "" if screen else f' · 드래그 시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
     confirmed = [label for bit, label in enumerate(PROBE_CAPS) if caps & (1 << bit)]
     unknown = [label for bit, label in enumerate(PROBE_CAPS) if not caps & (1 << bit)]
     if "probe_apis" in r:
@@ -332,7 +424,9 @@ def _probe_summary(rows, incomplete):
         warnings.append("자동 입력의 전체 동작과 해제 기록을 확인하세요.")
     if r["probe_active"] or r["probe_cancel_n"]:
         warnings.append("Qt에서 접촉이 남아 있거나 취소가 관측됐습니다.")
-    if not r["probe_move_n"]:
+    if screen:
+        warnings.append("화면 진단에서는 자동 드래그를 실행하지 않습니다. 진단이 끝나도 자동 입력 가능 여부는 별도 확인이 필요합니다.")
+    elif not r["probe_move_n"]:
         if r["probe_forwarded"]:
             warnings.append("DiPO 전달 호출은 있으나 Qt 이동을 확인하지 못했습니다.")
         elif not auto or r["probe_sent"]:
@@ -341,16 +435,17 @@ def _probe_summary(rows, incomplete):
         warnings.append("Qt 이동은 관측됐지만 DiPO 전달 호출이 없습니다.")
     if auto and r["probe_sent"] and not r["probe_down_n"]:
         warnings.append("운영체제에서 입력을 수락했으나 Qt 눌림이 관측되지 않았습니다.")
-    warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
+    if not screen:
+        warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     return (
-        f'{title} · {mode}</h2>'
-        f'<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])} · 드래그 {timing}</p>'
+        f'{title}<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])}{timing}</p>'
         f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
         f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
         f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
         f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
         f'<p><b>DiPO</b> · 새 접촉 {r["probe_contacts"]:,}건 · 전달 호출 {r["probe_forwarded"]:,}회</p></div>'
         f'<p class="notice">{" ".join(warnings)}</p>'
+        f'{_display_summary(rows) if cp23 else ""}'
         f'{_probe_dependencies(rows)}'
         f'<div class="transfer">{conditions}</div>'
         '<p class="foot">횟수는 시험 시작 후 마지막 유효 구간까지의 누적값입니다. 시각은 시험 시작 기준이며 '
@@ -570,7 +665,8 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp22 = meta.get("version") == VERSIONS["CP22"]
+    cp23 = meta.get("version") == VERSIONS["CP23"]
+    cp22 = cp23 or meta.get("version") == VERSIONS["CP22"]
     cp21 = cp22 or meta.get("version") == VERSIONS["CP21"]
     cp20 = cp21 or meta.get("version") == VERSIONS["CP20"]
     cp19 = cp20 or meta.get("version") == VERSIONS["CP19"]
@@ -579,7 +675,7 @@ def render(meta, rows):
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp22 else CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
+    fields = ["end_ms", *(FIELDS if cp23 else CP22_FIELDS if cp22 else CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
                           CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
@@ -612,7 +708,8 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP22 · 0.1.22" if cp22 else "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
+        version="CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
+                "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
                 "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
@@ -620,7 +717,7 @@ def render(meta, rows):
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
         note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
-        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0) if cp21 else "",
+        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0, cp23) if cp21 else "",
         average=_mean(valid, "fps"), duration=_seconds(ms), count=len(valid),
         low_share=_percent(_duration(low), ms), low_time=_seconds(_duration(low)),
         high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),

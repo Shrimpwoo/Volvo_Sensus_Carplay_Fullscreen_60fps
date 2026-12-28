@@ -125,8 +125,17 @@ typedef struct {
   void *own_window;
 } probe_identity;
 typedef struct { int apis, checks, route, width, height, reason; } probe_info;
+enum { DISPLAY_FIELDS = 24, PROBE_SCREEN = 3 };
+/* Read-only measurements of the app window and the drawing surface.
+ * Never feed these observations back into automatic input checks. */
+typedef struct {
+  int qt_available, qt[4], layout_available, layout[4];
+} display_boxes;
+void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
+                           const probe_info *preflight, unsigned elapsed, int *out);
+int screen_viewport(int *out, int live);
 void carplay_probe_preflight(const probe_identity *id, probe_info *info);
-void carplay_probe_begin(int mode, unsigned now, const probe_identity *id);
+void carplay_probe_begin(int mode, unsigned now, const probe_identity *id, int arm_reason);
 void carplay_probe_note(int event);
 void carplay_probe_tick(unsigned now, int stop_reason);
 void carplay_probe_snapshot(int *fields);             /* CP22, 24 fields */

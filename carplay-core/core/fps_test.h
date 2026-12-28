@@ -18,9 +18,10 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * swap interval over 100 ms in each window (136..151). CP21 adds
  * cumulative touch probe observations (152..167). CP22 adds API and
  * target checks, display dimensions and input attempt counts (168..175).
- * Only 10 s probes use these extensions. Windows longer than 2500 ms
- * store -1 for every metric. */
-enum { FPS_FIELDS = 176 };
+ * CP23 adds two display snapshots, taken at arm (176..199) and on
+ * connected video (200..223). Only 10 s probes use CP21 and later
+ * extensions. Windows longer than 2500 ms store -1 for every metric. */
+enum { FPS_FIELDS = 224 };
 enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10 }; /* Both wait for Start. */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;
@@ -30,6 +31,7 @@ typedef struct {
   /* CP22 diagnostics. CP21 summaries use -1 for these eight unavailable fields. */
   int probe_apis, probe_checks, probe_route, probe_width, probe_height;
   int probe_attempts, probe_up_attempts, probe_rejected;
+  int display[48]; /* Last valid CP23 pair, zero for earlier formats. */
 } fps_view;
 
 /* GUI thread only. */

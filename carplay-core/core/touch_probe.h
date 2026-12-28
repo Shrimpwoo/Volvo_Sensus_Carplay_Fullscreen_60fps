@@ -24,6 +24,10 @@ static struct {
   HWND (*at)(POINT);
   DWORD (*owner)(HWND, DWORD *);
   DWORD (*key)(int); /* Use only bit 15, regardless of ARM result extension. */
+  HDC (*dc)(HWND);
+  int (*caps)(HDC, int);
+  int (*release_dc)(HWND, HDC);
+  BOOL (*rect)(HWND, RECT *);
 } input_api;
 static struct {
   int mode, state, reason, caps, sent, up;
@@ -48,6 +52,10 @@ static void probe_load(void)
   input_api.at = GetProcAddressW(ce, L"WindowFromPoint");
   input_api.owner = GetProcAddressW(ce, L"GetWindowThreadProcessId");
   input_api.key = GetProcAddressW(ce, L"GetAsyncKeyState");
+  input_api.dc = GetProcAddressW(ce, L"GetDC");
+  input_api.caps = GetProcAddressW(ce, L"GetDeviceCaps");
+  input_api.release_dc = GetProcAddressW(ce, L"ReleaseDC");
+  input_api.rect = GetProcAddressW(ce, L"GetWindowRect");
 }
 
 static int probe_owned(u32 now)
@@ -71,7 +79,7 @@ static void probe_geometry(probe_info *d)
 }
 
 /* Disconnected diagnosis is read-only. It never checks a map, sends an
- * event, reserves a trial or lends its result to a later live check. */
+ * event, reserves a trial or authorizes a later live check. */
 static u32 probe_inspect(const probe_identity *id, probe_info *d)
 {
   probe_load();
@@ -107,6 +115,103 @@ void carplay_probe_preflight(const probe_identity *id, probe_info *info)
   probe_inspect(id, info);
 }
 
+/* CP23 uses unsigned fields. Keep negative window origins distinct from
+ * missing observations by biasing only the origins of valid boxes. */
+static void display_size(int *v, int source, int w, int h)
+{
+  if (w < 1 || w > 65535 || h < 1 || h > 65535) return;
+  v[0] |= 64 << source;
+  v[1 + 2 * source] = w;
+  v[2 + 2 * source] = h;
+}
+
+static void display_box(int *v, int source, const int box[4])
+{
+  int *p = v + 5 + 4 * (source - 2);
+  if (box[0] < -32768 || box[0] > 32767 || box[1] < -32768 || box[1] > 32767 ||
+      box[2] < 1 || box[2] > 65535 || box[3] < 1 || box[3] > 65535) return;
+  v[0] |= 64 << source;
+  p[0] = box[0] + 32768;
+  p[1] = box[1] + 32768;
+  p[2] = box[2];
+  p[3] = box[3];
+}
+
+static POINT probe_point(int step)
+{
+  POINT pt = { 504 - step * 12, 484 };
+  return pt;
+}
+
+/* GUI thread only, outside the input lock. Read the six sources separately.
+ * No part of this snapshot approves a target, picks a scale or sends input. */
+void carplay_probe_display(const probe_identity *id, const display_boxes *boxes,
+                           const probe_info *preflight, u32 elapsed, int *v)
+{
+  enum { HORZ = 8, VERT = 10 }; /* GetDeviceCaps HORZRES / VERTRES */
+  memset(v, 0, DISPLAY_FIELDS * sizeof *v);
+  probe_load();
+  if (input_api.metric) {
+    probe_info sample = {0};
+    if (!preflight) probe_geometry(&sample);
+    const probe_info *m = preflight ? preflight : &sample;
+    v[0] |= 1;
+    display_size(v, 0, m->width, m->height);
+  }
+  if (input_api.dc && input_api.caps && input_api.release_dc) {
+    v[0] |= 2;
+    HDC dc = input_api.dc(0);
+    if (dc) {
+      int w = input_api.caps(dc, HORZ), h = input_api.caps(dc, VERT);
+      input_api.release_dc(0, dc);
+      display_size(v, 1, w, h);
+    }
+  }
+  HWND own = id->own_window;
+  if (input_api.rect) {
+    RECT r = {0};
+    v[0] |= 4;
+    if (own && input_api.rect(own, &r) && r.right > r.left && r.bottom > r.top) {
+      int box[] = { r.left, r.top, (int)((u32)r.right - (u32)r.left),
+                                 (int)((u32)r.bottom - (u32)r.top) };
+      display_box(v, 2, box);
+    }
+  }
+  if (boxes->qt_available) {
+    v[0] |= 8;
+    display_box(v, 3, boxes->qt);
+  }
+  if (boxes->layout_available) {
+    v[0] |= 16;
+    display_box(v, 4, boxes->layout);
+  }
+  int viewport[4];
+  if (screen_viewport(viewport, !preflight)) {
+    v[0] |= 32;
+    display_box(v, 5, viewport);
+  }
+  if (preflight) return;
+  v[23] = elapsed > 1000000 ? 1000000 : (int)elapsed;
+  /* Compare only against this view. All 21 fixed points can be queried
+   * without moving the pointer, even on a unit reporting 1 x 1. */
+  HWND fore = input_api.foreground ? input_api.foreground() : 0;
+  if (fore) v[21] |= 1;
+  if (!own) return;
+  if (fore == own) v[21] |= 2;
+  u32 gui = id->ce_id ? id->ce_id : id->qt_id;
+  if (gui && (!id->qt_id || gui == id->qt_id) && input_api.owner) {
+    u32 owner = input_api.owner(own, 0);
+    if (owner) v[21] |= 4;
+    if (owner == gui) v[21] |= 8;
+  }
+  if (input_api.at) {
+    v[21] |= 16;
+    for (int i = 0; i <= P_STEPS; ++i)
+      if (input_api.at(probe_point(i)) == own) ++v[22];
+    if (v[22] == P_STEPS + 1) v[21] |= 32;
+  }
+}
+
 /* No alternative identity is tried after a mismatch. A dialog can have
  * the same thread as the map, so require our Qt HWND too when available. */
 static int probe_target(int step)
@@ -128,8 +233,7 @@ static int probe_target(int step)
       input_api.owner(window, 0) != probe.gui) return P_FOCUS;
   d->checks |= C_OWNER;
   for (int i = step < 0 ? 0 : step; i <= (step < 0 ? P_STEPS : step); ++i) {
-    POINT pt = { 504 - i * 12, 484 };
-    if (input_api.at(pt) != window) return P_FOCUS;
+    if (input_api.at(probe_point(i)) != window) return P_FOCUS;
   }
   probe.window = window;
   d->checks |= C_PATH;
@@ -187,7 +291,7 @@ static void probe_contact(u32 down)
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
     probe.contact_tick = down;
-    if (probe.state == P_COUNT || (probe.mode == 2 && probe.contacts > 1))
+    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN || (probe.mode == 2 && probe.contacts > 1))
       probe_stop(GetTickCount(), P_EXTRA);
   }
   lock_out(&probe_lock);
@@ -200,14 +304,14 @@ static void probe_forward(u32 down)
   lock_out(&probe_lock);
 }
 
-void carplay_probe_begin(int mode, u32 now, const probe_identity *id)
+void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_reason)
 {
   probe_info info;
   u32 gui = probe_inspect(id, &info);
   lock_in(&probe_lock);
   memset(&probe, 0, sizeof probe);
   probe.mode = mode;
-  probe.state = P_COUNT;
+  probe.state = mode == PROBE_SCREEN ? P_OBSERVE : P_COUNT;
   probe.origin = now;
   probe.gui = gui;
   probe.info = info;
@@ -219,10 +323,15 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id)
   __atomic_store_n(&probe_owner_lost, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&probe_running, 1u, __ATOMIC_RELEASE);
   if (probe_owned(GetTickCount())) probe.caps |= 64;
-  int target = info.reason ? info.reason : probe_target(-1);
-  if (mode == 2) {
-    if (target) probe_stop(now, target);
-    else if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
+  /* A failed recheck at arm time can veto Auto, never authorize it. */
+  if (mode == 2 && arm_reason) {
+    probe_stop(now, arm_reason);
+  } else if (mode != PROBE_SCREEN) {
+    int target = info.reason ? info.reason : probe_target(-1);
+    if (mode == 2) {
+      if (target) probe_stop(now, target);
+      else if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
+    }
   }
   lock_out(&probe_lock);
 }
@@ -235,7 +344,8 @@ void carplay_probe_note(int event)
     ++probe.down_n;
     probe.held = 1;
     if (probe.mode == 1 && !probe.first) probe.first = now - probe.origin;
-    if (probe.state == P_COUNT || (probe.mode == 2 && (probe.down_n > 1 || !probe.sent)))
+    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN ||
+        (probe.mode == 2 && (probe.down_n > 1 || !probe.sent)))
       probe_stop(now, P_EXTRA);
   } else if (event == PROBE_MOVE) {
     ++probe.move_n;
@@ -258,6 +368,10 @@ static void probe_step(u32 now)
   if (probe.state >= P_DONE) return;
   u32 elapsed = now - probe.origin;
   if (!probe_owned(now)) { probe_stop(now, P_OWNER); return; }
+  if (probe.mode == PROBE_SCREEN) {
+    if (elapsed >= 10000) probe.state = P_DONE;
+    return;
+  }
   if (elapsed < 2000) {
     if (probe.mode == 2) {
       int reason = probe_target(0);
@@ -272,6 +386,7 @@ static void probe_step(u32 now)
     } else if (probe.mode == 1) probe.state = elapsed < 8000 ? P_DRAG : P_OBSERVE;
     return;
   }
+  if (probe.mode != 2) { probe_stop(now, P_INTERNAL); return; }
   /* Exactly one sample per GUI beat. Never compress overdue movements
    * into a burst. A stalled GUI has an independent release in probe_watch. */
   if (elapsed > 2800 || (!probe.sent && elapsed > 2150) ||
@@ -296,9 +411,10 @@ static void probe_step(u32 now)
   u32 tick = GetTickCount();
   if (tick - now > 50) { probe_stop(tick, P_LATE); return; }
   if (!probe_owned(tick)) { probe_stop(tick, P_OWNER); return; }
+  POINT pixel = probe_point(step);
   probe_input point = {
-    .x = ((504 - step * 12) * 65535 + 383) / (P_SCREEN_W - 1),
-    .y = (484 * 65535 + 511) / (P_SCREEN_H - 1),
+    .x = (pixel.x * 65535 + 383) / (P_SCREEN_W - 1),
+    .y = (pixel.y * 65535 + 511) / (P_SCREEN_H - 1),
     .flags = step ? 0x8001u : 0x8003u
   };
   ++probe.attempts;

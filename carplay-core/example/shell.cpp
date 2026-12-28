@@ -185,6 +185,10 @@ public:
     if (gui) {
       winId = (WinId)GetProcAddressW(gui, L"?winId@QWindow@@QBAIXZ");
       if (!winId) winId = (WinId)GetProcAddressW(gui, L"?winId@QWindow@@QBAKXZ");
+      windowBox[0] = (WindowInt)GetProcAddressW(gui, L"?x@QWindow@@QBAHXZ");
+      windowBox[1] = (WindowInt)GetProcAddressW(gui, L"?y@QWindow@@QBAHXZ");
+      windowBox[2] = (WindowInt)GetProcAddressW(gui, L"?width@QWindow@@QBAHXZ");
+      windowBox[3] = (WindowInt)GetProcAddressW(gui, L"?height@QWindow@@QBAHXZ");
     }
     /* Keep all Qt exports optional. Older builds never had to import
      * them to start, and the queued signal and timer work without them. */
@@ -221,11 +225,38 @@ public:
     return id;
   }
 
+  void readDisplay(const probe_identity &id, const probe_info *before, unsigned elapsed, int *out)
+  {
+    display_boxes boxes = {};
+    if (windowBox[0] && windowBox[1] && windowBox[2] && windowBox[3]) {
+      boxes.qt_available = 1;
+      for (int i = 0; i < 4; ++i) boxes.qt[i] = windowBox[i](view->window());
+    }
+    /* The no-SystemUI build uses a synthetic placement. Never report it. */
+    if (sysui && last.layoutState == 4) {
+      boxes.layout_available = 1;
+      boxes.layout[0] = last.x; boxes.layout[1] = last.y;
+      boxes.layout[2] = last.width; boxes.layout[3] = last.height;
+    }
+    carplay_probe_display(&id, &boxes, before, elapsed, out);
+  }
+
+  void publishDisplay(int bank, const int *values)
+  {
+    /* A one-based tag in the upper bits keeps consecutive zero values
+     * observable through the existing QVariant(int) bridge. */
+    for (int i = 0; i < DISPLAY_FIELDS; ++i)
+      set("displayWord", ((1 + bank * DISPLAY_FIELDS + i) << 20) | values[i]);
+  }
+
   void preflight()
   {
     probe_identity id = probeIdentity();
     probe_info d;
     carplay_probe_preflight(&id, &d);
+    int display[DISPLAY_FIELDS];
+    readDisplay(id, &d, 0, display);
+    publishDisplay(0, display);
     set("preflightApis", d.apis);
     set("preflightChecks", d.checks | (sawSyncId || __atomic_load_n(&syncThreads, __ATOMIC_RELAXED) ? 8 : 0));
     set("preflightRoute", d.route);
@@ -351,7 +382,7 @@ public:
     if (!probeActive()) return;
     if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
     carplay_probe_tick(now, stop);
-    int p[FPS_FIELDS - 152];
+    int p[24];
     carplay_probe_snapshot(p);
     updateProperty("probeReason", p[2], probeReason);
     updateProperty("probeState", p[1], probeState);
@@ -383,6 +414,11 @@ public:
       set("resultProbeAttempts", v->probe_attempts);
       set("resultProbeUpAttempts", v->probe_up_attempts);
       set("resultProbeRejected", v->probe_rejected);
+      if (v->state == FPS_IDLE && (v->probe_mode || publishedDisplay)) {
+        publishDisplay(1, v->display);
+        publishDisplay(2, v->display + DISPLAY_FIELDS);
+        publishedDisplay = v->probe_mode != 0;
+      }
     }
     set("testDuration", v->duration);
     set("testRemaining", v->remaining);
@@ -446,12 +482,18 @@ public:
              carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       preflight();
     }
-    else if (what == 8 && (v == 1 || v == 2) && hasProbe && last.layoutState == 4 &&
+    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN) && hasProbe && last.layoutState == 4 &&
              !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       /* Separate reservation from the ordinary duration and Start commands.
        * The local hold-to-start is required once more on the connected map. */
       fps_command(4, FPS_PROBE_SECONDS, carplay_size == 1 || carplay_size == 2);
       if (fps_status()->state == FPS_ARMED) {
+        /* A previous Refresh can belong to a different connection. */
+        probe_identity id = probeIdentity();
+        probe_info d;
+        carplay_probe_preflight(&id, &d);
+        readDisplay(id, &d, 0, beforeDisplay);
+        armReason = d.reason;
         profile = 0;
         hudMode = 0;
         probeMode = v;
@@ -476,7 +518,9 @@ public:
       if (probeMode) {
         probe_identity id = probeIdentity();
         probeSyncId = false;
-        carplay_probe_begin(probeMode, testStarted, &id);
+        carplay_probe_begin(probeMode, testStarted, &id, armReason);
+        readDisplay(id, 0, 0, liveDisplay);
+        recordedStart = false;
         probeBeat(GetTickCount());
       }
       readSample(testStarted, 0);
@@ -735,6 +779,19 @@ private:
       if (probeActive()) {
         carplay_probe_snapshot(values + 152);
         if (probeSyncId) values[169] |= 8;
+        /* Preserve Start in the first row. Only the read-only mode polls
+         * again. Never add diagnostic work to an automatic drag. */
+        if (probeMode == PROBE_SCREEN && recordedStart &&
+            (values[153] == 3 || values[153] == 4) && elapsed &&
+            !changing && shown && last.layoutState == 4 &&
+            carplay_link == LINK_PHONE && carplay_live == LIVE_YES)
+          readDisplay(probeIdentity(), 0, now - testStarted, liveDisplay);
+        if (elapsed) recordedStart = true;
+        static_assert(FPS_FIELDS == 176 + 2 * DISPLAY_FIELDS, "CP23");
+        for (int i = 0; i < DISPLAY_FIELDS; ++i) {
+          values[176 + i] = beforeDisplay[i];
+          values[176 + DISPLAY_FIELDS + i] = liveDisplay[i];
+        }
       }
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
@@ -849,6 +906,11 @@ private:
   EventType eventType = 0;
   typedef DWORD (*ThreadId)();
   typedef HWND (*WinId)(const QWindow *);
+  typedef int (*WindowInt)(const QWindow *);
+  WindowInt windowBox[4] = {};
+  int beforeDisplay[DISPLAY_FIELDS] = {}, liveDisplay[DISPLAY_FIELDS] = {};
+  int armReason = 0;
+  bool publishedDisplay = false, recordedStart = false;
   ThreadId threadId = 0, qtThreadId = 0;
   WinId winId = 0;
   bool sawSyncId = false, probeSyncId = false;

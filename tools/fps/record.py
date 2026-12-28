@@ -8,7 +8,8 @@ import re
 import struct
 import zlib
 
-from fps_schema import (BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
+from fps_schema import (BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, DISPLAY_SOURCES,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, LIVE_FIELDS,
                         FORMATS, GAP_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
                         PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, REASONS, ROUNDS, SOURCES, STOPS,
                         UPDATE_FIELDS, VERSIONS)
@@ -33,7 +34,7 @@ def parse_page(text):
     m = PAGE.fullmatch(text.strip())
     require(m, "CarPlay Full의 " + ", ".join(FORMATS) + " QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
-    require(len(number) == len(total) == (3 if fmt in ("CP19", "CP20", "CP21", "CP22") else 2))
+    require(len(number) == len(total) == (3 if "update_n" in FORMATS[fmt] else 2))
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
     try:
@@ -103,13 +104,38 @@ def validate_profile(row):
     require(request >= row["gap_retry_ms"] >= draw if row["gap_retries"] else not row["gap_retry_ms"])
 
 
-def validate_probe(row):
+def validate_display(row, fields):
+    """CP23 reports availability and valid measurements separately."""
+    values = [row[k] for k in fields]
+    mask = values[0]
+    flags, matches, elapsed = values[21:]
+    require(0 <= mask < 4096 and all(0 <= v <= 65535 for v in values[1:21]))
+    pos = 1
+    for i, source in enumerate(DISPLAY_SOURCES):
+        end = pos + (2 if source in ("metrics", "gdi") else 4)
+        if mask & (64 << i):
+            require(mask & (1 << i) and min(values[end-2:end]) > 0)
+        else:
+            require(not any(values[pos:end]))
+        pos = end
+    if fields == BEFORE_FIELDS:
+        require(not (flags or matches or elapsed))
+    require(0 <= flags < 64 and 0 <= matches <= 21 and elapsed >= 0)
+    require(not flags & 2 or flags & 1)
+    require(not flags & 8 or flags & 4)
+    require(not matches or flags & 16)
+    require(bool(flags & 32) == (matches == 21))
+
+
+def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
-    require(row["probe_mode"] in (1, 2) and 1 <= row["probe_state"] < len(PROBE_STATES))
+    require(row["probe_mode"] in (1, 2) or
+            (fmt == "CP23" and row["probe_mode"] == 3 and row["probe_state"] in (3, 4, 6)))
+    require(1 <= row["probe_state"] < len(PROBE_STATES))
     require(row["probe_reason"] < len(PROBE_REASONS) and row["probe_caps"] < 1 << len(PROBE_CAPS))
     require(row["probe_sent"] <= 32 and row["probe_up"] <= 1 and row["probe_active"] <= 1)
-    if row["probe_mode"] == 1:
+    if row["probe_mode"] != 2:
         require(not (row["probe_expected"] or row["probe_sent"] or row["probe_up"]))
     else:
         require(row["probe_expected"] == 22)
@@ -123,6 +149,9 @@ def validate_probe(row):
         require(not ups or sent > up)
         # Only UP can be retried. A failed DOWN or MOVE ends the drag.
         require(0 <= rejected - (ups - up) <= 1)
+    if fmt == "CP23":
+        validate_display(row, BEFORE_FIELDS)
+        validate_display(row, LIVE_FIELDS)
 
 
 def validate_row(row, fmt):
@@ -172,7 +201,7 @@ def validate_row(row, fmt):
     if "profile" in row:
         validate_profile(row)
     if "probe_mode" in row:
-        validate_probe(row)
+        validate_probe(row, fmt)
     if row["trial_stop"] <= 0:
         require(row["trial_before"] != 1 and row["stop_ms"] == -1)
     if row["trial_stop"] not in (3, 5):
@@ -210,7 +239,7 @@ class Pages:
         require(f"{zlib.crc32(data):08X}" == self.key, "검사값이 일치하지 않습니다. 초기화 후 다시 읽으세요.")
         signature, version, flags, seconds, n, intervals, p95, p99, seq = HEADER.unpack_from(data)
         require(signature == self.fmt.encode("ascii") and version == 1 and not flags & ~3)
-        require(seconds in ((10,) if self.fmt in ("CP21", "CP22") else (30, 60, 120)) and 1 <= n <= 121)
+        require(seconds in ((10,) if "probe_mode" in FORMATS[self.fmt] else (30, 60, 120)) and 1 <= n <= 121)
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
         fields = FORMATS[self.fmt]
@@ -218,7 +247,7 @@ class Pages:
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
             for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2),
-                                 (112, 3), (136, 2), (152, 2), (168, 1)):
+                                 (112, 3), (136, 2), (152, 2), (168, 1), (176, 3), (200, 3)):
                 if start == len(fields):
                     break
                 pos = read_group(data, pos, last, start, width)
@@ -236,6 +265,10 @@ class Pages:
                         require(row["probe_mode"] == last_probe["probe_mode"], "기록 중 터치 시험 방식이 바뀌었습니다.")
                         require(all(row[k] >= last_probe[k] for k in PROBE_COUNTERS if k in row),
                                 "터치 시험의 누적 횟수가 감소했습니다.")
+                        if self.fmt == "CP23":
+                            require(all(row[k] == last_probe[k] for k in BEFORE_FIELDS),
+                                    "연결 전에 기록한 화면 정보가 바뀌었습니다.")
+                            require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
                     last_probe = row
             require(end < seconds * 1000)
             end += row["span_ms"]
@@ -272,8 +305,8 @@ def scan_image(image):
 def read_file(name):
     path = Path(name)
     if path.suffix.lower() == ".txt":
-        # CP22 can use 181 lines of 614 characters plus CRLF and a UTF-8 BOM.
-        require(path.stat().st_size <= 112 * 1024, "텍스트 파일이 너무 큽니다.")
+        # CP23 can use 230 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        require(path.stat().st_size <= 144 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image
     if path.suffix.lower() in (".heic", ".heif"):

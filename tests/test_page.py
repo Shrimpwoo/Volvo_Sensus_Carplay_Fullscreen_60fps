@@ -3,6 +3,7 @@
 
   python carplay-core/build.py --app . && python tests/test_page.py [folder for screenshots]
   Set APP_PKG to the application root to check QML before packaging.
+  Set S90_TEST_FONT to a second installed family to check alternate text metrics.
 
 Needs PySide6. A PC has Qt 6, the unit Qt 5.1. carplay-core/tests/test_unit.py runs the program itself."""
 import os
@@ -60,6 +61,10 @@ def check(what, ok, seen=""):
 
 
 app = QGuiApplication(sys.argv[:1])
+if os.environ.get("S90_TEST_FONT"):
+    from PySide6.QtGui import QFont, QFontInfo
+    app.setFont(QFont(os.environ["S90_TEST_FONT"]))
+    check("requested test font is installed", QFontInfo(app.font()).family() == os.environ["S90_TEST_FONT"])
 qInstallMessageHandler(lambda kind, where, text: warnings.append(text))
 view = QQuickView()
 view.setResizeMode(QQuickView.SizeRootObjectToView)
@@ -696,7 +701,7 @@ check("no attempt is distinct from rejection", probe_text("Outcome") == "No inpu
 tap("probeInfo")
 check("saved checks are independent of current preflight", probe_text("Api0") == "Missing"
       and probe_text("Check3") == "Not checked" and not part("probeInfo").isVisible()
-      and "Not attempted" in probe_text("Release"))
+      and "Not attempted" in probe_text("Release") and not part("probeSwitch").isVisible())
 tap("testBack")
 tell(resultProbeState=7, resultProbeReason=9, resultProbeAttempts=1, resultProbeRejected=1,
      resultProbeApis=1023, resultProbeChecks=767)
@@ -736,6 +741,84 @@ check("a subsequent FPS result restores its original summary",
 tap("probeEntry"); tap("probeParked"); place(3); place(4); tap("fpsTest"); tap("probeEntry")
 check("changing the layout invalidates prior confirmation", not probe_arm.isEnabled())
 did("reopening after layout changes requests only new preflights", (10, 1), (10, 1))
+
+
+def display(bank, fields):
+    """Deliver 24 separate native integer property writes, including signed origins with a 32768 bias."""
+    assert len(fields) == 24
+    for i, value in enumerate(fields):
+        root.setProperty("displayWord", ((1 + bank * 24 + i) << 20) + value)
+    wait(30)
+
+
+origin = 32768
+before = [31 | (29 << 6), 1, 1, 0, 0, origin - 2, origin, 768, 1024, origin, origin, 768, 1024,
+          origin + 10, origin + 56, 748, 856, 0, 0, 0, 0, 0, 0, 0]
+connected = [4095, 768, 1024, 768, 1024, origin, origin, 768, 1024, origin, origin, 768, 1024,
+             origin + 10, origin + 56, 748, 856, origin, origin, 768, 1024, 63, 21, 9033]
+display(0, before)
+preflight(3, flags=30, route=2, size=(1, 1))
+look("Screen check - setup")
+check("one by one recommends a read-only check without arming it",
+      panel.property("probeChoice") == 3 and not probe_arm.isEnabled() and "Auto blocked" in probe_text("Result")
+      and "1 × 1" in probe_text("Outcome") and "10 s" in probe_text("Guide"))
+tap("probeInfo"); look("Screen check - unplugged")
+check("display details distinguish invalid, missing and unobserved sources",
+      part("probeDisplay").isVisible() and not part("probeChecks").isVisible()
+      and probe_text("Before0") == "1 × 1" and probe_text("Before1") == "No reading"
+      and probe_text("Before2") == "768 × 1024\n(-2, 0)" and probe_text("Before5") == "Unavailable"
+      and probe_text("Live0") == "—" and not part("probeTarget0").isVisible())
+tap("probeSwitch"); look("Screen check - input checks")
+check("the input view remains reachable", part("probeChecks").isVisible() and probe_text("Check1") == "1 × 1")
+tap("probeSwitch"); tap("probeInfo"); did("refresh requests only the read-only checks", (10, 1))
+check("refresh clears stale dimensions", not part("probeDisplay").isVisible() and probe_text("Before0") == "—")
+display(0, before)
+preflight(3, flags=30, route=2, size=(1, 1))
+tap("testBack"); tap("probeParked"); tap("probeAuto"); tap("probeParked"); tap("probeArm")
+check("a plausible Qt size cannot unlock auto", panel.property("probeChoice") == 2 and not probe_arm.isEnabled())
+tap("probeScreen")
+check("screen check still requires a fresh parked confirmation", not panel.property("parked") and not probe_arm.isEnabled())
+tap("probeParked"); tap("probeArm"); did("read-only mode arms independently", (8, 3))
+tell(testState=1, probeMode=3, testElapsed=0, probeState=0, probeReason=0)
+look("Screen check - armed")
+tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
+wait(550); look("Screen check - hold")
+tap("probeAction"); did("screen check requires the long hold on a live map")
+hold_down(); wait(1300); hold_up(); did("release starts the screen check", (9, 1))
+tell(testState=2, probeState=3)
+look("Screen check - active")
+check("the HUD asks for no touch while the screen is sampled", phase.property("text") == "Hands off · 10 s")
+tap("probeAction"); did("screen check supports the same local stop", (9, 0))
+display(1, before); display(2, connected)
+tell(testState=0, probeMode=0, live=0, car=1, videoFps=-1, pictureWidth=0, pictureHeight=0,
+     resultProbeMode=3, resultProbeChecks=30, resultProbeApis=959, resultProbeRoute=2,
+     resultProbeWidth=1, resultProbeHeight=1, resultProbeState=4, resultProbeReason=0)
+tap("fpsTest"); look("Screen check - result")
+check("screen results make no claim of a map response", "Read-only" in probe_text("Outcome")
+      and "compare" in probe_text("ResultDetail") and qr.isEnabled())
+tap("probeInfo"); look("Screen check - comparison")
+check("saved comparison has independent sources with absolute and relative origins",
+      probe_text("Before0") == "1 × 1" and probe_text("Live0") == "768 × 1024"
+      and probe_text("Live4") == "748 × 856\n(10, 56)" and probe_text("Live5") == "768 × 1024\n(0, 0)"
+      and [probe_text("Target%d" % i) for i in range(3)] == ["Match", "Match", "21 / 21"])
+display(0, [0] * 24)
+display(2, connected[:21] + [21, 18, 9900])
+look("Screen check - mismatch")
+check("partial path matches and mismatches remain visible after preflight changes", probe_text("Before0") == "1 × 1"
+      and [probe_text("Target%d" % i) for i in range(3)] == ["Mismatch", "Mismatch", "18 / 21"])
+tap("probeSwitch"); look("Screen check - independent input observations")
+check("screen check shows live observations separately from automatic guards",
+      [probe_text("Check%d" % i) for i in range(1, 5)] == ["768 × 1024", "Mismatch", "18 / 21", "Mismatch"]
+      and "Tap Display" in probe_text("Advice"))
+tap("probeSwitch")
+display(2, connected[:21] + [0, 0, 10000])
+check("unchecked target fields remain unknown", all(probe_text("Target%d" % i) == "Unknown" for i in range(3)))
+tap("probeSwitch"); tap("probeSwitch")
+check("recorded details have no refresh action", not part("probeInfo").isVisible() and part("probeDisplay").isVisible())
+did("display comparison never requests live data")
+display(1, [0] * 24); display(2, [0] * 24)
+check("a legacy result cannot inherit a previous display comparison", not part("probeSwitch").isVisible()
+      and not part("probeDisplay").isVisible() and part("probeChecks").isVisible())
 view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

@@ -43,6 +43,17 @@ PROBE_FIELDS = (
 PROBE_DETAIL_FIELDS = (
     "probe_apis probe_checks probe_route probe_width probe_height probe_attempts probe_up_attempts probe_rejected"
 ).split()
+# CP23 preserves both 24-value snapshots in wire order. Rectangles use
+# unsigned, offset-binary origins to keep -1 reserved for missing intervals.
+DISPLAY_SOURCES = ("metrics", "gdi", "window", "qt", "sysui", "gl")
+DISPLAY_FIELDS = ["mask"]
+for source in DISPLAY_SOURCES:
+    if source not in ("metrics", "gdi"):
+        DISPLAY_FIELDS.extend((source + "_x_bias", source + "_y_bias"))
+    DISPLAY_FIELDS.extend((source + "_w", source + "_h"))
+DISPLAY_FIELDS.extend(("target_flags", "path_matches", "ms"))
+BEFORE_FIELDS = ["before_" + name for name in DISPLAY_FIELDS]
+LIVE_FIELDS = ["live_" + name for name in DISPLAY_FIELDS]
 PROBE_COUNTERS = PROBE_FIELDS[4:12] + PROBE_DETAIL_FIELDS[5:]
 PROBE_APIS = ("SendInput", "GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
               "GetWindowThreadProcessId", "GetAsyncKeyState", "GetCurrentThreadId",
@@ -66,10 +77,11 @@ CP18_FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
 CP19_FIELDS = CP18_FIELDS + UPDATE_FIELDS
 CP20_FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
 CP21_FIELDS = CP20_FIELDS + PROBE_FIELDS
-FIELDS = CP21_FIELDS + PROBE_DETAIL_FIELDS
+CP22_FIELDS = CP21_FIELDS + PROBE_DETAIL_FIELDS
+FIELDS = CP22_FIELDS + BEFORE_FIELDS + LIVE_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
-           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": FIELDS}
+           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

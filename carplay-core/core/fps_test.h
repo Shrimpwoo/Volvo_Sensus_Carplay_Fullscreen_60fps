@@ -1,4 +1,4 @@
-/* Offline performance recorder. No text, identifiers, screen contents or touches. */
+/* Offline performance recorder. No text, identifiers, screen contents or touch coordinates. */
 #pragma once
 #ifdef __cplusplus
 extern "C" {
@@ -7,8 +7,10 @@ extern "C" {
 enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
 /* CP16 appends shared and direct swap counts, state, reason, pool, flags,
  * and the two pre-Start swap counts. CP17 keeps this layout and extends
- * the flags at index 77 from eight to thirteen bits. */
-enum { FPS_FIELDS = 80 };
+ * the flags at index 77 from eight to thirteen bits. CP18 adds one group
+ * at 80..95 for EGL object reuse, finish and touch timings, and the
+ * current direct import count. Gaps store -1 for every metric. */
+enum { FPS_FIELDS = 96 };
 enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;

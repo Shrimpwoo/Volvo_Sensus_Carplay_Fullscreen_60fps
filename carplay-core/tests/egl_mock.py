@@ -18,7 +18,10 @@ class Share:
     order = ""
     attempted = 0
     exports = set()
-    imports = 0
+    # The import survives a refill. Permission to sample its storage does not.
+    decoded_rows, displayed, image_context = {}, {}, {}
+    imports = destroys = targets = reuses = rechecks = blank_reuses = 0
+    CREATE_MS, DESTROY_MS, FINISH_MS = 3, 1, 2
     finish_errors = 0
     visible = 0
     last_row = None
@@ -36,6 +39,7 @@ class Share:
 
     @classmethod
     def import_image(cls):
+        global now
         assert (arg(1), arg(2)) == (0, 0x30B0)
         attributes = arg(4)
         if attributes:
@@ -50,33 +54,62 @@ class Share:
             else: assert attributes
         else:
             assert attributes, "a live OMX image must never be imported without PRESERVED"
-            if STORY in FINISH_ROUTES:
-                assert sum(a < cls.AT for a in cls.images.values()) <= 1, "stale loan after glFinish"
             if STORY in ("egl_direct_preserve", "route_bad_import"): return 0
-            owner = next(b for b, a in Decoder.client.items() if a == at)
-            assert h == 1296 and owner in Decoder.buffers[1]
-            # OMX can omit the last four rows of alignment padding from
-            # nFilledLen. The allocation still has to cover the entire pixmap.
-            assert h * 768 <= u32(owner + 12) - u32(owner + 0x14)
-            assert 768 * (864 + 428) <= u32(owner + 0x10)
+            cls.check_loan(at, h)
+            assert sum(a < cls.AT for a in cls.images.values()) < len(Decoder.buffers[1])
             cls.imports += 1
-            cls.dirty.add(at)
-        assert at not in cls.images.values(), "same buffer imported twice before release"
+            if STORY == "route_automatic": now += cls.CREATE_MS
+        assert at not in cls.images.values(), "duplicate EGLImage for one live allocation"
+        cls.image_context[at] = cls.context
         cls.serial += 1
         cls.images[cls.serial], cls.high[at] = at, h
         return cls.serial
 
     @classmethod
+    def check_loan(cls, address, height):
+        owner = next((b for b, a in Decoder.client.items() if a == address), None)
+        assert owner in Decoder.buffers[1], "drawing a cached texture while OMX owns the buffer"
+        # Check each new loan, even on cache hits. OMX may omit four rows of
+        # alignment padding from nFilledLen, but not from the allocation.
+        assert height == 1296 and height * 768 <= u32(owner + 12) - u32(owner + 0x14)
+        assert 768 * (864 + 428) <= u32(owner + 0x10)
+
+    @classmethod
     def safe(cls, a):
-        if a is not None and cls.busy.get(a, 0) > now:
-            cls.failed.append((now, cls.busy[a]))
+        if a in cls.busy:
+            cls.failed.append((now, a))
             raise AssertionError("app overwrote or released an image during GPU access")
+
+    @classmethod
+    def decoded(cls, address, row):
+        cls.safe(address)
+        if STORY in ("egl_direct_static_stale", "egl_direct_jitter_stale"):
+            # Adjacent outputs differ. Each address repeats its own detailed
+            # pattern for three full reuse cycles before the content changes.
+            slot = next(i for i, b in enumerate(Decoder.buffers[1]) if u32(b + 8) == address)
+            shift = 37 * slot + (93 if cls.reuses >= 3 * POOL_TARGET else 0)
+            row = bytes((7 * x + shift) % 251 for x in range(len(row)))
+            if STORY == "egl_direct_jitter_stale" and address in cls.displayed and cls.reuses < 3 * POOL_TARGET:
+                row = bytes(v + 1 for v in row)
+        if STORY == "egl_direct_reuse_blank" and address in cls.displayed and Decoder.made < 24:
+            row = bytes([row[0]]) * len(row)
+        cls.decoded_rows[address] = row[:748]
+        cls.dirty.add(address)
+        return row
 
     @classmethod
     def recycle(cls, address):
         if address is None: return
         cls.safe(address)
-        assert address not in cls.images.values(), "OMX recycled a borrowed buffer before texture/image release"
+        cls.decoded_rows.pop(address, None)
+        cls.dirty.discard(address)
+
+    @classmethod
+    def before_free(cls):
+        # This includes idle allocations already returned via FillThisBuffer.
+        assert not any(a < cls.AT for a in cls.images.values()), "decoder freed with cached EGLImages"
+        assert not any(a < cls.AT for a in cls.textures.values()), "decoder freed with cached textures"
+        assert not any(a < cls.AT for a in cls.busy), "decoder freed during GPU access"
 
     @classmethod
     def copy(cls, dst, src, n):
@@ -104,11 +137,18 @@ class Share:
         assert cls.uniform[3] == (top, h) and 0 <= start < end <= 856 and end - start == 16
         assert cls.order in ("rgba", "bgra")
         cls.reads += 1
+        reused = a in cls.displayed
+        if reused:
+            cls.rechecks += 1
+            assert cls.decoded_rows[a] != cls.displayed[a], "reuse probe must see a new frame"
+            assert cls.decoded_rows[a][0] != cls.decoded_rows[a][1], "blank loan cannot prove reuse"
         ok = (cls.order == "rgba") == (STORY == "egl_shared_order")
         broken = (STORY == "egl_shared_bad" or STORY == "egl_shared_update" and cls.reads > 4
                   or STORY == "egl_direct_bad" and a < cls.AT)
         def line(y):
             data = uc.mem_read(a + y * 768, 748)
+            if STORY in STALE_CASES and reused and y in (3, top + 3):
+                data = bytearray(cls.displayed[a])  # GPU still sees the previous loan
             if broken: return bytes([9]) * 748
             if not ok: data[0::4], data[2::4] = data[2::4], data[0::4]
             return data
@@ -133,6 +173,9 @@ class Share:
         global out_at, now
         cls.last = a = cls.textures[Textures.bound[0]]
         assert a in cls.images.values()
+        assert cls.image_context[a] == cls.context
+        direct = a < cls.AT
+        if direct: cls.check_loan(a, cls.high[a])
         source = Textures.programs[Textures.program]
         assert all(part in source for part in ("floor(v*size)", "size*0.5-1.0", "mix(mix(pair(", "1.596", "2.0172"))
         if cls.frame:
@@ -144,13 +187,11 @@ class Share:
         assert cls.uniform[2] == (748., 856.) and cls.uniform[3] == (cls.high[a] * 2 // 3, cls.high[a])
         assert arg(0) == 5 and arg(1) == 0 and arg(2) in (4, 6, 12)
         drawn["vertices"] = struct.unpack("<%df" % (2 * arg(2)), uc.mem_read(drawn["vertex_ptr"], 8 * arg(2)))
-        direct = a < cls.AT
-        if direct: assert a in Decoder.client.values()
         assert direct == BUILD_DIRECT, "a visible frame used the wrong EGL route"
         cls.visible += 1
         # No swap or HUD repaint authorizes recycle. Each draw needs a new
         # fence or a successful glFinish, including when fence creation fails.
-        cls.busy[a] = NEVER
+        cls.busy[a] = None
         if a in cls.dirty:
             cls.dirty.remove(a)
             cls.seen.append(a)
@@ -160,7 +201,17 @@ class Share:
             uv = bytes(uc.mem_read(a + (cls.high[a] * 2 // 3 + 3) * 768, 748))
             assert y == uv
             cls.last_row = y
-            if STORY == "egl_direct_flat": assert y == bytes([y[0]]) * 748
+            if direct:
+                assert y == cls.decoded_rows[a], "cached texture did not sample this decoder loan"
+                if a in cls.displayed:
+                    cls.reuses += 1
+                    if y[0] == y[1]: cls.blank_reuses += 1
+                    if STORY in STALE_CASES:
+                        if STORY == "egl_direct_jitter_stale":
+                            assert max(abs(u-v) for u,v in zip(cls.displayed[a], y)) <= 1, "stale image after jitter"
+                        else:
+                            assert cls.displayed[a] == y, "a changed loan with stale GPU pixels reached the screen"
+                cls.displayed[a] = y
             else: assert y == bytes((7 * i + y[0]) % 251 for i in range(748))
         if STORY == "egl_shared_slow": now += 25
         drawn["at"], drawn["n"], drawn["when"] = drawn["last"], drawn.get("n", 0) + 1, now
@@ -204,7 +255,13 @@ class Share:
         elif n == "eglDestroyImageKHR":
             a = cls.images.pop(arg(1))
             cls.safe(a)
+            context = cls.image_context.pop(a)
+            assert context == cls.context
             assert a not in cls.textures.values(), "texture was not detached first"
+            if a < cls.AT:
+                cls.destroys += 1
+                cls.displayed.pop(a, None)
+                if STORY == "route_automatic": now += cls.DESTROY_MS
             return 1
         elif n == "eglCreateSyncKHR":
             assert STORY not in FINISH_ROUTES
@@ -214,19 +271,23 @@ class Share:
             delay = 150 if STORY == "egl_direct_busy" else 40 if STORY in ("egl_direct_fence", "egl_shared_fence") else 0
             due = now + delay
             cls.pending[cls.serial] = (cls.last, due)
-            cls.busy[cls.last] = due
+            cls.busy[cls.last] = cls.serial
             return cls.serial
         elif n == "eglClientWaitSyncKHR":
-            due = cls.pending[arg(1)][1]
+            a, due = cls.pending[arg(1)]
             if now < due:
                 cls.timeouts += 1
                 return 0x30F5
+            # A due time alone does not prove the renderer waited. A repaint
+            # can supersede the fence, so only its latest wait releases it.
+            if cls.busy.get(a) == arg(1): del cls.busy[a]
             return 0x30F6
         elif n == "eglDestroySyncKHR":
             cls.pending.pop(arg(1))
             return 1
         elif n == "glFinish":
             cls.finishes += 1
+            if STORY == "route_finish60": now += cls.FINISH_MS
             if STORY == "egl_direct_finish_error" and cls.finishes == 12:
                 cls.finish_errors += 1
                 Textures.error = 0x0502
@@ -250,7 +311,10 @@ class Share:
             if arg(0) == 1: drawn["part"] = cls.uniform[1]
         elif n == "glEGLImageTargetTexture2DOES":
             assert Textures.active == 0
-            cls.textures[Textures.bound[0]] = cls.images[arg(1)]
+            a = cls.images[arg(1)]
+            assert Textures.bound[0] not in cls.textures and a not in cls.textures.values()
+            cls.textures[Textures.bound[0]] = a
+            if a < cls.AT: cls.targets += 1
             if STORY == "egl_shared_target": Textures.error = 0x0502
         elif n == "glGenFramebuffers": w32(arg(1), 9)
         elif n == "glBindFramebuffer": cls.frame = arg(1)
@@ -263,6 +327,7 @@ class Share:
             for j in range(arg(0)):
                 a = cls.textures.pop(u32(arg(1) + j * 4), None)
                 cls.safe(a)
+                if a is not None: assert cls.image_context[a] == cls.context
         elif n == "glDrawArrays" and (cls.frame or Textures.bound[0] in cls.textures): cls.draw()
         elif n == "glReadPixels":
             assert cls.frame == 9 and (arg(2), arg(3), arg(4), arg(5)) == (748, 16, 0x1908, 0x1401)

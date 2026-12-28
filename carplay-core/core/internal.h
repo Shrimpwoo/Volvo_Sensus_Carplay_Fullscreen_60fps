@@ -32,7 +32,7 @@ void video_drawn(void);                                /* the picture that video
 enum { PACKED, NO_ROWS, NO_SPARES, BAD_LAYOUT, LOAN_BUSY, TOO_SLOW, DRIVER_ERROR, WARMING, TRIAL_TIMEOUT,
        PADDED_COPY, COPY_LIMIT, PAD_BOUNDS };
 enum { TRANSFER_PACK, TRANSFER_TIGHT, TRANSFER_ROWS, TRANSFER_WIDE, TRANSFER_BULK };
-enum { MAX_PITCH = 832 };
+enum { MAX_PITCH = 832, OMX_BUFFER_LIMIT = 32 };
 enum { ROUTE_ROW, ROUTE_PAD, ROUTE_DIR, EGL_SHARED, EGL_DIRECT, ROUTES };
 void upload_clock_init(void);
 void upload_clock_begin(void);
@@ -42,7 +42,7 @@ typedef struct {
   int w, h, pitch, fresh, direct;
   u32 age, copy, path;
   u32 route, stream, number, received, decoded, valid;
-  u32 rows, token, extent, allocated;
+  u32 rows, token, extent, allocated, output_index;
 } video_frame;
 void video_egl(int mode);
 void video_gpu_hold(const video_frame *f);

@@ -1,4 +1,4 @@
-"""Offline decoder for CarPlay Full 0.1.12 through 0.1.17 diagnostic QR pages."""
+"""Offline decoder for CarPlay Full 0.1.12 through 0.1.18 diagnostic QR pages."""
 import argparse
 import os
 from pathlib import Path
@@ -11,6 +11,8 @@ from fps_schema import VERSIONS
 from record import PREFIXES, Pages, export, read_file, scan_image
 
 APP = "Sensus FPS Analyzer"
+VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP18"]
+FORMATS_TEXT = "·".join(reversed(VERSIONS))
 FROZEN = getattr(sys, "frozen", False)
 DEFAULT_DIR = (Path(sys.executable).parent if FROZEN else Path.cwd()) / "measurements"
 
@@ -25,7 +27,7 @@ def gui(target):
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title(APP + "   ·   CarPlay Full 0.1.12 – 0.1.17")
+    root.title(APP + "   ·   CarPlay Full " + VERSION_RANGE)
     root.geometry("780x580")
     root.minsize(720, 565)
     root.configure(bg="#0c141c")
@@ -65,7 +67,8 @@ def gui(target):
         for i in range(count):
             progress.create_rectangle(i*width, 0, (i+1)*width-2, 7, outline="",
                                       fill="#63e4bf" if i+1 in pages.parts else "#314354")
-        details["text"] = ("모든 페이지를 읽었습니다. 보고서에서 EGL_DIRECT 비율과 제로 카피 판정을 확인하세요." if ready and pages.fmt == "CP17" else
+        details["text"] = ("모든 페이지를 읽었습니다. EGLImage 재사용, glFinish와 터치 중 Qt 대기를 확인하세요." if ready and pages.fmt == "CP18" else
+                           "모든 페이지를 읽었습니다. 보고서에서 EGL_DIRECT 비율과 제로 카피 판정을 확인하세요." if ready and pages.fmt == "CP17" else
                            "모든 페이지를 읽었습니다. 보고서에서 EGL 사용 여부와 경로별 교환 장수를 확인하세요." if ready and pages.fmt == "CP16" else
                            "모든 페이지를 읽었습니다. 전송 시험과 복사 부하를 함께 분석할 수 있습니다." if ready and pages.fmt == "CP14" else
                            "모든 페이지를 읽었습니다." if ready else
@@ -133,7 +136,7 @@ def gui(target):
             elif image:
                 ingest([("클립보드", lambda: scan_image(image))])
             else:
-                note["text"] = "QR 이미지 또는 CP17, CP16, CP14, CP13, CP12 중 하나로 시작하는 텍스트를 먼저 복사하세요."
+                note["text"] = f"QR 이미지 또는 {FORMATS_TEXT} 중 하나로 시작하는 텍스트를 먼저 복사하세요."
         except Exception as err:
             messagebox.showerror(APP, str(err), parent=root)
 
@@ -171,7 +174,7 @@ def gui(target):
 
     body = panel(root)
     body.pack(fill="both", expand=True, padx=30, pady=22)
-    label(body, "CARPLAY FULL   /   0.1.12 – 0.1.17                 OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
+    label(body, f"CARPLAY FULL   /   {VERSION_RANGE}                 OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
     label(body, "Sensus  프레임 분석", 23, bold=True).pack(anchor="w", pady=(4, 6))
     label(body, "차량에서 FPS test → Show QR code를 열고 각 페이지를 한 장씩 촬영하세요.", 11, "#b5c9d6").pack(anchor="w")
     box = panel(body, "#172633", padx=20, pady=16)
@@ -210,8 +213,8 @@ def gui(target):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=APP)
-    parser.add_argument("photos", nargs="*", help="QR 사진 또는 CP17·CP16·CP14·CP13·CP12 텍스트 파일")
+    parser = argparse.ArgumentParser(description=APP + " · CarPlay Full " + VERSION_RANGE)
+    parser.add_argument("photos", nargs="*", help=f"QR 사진 또는 {FORMATS_TEXT} 텍스트 파일")
     parser.add_argument("--out", type=Path, default=DEFAULT_DIR)
     args = parser.parse_args()
     if not args.photos:

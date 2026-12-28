@@ -8,18 +8,18 @@ import re
 import struct
 import zlib
 
-from fps_schema import (BUFFER_RESULTS, CP17_FLAGS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
+from fps_schema import (BOTTLENECK_FIELDS, BUFFER_RESULTS, CP17_FLAGS, EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES,
                         FORMATS, REASONS, ROUNDS, STOPS, VERSIONS)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
 CHUNK = 370
-MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + len(fields) * 4)
+# CP16 onward allow four bytes for span, three for deltas in [-1000001, 1000001].
+MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + 4 +
+                                      (len(fields) - 1) * (3 if "egl_shared" in fields else 4))
              for fmt, fields in FORMATS.items()}
-# CP16/17 allow up to four bytes for span, three for other deltas in [-1000001, 1000001].
-MAX_BYTES["CP16"] = MAX_BYTES["CP17"] = HEADER.size + 121 * (10 + 4 + 79 * 3)
 PREFIXES = tuple(fmt + ":" for fmt in VERSIONS)
-PAGE = re.compile(r"(CP1[23467]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
+PAGE = re.compile(r"(" + "|".join(FORMATS) + r"):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
 
 
 def require(condition, message="지원되지 않거나 손상된 측정 데이터입니다."):
@@ -29,7 +29,7 @@ def require(condition, message="지원되지 않거나 손상된 측정 데이�
 
 def parse_page(text):
     m = PAGE.fullmatch(text.strip())
-    require(m, "CarPlay Full의 CP12, CP13, CP14, CP16 또는 CP17 QR 코드를 선택하세요.")
+    require(m, "CarPlay Full의 " + ", ".join(FORMATS) + " QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
@@ -84,13 +84,21 @@ def validate_row(row, fmt):
     require(row["buffer_result"] < len(BUFFER_RESULTS))
     require(row["trial_round"] < len(ROUNDS) and row["trial_stop"] < len(STOPS))
     require(row["trial_before"] <= 1)
-    if fmt in ("CP16", "CP17"):
+    if "egl_shared" in row:
         counts = [row[k] for k in ("direct", "packed", "egl_shared", "egl_direct")]
         require(min(counts) >= 0 and sum(counts) == row["swaps"], "EGL 및 기존 GL의 교환 장수 합계가 맞지 않습니다.")
         require(0 <= row["egl_state"] < len(EGL_STATES) and 0 <= row["egl_reason"] < len(EGL_REASONS))
-        flags = CP17_FLAGS if fmt == "CP17" else EGL_FLAGS
+        flags = EGL_FLAGS if fmt == "CP16" else CP17_FLAGS
         require(0 <= row["egl_pool"] < len(EGL_POOLS) and 0 <= row["egl_flags"] < 1 << len(flags))
         require(min(row["egl_pre_shared"], row["egl_pre_direct"]) >= 0)
+    if fmt == "CP18":
+        require(all(row[key] >= 0 for key in BOTTLENECK_FIELDS) and row["egl_cached"] <= 32)
+        for key in ("egl_create", "egl_destroy", "finish", "touch_queue", "touch_wait"):
+            n, total = row[key + "_n"], row[key + "_ms"]
+            require(n or total == 0)
+            if key + "_max_ms" in row:
+                peak = row[key + "_max_ms"]
+                require(peak <= total <= n * peak)
     if row["trial_stop"] <= 0:
         require(row["trial_before"] != 1 and row["stop_ms"] == -1)
     if row["trial_stop"] not in (3, 5):
@@ -135,16 +143,13 @@ class Pages:
         before_start = None
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
-            pos = read_group(data, pos, last, 0, 4)
-            if self.fmt != "CP12":
-                pos = read_group(data, pos, last, 32, 2)
-            if self.fmt in ("CP14", "CP16", "CP17"):
-                pos = read_group(data, pos, last, 48, 3)
-            if self.fmt in ("CP16", "CP17"):
-                pos = read_group(data, pos, last, 72, 1)
+            for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2)):
+                if start == len(fields):
+                    break
+                pos = read_group(data, pos, last, start, width)
             row = dict(zip(fields, last))
             validate_row(row, self.fmt)
-            if self.fmt in ("CP16", "CP17") and row["fps"] >= 0:
+            if "egl_shared" in row and row["fps"] >= 0:
                 snapshot = (row["egl_pre_shared"], row["egl_pre_direct"])
                 require(before_start is None or before_start == snapshot, "측정 시작 전 EGL 누적값이 바뀌었습니다.")
                 before_start = snapshot

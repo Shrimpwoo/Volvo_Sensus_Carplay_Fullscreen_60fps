@@ -26,10 +26,14 @@ def route_start(seconds):
 
 def direct_rows(rows):
     valid = [r for r in rows if r[0] <= 2500]
-    check("CP17 confirms direct-only policy and zero worker copies in every interval",
+    check("CP18 confirms direct-only policy and zero worker copies in every interval",
           valid and all(r[77] & 4096 and r[31] == r[73] and r[17] == r[18] == r[72] == r[78] == 0
                         and r[37] == r[38] == r[52] == r[54] == 0 for r in valid),
           [(r[31], r[37:39], r[52:55], r[72:]) for r in valid[:3]])
+    check("the cache never exceeds the output pool and touch delays count a subset of GUI samples",
+          all(0 <= r[95] <= POOL_TARGET and r[89] <= r[29] and r[92] <= r[30]
+              and r[91] <= r[90] and r[94] <= r[93] for r in valid),
+          [(r[29:31], r[88:]) for r in valid[:3]])
 
 
 def route_record():
@@ -41,6 +45,13 @@ def route_record():
         check_overlay("TIME over imported texture", 88, 0 if seconds < 0 else 288)
     check("EGL badge tracks imported images regardless of display cadence",
           props.get("otherFrames", 0) > 0 and "cost-cadence-or-delay" not in the_log(), props)
+    if STORY == "route_automatic" and BUILD_DIRECT:
+        # Force both destroy and create inside the capture, even if the first
+        # import or final cleanup happened outside its measurement window.
+        emit("sceneGraphInvalidated()")
+        advance(1300)
+        check("context replacement rebuilds six direct imports in one decoder",
+              Share.destroys == POOL_TARGET and Share.imports == 2 * POOL_TARGET and not Decoder.freed)
     Car.paused = True
     advance(220)
     first = len(Share.fresh)
@@ -67,9 +78,9 @@ def route_record():
     check("EGL swaps do not pollute GL upload, plane, texture or CPU samples",
           pure and all((r[9], r[13], r[14], r[15], r[16], r[25]) == (-1,-1,-1,-1,-1,0)
                        for r in pure), pure[:1])
-    check("CP17 attributes each fresh swap exactly once, including idle windows",
+    check("CP18 attributes each fresh swap exactly once, including idle windows",
           any(r[31] == 0 for r in rows) and all(r[17]+r[18]+r[72]+r[73] == r[31] for r in rows))
-    check("CP17 records the presented EGL path separately from legacy GL",
+    check("CP18 records the presented EGL path separately from legacy GL",
           any(r[73 if BUILD_DIRECT else 72] > 0 for r in pure) and (BUILD_DIRECT or all(r[73] == 0 for r in rows)),
           [r[72:] for r in rows])
     if abs(seconds) == 60:
@@ -79,19 +90,31 @@ def route_record():
     if BUILD_DIRECT:
         direct_rows(rows)
         capability = {"route_nosync": 0, "route_partial_sync": 0xB00}.get(STORY, 0xF00)
-        check("a verified direct import and the actual fence capabilities reach CP17",
+        check("a verified direct import and the actual fence capabilities reach CP18",
               active and all(r[74] == 3 and r[77] & 0xF3F == capability | 0x3F for r in active), [r[72:] for r in rows])
+        if STORY == "route_automatic":
+            check("CP18 records direct creation and destruction costs, excluding probe surfaces",
+                  sum(r[80] for r in rows) >= POOL_TARGET and sum(r[82] for r in rows) >= POOL_TARGET
+                  and all(r[80] + r[84] == r[73] and r[81] == r[80] * Share.CREATE_MS
+                          and r[83] == r[82] * Share.DESTROY_MS for r in rows),
+                  [r[80:85] for r in rows])
+        else:
+            check("warm imports are reused once per fresh swap and never for repaints",
+                  all(not r[80] and r[84] == r[73] for r in rows) and all(r[95] > 0 for r in active),
+                  [(r[73], r[80:85], r[95]) for r in rows])
+        check("Start and HUD repaints are not touches", all(not any(r[88:95]) for r in rows))
         if STORY in ("route_partial_sync", "route_export_sync"):
             check("advertised fence functions tried as DLL exports", Share.exports == set(SYNC_FUNCTIONS))
         if STORY == "route_mixed":
             check("short inputs are skipped while the next valid input still gets through",
                   any(0 < r[73] < r[2] and r[20] > 0 for r in rows), [r[:32] for r in rows])
     if STORY in FINISH_ROUTES:
-        check("CP17 reports synchronous completion when fences are unavailable",
+        check("CP18 reports synchronous completion when fences are unavailable",
               active and all(r[74] == (3 if BUILD_DIRECT else 2) and r[75] == 5 and r[77] & 128 for r in active),
               [r[72:] for r in rows])
     elif BUILD_DIRECT:
-        check("fence path uses no synchronous completion", all(not r[77] & 128 for r in pure))
+        check("fence path uses no synchronous completion",
+              all(not r[77] & 128 and not any(r[85:88]) for r in pure))
     if STORY == "route_gl_pause":
         check("a lower draw rate alone does not retire EGL", all(r[17]+r[18] == 0 for r in rows))
     if seconds == 30 and not BUILD_DIRECT:
@@ -106,7 +129,7 @@ def route_record():
         for i, (row, counts, lag) in enumerate(zip(rows, batches, delays), 1):
             j, a,b,c,d,e,n,match,invalid = map(int, counts)
             k, nd,md,xd,ng,mg,xg,nq,mq,xq = map(int, lag)
-            check("CP17 and log route totals agree", i == j == k and match == 1 and
+            check("CP18 and log route totals agree", i == j == k and match == 1 and
                   (a+b,c,d,e,n) == (row[18],row[17],row[72],row[73],row[31]))
             check("same valid samples at decoder output, submission, Qt swap",
                   nd == ng == nq == n-invalid and md <= mg <= mq and xd <= xg <= xq)
@@ -122,7 +145,20 @@ def route_record():
 def route_finish60():
     """One connection, manual Start and continuous video without fence support."""
     route_start(60)
-    advance(61000)
+    # Simulate a swipe after the warm-up. Inject delivery delay and a slower
+    # compositor through the swipe and release tail, then return to normal.
+    end = now + 61000
+    advance(2000)
+    delay = 4
+    PictureSignal.delay, Textures.rate = delay, 40
+    Car.touch(3, *[(400 - 5 * i, 500) for i in range(25)])
+    advance(3)
+    press(3, 1)
+    advance(240)
+    press(3, 0)
+    advance(800)
+    PictureSignal.delay = Textures.rate = Textures.next_render = 0
+    advance(end - now)
     check("full minute saved before unplug", now_is("testState", "resultPartial", "resultGaps", "testError")
           == (0, 0, 0, 0) and 60000 <= props["resultMs"] <= 61500, props)
     egl_disconnect()
@@ -132,6 +168,21 @@ def route_finish60():
           Decoder.allocated_pools == [6] and rows[0][79] > 0 and
           all(r[73] > 0 and r[74:78] == (3, 5, 1, 4096 + 128 + 63) for r in rows),
           [r[72:] for r in rows[:2]])
+    check("no image or texture churn after Start, including the final partial window",
+          Share.imports == Share.targets == Share.destroys == POOL_TARGET and Share.rechecks == 1
+          and all(not any(r[80:84]) and r[84] == r[73] and r[95] == POOL_TARGET for r in rows),
+          [(r[73], r[80:85], r[95]) for r in rows if any(r[80:84]) or r[84] != r[73] or r[95] != POOL_TARGET])
+    check("glFinish costs include repaints and update the sum and maximum in the current window",
+          any(r[85] > r[73] for r in rows)
+          and all(r[85] >= r[73] and r[86] == Share.FINISH_MS * r[85] and r[87] == Share.FINISH_MS for r in rows),
+          [(r[73], r[85:88]) for r in rows[:3]])
+    touch = [r[88:95] for r in rows if any(r[88:95])]
+    check("one press includes queue and render delays during the swipe and 150 ms after release only",
+          Car.fingers == [3] and len(Car.touches) == 25 and 1 <= len(touch) <= 2
+          and sum(t[0] for t in touch) == 1 and 17 <= sum(t[1] for t in touch) <= 26
+          and 12 <= sum(t[4] for t in touch) <= 18 and max(t[3] for t in touch) >= delay
+          and all(delay * t[1] <= t[2] <= t[1] * t[3] and t[5] <= t[4] * t[6] for t in touch)
+          and max(t[6] for t in touch) > 0, (Car.fingers, len(Car.touches), touch))
     export_qr()
 
 
@@ -157,9 +208,12 @@ def route_missing():
     else:
         check("legacy profile retains the reason with GL fallback",
               any(r[31] > 0 and r[74] == 4 and r[75] == 5 for r in rows))
-    check("CP17 never reports EGL use after rejection", not Share.fresh
+    check("CP18 never reports EGL use after rejection", not Share.fresh
           and all(r[72:74] == r[78:80] == (0, 0) and r[31] == r[17] + r[18] for r in rows),
           [r[72:] for r in rows])
+    if BUILD_DIRECT:
+        check("rejected imports leave no cache, reuse or finish samples",
+              all(not r[95] and not any(r[84:88]) for r in rows))
     export_qr()
 
 

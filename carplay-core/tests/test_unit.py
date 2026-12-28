@@ -21,7 +21,8 @@ STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale",
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
 STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14",
-                "recordrecover16", "recordrecover17", "recordflags16", "recordflags17", "recorderror"))
+                "recordrecover16", "recordrecover17", "recordrecover18", "recordflags16", "recordflags17",
+                "recordflags18", "recordinvalid18", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -265,7 +266,7 @@ class Decoder:
     use, open_ = "", 0
     pool_requests, allocated_pools = [], []
     allocation_failed = False
-    # A buffer is unavailable to GLES as soon as it is returned or released.
+    # Returning a buffer ends permission to draw, even if it stays imported.
     client = {}
 
     @classmethod
@@ -674,6 +675,7 @@ def on_call(_uc, at, _size, _):
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
         if STORY in POOLS: dec.ports[1][4:6] = [POOLS[STORY][0], 3]
         if STORY in EGL_CASES: dec.ports[1][4:6] = [3, 3]
+        if STORY == "egl_direct_pool8": dec.ports[1][4:6] = [8, 3]
         if BUILD_DIRECT and STORY in ("reorder_start", "reorder_stall"):
             dec.ports[1][4:6] = [6, 3]  # isolate reorder recovery from optional pool expansion
         if STORY == "tightpool": dec.ports[1][5] = 5
@@ -726,6 +728,7 @@ def on_call(_uc, at, _size, _):
                 omx_state(dec, 2)
     elif n == "omx.free":
         assert dec.state == 1
+        if EGL_MOCK: Share.before_free()
         b = arg(2)
         if arg(1): dec.recycle(b)
         dec.buffers[arg(1)].remove(b)
@@ -1052,13 +1055,15 @@ def decode(d_):
         out, p = d_.free_out.pop(0), d_.ports[1]
         assert out not in d_.client
         d_.client[out] = u32(out + 8)
+        row = bytes([d_.made % 251]) * p[14] if STORY == "egl_direct_flat" else bytes((7 * i + d_.made) % 251 for i in range(p[14]))
+        if EGL_MOCK and BUILD_DIRECT and p[15] == 864:
+            row = Share.decoded(d_.client[out], row)
         if STORY in DIRECT + WIDE and p[15] == 864:
             assert p[14:16] == [PITCH, 864] and p[6] == len(padded_picture)
             uc.mem_write(u32(out + 8), padded_picture)
         else:
             for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
             uc.mem_write(u32(out + 8) + p[14] * p[15], b"\xC0" * 8)
-        row = bytes([d_.made % 251]) * p[14] if STORY == "egl_direct_flat" else bytes((7 * i + d_.made) % 251 for i in range(p[14]))
         for at in (0, p[14] * p[15]): uc.mem_write(u32(out + 8) + at + p[14] * 3, row)
         Textures.decoded_at[d_.made % 251] = now
         # nAllocLen is absent on some headers. Use the known allocation size
@@ -1616,7 +1621,7 @@ def widecadence():
     check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
     Car.unplug(); advance(1500)
     rows = record_rows(30)
-    check("CP17 distinguishes a cadence loss from a slow transfer",
+    check("CP18 distinguishes a cadence loss from a slow transfer",
           any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
               and row[68] > 0 and row[69:72] == (-1, 1, 0) for row in rows), rows[-1:])
 
@@ -1855,7 +1860,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 83, props)
+    check("a bounded nonempty result is available", 1 <= total <= 99, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -1894,17 +1899,23 @@ def arm(seconds, expect_picture=True):
 
 def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
-    assert len(data) == 32 + 121 * 80 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
+    layout = struct.Struct("<96i")
+    assert len(data) == 32 + 121 * layout.size + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
-    check("CP17 header, CRC and 80-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x37315043, 1, abs(seconds), int(seconds < 0))
+    check("CP18 header, CRC and 96-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (0x38315043, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and (intervals > 0 or (BUILD_DIRECT and STORY in BLOCKED_ROUTES))
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
-    rows = list(struct.iter_unpack("<80i", data[32:32 + n * 80 * 4]))
+    rows = list(layout.iter_unpack(data[32:32 + n * layout.size]))
     valid = [row for row in rows if row[0] <= 2500]
     check("each swap has one route, flags fit 13 bits and pre-Start counts stay fixed",
           all(min(row[72:]) >= 0 and row[77] <= 8191 and row[17] + row[18] + row[72] + row[73] == row[31]
-              for row in valid) and len({row[78:] for row in valid}) <= 1, valid[:2])
+              for row in valid) and len({row[78:80] for row in valid}) <= 1, valid[:2])
+    check("CP18 counts, totals, peaks and cached objects are consistent",
+          all(max(r[80:]) <= 1000000 and r[95] <= 32 and (r[80] or not r[81]) and (r[82] or not r[83])
+              and all(r[j+2] <= r[j+1] <= r[j] * r[j+2] for j in (85, 89, 92))
+              for r in valid), [r[80:] for r in valid[:2]])
+    check("gaps only carry a duration", all(r[1:] == (-1,) * 95 for r in rows if r[0] > 2500))
     return rows
 
 
@@ -1925,6 +1936,11 @@ def start_manual(hidden, expect_picture=True):
 
 def recordmanual():
     global now
+    def released_tap(x, y):
+        sent = tap(x, y)
+        press(3, 0)
+        return sent
+
     arm(60)
     # The elapsed clock may be far past the selected duration on the first click.
     now += 61000; advance(1500)
@@ -1939,13 +1955,14 @@ def recordmanual():
     check("dragging off Start does not swipe the phone or start a test",
           not Car.touches and not Car.fingers and props["testState"] == 1, (Car.fingers, Car.touches))
     check("touches just outside Start and on the FPS badge still reach the phone",
-          tap(154, 88) and tap(82, 120) and tap(688, 88), Car.touches)
+          released_tap(154, 88) and released_tap(82, 120) and released_tap(688, 88), Car.touches)
+    advance(200)  # Let the touch sampling tail expire before Start.
     started = start_manual(False)
     advance(900)
     check("the timer advances from the button press", props["testElapsed"] == 1, props)
     press(6, 1); advance(1000)
     check("repeated Start cannot reset elapsed time", props["testElapsed"] == 2, props)
-    check("both noninteractive badges pass taps through", tap(688, 88) and tap(40, 88), Car.touches)
+    check("both noninteractive badges pass taps through", released_tap(688, 88) and released_tap(40, 88), Car.touches)
     Car.paused = True
     advance(started + 57200 - now)
     check("elapsed seconds keep advancing without fresh video",
@@ -1961,6 +1978,9 @@ def recordmanual():
     rows = record_rows(60)
     check("first sample excludes wait time and includes only post-click input",
           1000 <= rows[0][0] <= 1100 and 0 < rows[0][41] < 100, rows[0])
+    check("only two post-Start taps are counted and touch sampling ends on release",
+          sum(r[88] for r in rows) == 2 and any(r[89] and r[92] for r in rows)
+          and rows[0][88:95] == rows[-1][88:95] == (0,) * 7, [r[88:95] for r in rows if any(r[88:95])])
 
 
 def recordhidden():
@@ -2042,8 +2062,7 @@ def recordpartial():
     Car.unplug(); advance(1500)
     check("early unplug saves partial result with a gap",
           now_is("testState", "resultPartial", "resultGaps", "testError") == (0, 1, 1, 0), props)
-    check("missing diagnostic windows omit EGL counts and all other metrics",
-          any(row[0] > 2500 and row[1:] == (-1,) * 79 for row in record_rows(120)))
+    check("the long diagnostic window is stored as a gap", any(row[0] > 2500 for row in record_rows(120)))
     export_qr()
 
 
@@ -2087,9 +2106,10 @@ recordrecover13 = recordrecover14 = recordrecover
 
 def recordrecover16():
     # A full-size valid record and a newer, CRC-correct but impossible record.
-    # CP16 mixes four routes at first. CP17 uses direct imports exclusively.
-    magic = b"CP16" if STORY == "recordrecover16" else b"CP17"
-    block = bytearray(32 + 121 * 80 * 4)
+    # CP16 mixes four routes at first. CP17 and CP18 use direct imports exclusively.
+    magic = ("CP" + STORY[-2:]).encode()
+    layout = struct.Struct("<96i" if magic == b"CP18" else "<80i")
+    block = bytearray(32 + 121 * layout.size)
     struct.pack_into("<4s5I2i", block, 0, magic, 4, 120, 0, 121, 2789, 55, 66)
     for i in range(121):
         row = [-1] * 80
@@ -2104,38 +2124,52 @@ def recordrecover16():
         else:
             row[51:55] = [0, 0, 0, 0]
             row[72:] = [0, 30 if not i else 46 * (i % 2), 3, 0, 1, 4096 | 3840 | 63, 0, 13]
+        if magic == b"CP18":
+            # The first mask sets all sixteen bits. Alternate busy and idle
+            # windows while six imports remain cached in both.
+            if not i:
+                row.extend([6, 21, 6, 15, 24, 30, 92, 5, 7, 7, 54, 17, 7, 25, 7, 6])
+            else:
+                frames = row[73]
+                row.extend([0, 0, 0, 0, frames, frames, 2 * frames, 2 if frames else 0] + [0] * 7 + [6])
         row[31] = row[17] + row[18] + row[72] + row[73]
         row[6] = round(row[31] * 1000 / row[0])
         if mixed:
             row[9], row[13], row[16], row[40], row[47] = 18, 8, 2, 8, 18
-        struct.pack_into("<80i", block, 32 + i * 320, *row)
+        layout.pack_into(block, 32 + i * layout.size, *row)
     put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
     struct.pack_into("<I", block, 4, 5)
     struct.pack_into("<I", block, 28, 99)
-    struct.pack_into("<I", block, 32 + 120 * 320 + 79 * 4, 14)
+    field, bad = (95, 33) if magic == b"CP18" else (79, 14)
+    struct.pack_into("<I", block, 32 + 120 * layout.size + field * 4, bad)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check(f"restore all 121 {magic.decode()} rows and reject a changed pre-Start snapshot",
+    check(f"restore all 121 {magic.decode()} rows and reject an invalid final row",
           now_is("resultSamples", "resultMs", "resultAvg10", "resultPartial", "resultP99") ==
           (121, 120000, 233, 0, 66), props)
     export_qr()
-    if magic == b"CP16":
+    expected = {b"CP16": "eb95c9e2c25b93bb52f9c8099cf9af8627869cc6f3bc869d8cb697ac83a7e443",
+                b"CP17": "b04e553abc4d0b7c47116b995167cd11e73069eccd662c7a8ec6c51e8089c325"}
+    if magic in expected:
         digest = hashlib.sha256()
         for page in range(1, props["resultPages"] + 1):
             with open(os.path.join(UNIT, "pages", "%02d.png" % page), "rb") as f:
                 digest.update(f.read())
-        check("all CP16 pages match the original release",
-              digest.hexdigest() == "eb95c9e2c25b93bb52f9c8099cf9af8627869cc6f3bc869d8cb697ac83a7e443",
-              digest.hexdigest())
+        check(f"all {magic.decode()} pages match the original release",
+              digest.hexdigest() == expected[magic], digest.hexdigest())
 
 
-recordrecover17 = recordrecover16
+recordrecover17 = recordrecover18 = recordrecover16
 
 
 def recordflags16():
-    # Same slot size, different highest valid flag bits. Both CRCs are valid.
-    magic, limit = (b"CP16", 255) if STORY == "recordflags16" else (b"CP17", 8191)
-    block = bytearray(32 + 121 * 80 * 4)
+    magic = ("CP" + STORY[-2:]).encode()
+    limit = 255 if magic == b"CP16" else 8191
+    block = bytearray(32 + 121 * (96 if magic == b"CP18" else 80) * 4)
+    if magic == b"CP18":
+        # A valid triple whose count times peak overflows a 32-bit int.
+        struct.pack_into("<3i", block, 32 + 85 * 4, 1000000, 1000000, 1000000)
+        struct.pack_into("<I", block, 32 + 95 * 4, 32)
     for seq in (1, 2):
         struct.pack_into("<4s5I2i", block, 0, magic, seq, 60, 0, 1, 0, -1, -1)
         struct.pack_into("<I", block, 32, 999 + seq)
@@ -2147,7 +2181,25 @@ def recordflags16():
           now_is("resultSamples", "resultMs") == (1, 1000), props)
 
 
-recordflags17 = recordflags16
+recordflags17 = recordflags18 = recordflags16
+
+
+def recordinvalid18():
+    # Both CRCs are valid. The first total exceeds count * peak. The second
+    # row is a gap carrying an object count instead of a missing value.
+    for seq in (1, 2):
+        block = bytearray(32 + 121 * 96 * 4)
+        struct.pack_into("<4s5I2i", block, 0, b"CP18", seq, 60, 0, 1, 0, -1, -1)
+        if seq == 1:
+            struct.pack_into("<I", block, 32, 1000)
+            struct.pack_into("<2i", block, 32 + 68 * 4, -1, -1)
+            struct.pack_into("<3i", block, 32 + 92 * 4, 2, 3, 1)
+        else:
+            struct.pack_into("<96i", block, 32, 2501, *([-1] * 94), 0)
+        put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
+    start(); place(4); advance(1000)
+    check("invalid touch timings and populated gap metrics cannot be restored",
+          now_is("resultSamples", "resultPages") == (0, 0), props)
 
 
 def recorderror():

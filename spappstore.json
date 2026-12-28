@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.17",
-      "versionCode": 19,
-      "summary": "IHU 3.2. EGL_DIRECT only at 748x856. No fallback if import fails. CP17 QR reports swaps and GPU sync. Close Lysview. Rollback in Versions.",
+      "version": "0.1.18",
+      "versionCode": 20,
+      "summary": "IHU 3.2. EGL_DIRECT only at 748x856. Reuses EGLImages. CP18 QR measures GPU and touch delays. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.17.zip",
-      "size": 114198,
-      "sha256": "9ca26d4b746f7e24fa07878ce04f09af2b4d10d1f49c15348336c8272977e891",
+      "url": "packages/0x000000DB-0.1.18.zip",
+      "size": 116074,
+      "sha256": "01b96614b797d95b45150939db124c31f2922a2c5cec9eb9d95a1041317ba813",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.17",
+          "versionCode": 19,
+          "url": "packages/0x000000DB-0.1.17.zip",
+          "size": 114198,
+          "sha256": "9ca26d4b746f7e24fa07878ce04f09af2b4d10d1f49c15348336c8272977e891",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.16",
           "versionCode": 18,

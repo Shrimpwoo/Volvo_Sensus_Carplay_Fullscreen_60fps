@@ -2,14 +2,14 @@
  * Adapted from nis057489/Sensus-CarPlay-Core@460f10a4a0f9149c384a7d5e0751bf88496d4f23
  * core/{shared,display,screen}.c. GPL-2.0, see ../NOTICE.txt and ../LICENSE.
  *
- * Only the program address of a pixmap allocated to this app, or a live
- * loan from this decoder, may back an image. No display layer, register,
+ * Only the program address of a pixmap allocated to this app, or a buffer
+ * allocated to this decoder, may back an image. No display layer, register,
  * kernel memory mapping, or physical address is used here.
  *
- * The render thread is the single owner of all GL objects. A submitted loan
- * survives until a fence or glFinish confirms completion AND texture and image
- * have been detached. A timeout never completes a loan. Repaints use the
- * current picture, and the asynchronous path also holds its predecessor.
+ * Only the render thread uses GL. A view lives for an OMX allocation, a
+ * token for one completed frame. Only a live loan can be sampled. A fence
+ * or glFinish must complete before returning the loan for refill. All
+ * cached views must be detached before OMX frees the underlying storage.
  */
 #include "egl_path.h"
 #if S90_SHARED
@@ -23,8 +23,8 @@ enum {
   COMPLETE = 0x8cd5, RGBA = 0x1908, BYTE_TYPE = 0x1401, FLOAT_TYPE = 0x1406, STRIP = 5,
   ARRAY_BUFFER = 0x8892, ATTRIB_BUFFER = 0x889f, ATTRIB_POINTER = 0x8645,
   ATTRIB_SIZE = 0x8623, ATTRIB_STRIDE = 0x8624, ATTRIB_TYPE = 0x8625, ATTRIB_NORMALIZED = 0x886a,
-  PACK_ALIGNMENT = 0x0d05, SHARES = 4, LOANS = 3, STRIDE = 768, Y_ROWS = 896,
-  ALL_ROWS = Y_ROWS * 3 / 2, TEST_H = 16
+  PACK_ALIGNMENT = 0x0d05, SHARES = 4, STRIDE = 768, Y_ROWS = 896,
+  ALL_ROWS = Y_ROWS * 3 / 2, TEST_H = 16, SAMPLE_STEP = 34
 };
 
 /* Resolve optional functions separately from the 0.1.14 renderer. No float
@@ -174,6 +174,8 @@ typedef struct {
 static journal share = { L"s90-egl-share-try", L"s90-egl-share-twice", L"s90-egl-share-good", L"s90-egl-share-bad16", 0,0,0,0 };
 static journal direct = { L"s90-egl-direct-try", L"s90-egl-direct-twice", L"s90-egl-direct-good", L"s90-egl-direct-bad16", 0,0,0,0 };
 static int pending, can_direct;
+static u32 imports;
+u32 egl_cached(void) { return __atomic_load_n(&imports,__ATOMIC_ACQUIRE); }
 int egl_testing(void) { return testing; }
 int egl_pending(void) { return __atomic_load_n(&pending,__ATOMIC_ACQUIRE); }
 int egl_can_direct(void) { return __atomic_load_n(&can_direct,__ATOMIC_ACQUIRE); }
@@ -208,6 +210,7 @@ static int permitted(journal *j)
     j->denied = 1;
   } else {
     j->denied = mark(j->bad,-1);
+    if (j == &direct && mark(L"s90-egl-reuse-bad18",-1)) j->denied = 1;
     if (!j->denied && mark(j->once,-1))
       j->denied = mark(j == &share ? L"s90-egl-share-bad" : L"s90-egl-direct-bad",-1);
     LOG("[egl] cache route=%d good=%d bad=%d",j == &direct ? EGL_DIRECT : EGL_SHARED, mark(j->good,-1),j->denied);
@@ -265,13 +268,16 @@ static const char *const fragments[] = { SHADER("bgra"), SHADER("rgba") };
 
 typedef struct {
   void *surface, *image, *sync;
-  u32 texture, address, rows, stream, token, descriptor[8], pixmap[4];
+  u32 texture, address, rows, stream, token, allocated, descriptor[8], pixmap[4];
+#if S90_DIRECT
+  u8 initial[FULL_H / TEST_H][(FULL_W + SAMPLE_STEP - 1)/SAMPLE_STEP];
+#endif
   int uncertain;
 } slot;
 static struct {
   void *display, *context;
-  slot shared[SHARES], loan[LOANS], *current, *previous, *bound;
-  u32 program, target, fb, verified, checks, copied, lent;
+  slot shared[SHARES], output[OMX_BUFFER_LIMIT], *current, *previous, *bound;
+  u32 program, target, fb, verified, checks, copied, lent, used, reuse_checked;
   int part, size, rows, ready, disabled, looks, order;
 } g;
 
@@ -489,6 +495,13 @@ static int test(slot *s, int end, const video_frame *loan)
   return match;
 }
 
+static void finish_read(slot *s)
+{
+  u32 start = GetTickCount();
+  glFinish();
+  if (s->token) screen_egl_cost(COST_FINISH,start,GetTickCount()-start);
+}
+
 /* A slot can return to the CPU only when the fence for its LAST draw has
  * signalled. glFinish is an error path for a missing fence (or failed
  * readback). Drivers without fences complete every draw in egl_submit.
@@ -497,7 +510,7 @@ static int signalled(slot *s, u64 wait_ns)
 {
   if (s->uncertain) {
     if (s->uncertain > 1 || !current()) return 0;
-    glFinish();
+    finish_read(s);
     if (error() || !current()) { s->uncertain = 2; return 0; }
     s->uncertain = 0;
   }
@@ -509,7 +522,18 @@ static int signalled(slot *s, u64 wait_ns)
   return 1;
 }
 
-static int detach(slot *s)
+/* The idle view has no token. It must not be sampled again until OMX
+ * hands us a new completed frame from that same allocation. */
+static void retire(slot *s)
+{
+  if (s->token) {
+    u32 token = s->token;
+    s->token = 0;
+    video_gpu_done(s->stream,token);
+  }
+}
+
+static int destroy(slot *s)
 {
   if (s->sync || s->uncertain) return 0;
   if (s->texture) {
@@ -520,22 +544,30 @@ static int detach(slot *s)
   if (s->image) {
     if (!api.end(g.display,s->image)) return 0;
     s->image = 0;
+    if (!s->surface) __atomic_sub_fetch(&imports,1u,__ATOMIC_RELEASE);
   }
   if (s->surface) api.release(s->surface);
-#if S90_DIRECT
-  if (s->token) video_gpu_done(s->stream,s->token);
-#endif
+  retire(s);
   memset(s,0,sizeof *s);
   return 1;
+}
+
+static int detach(slot *s)
+{
+  if (!s->image || s->surface) return destroy(s);
+  u32 start = GetTickCount();
+  int ok = destroy(s);
+  screen_egl_cost(COST_DESTROY,start,GetTickCount()-start);
+  return ok;
 }
 
 void egl_poll(void)
 {
   if (!g.ready || g.disabled) return;
   if (!current()) { g.disabled = 1; allow_direct(0); return; }
-  for (int i = 0; i < LOANS; ++i) {
-    slot *s = g.loan + i;
-    if (s->token && s != g.current && s != g.previous && signalled(s,0) && !detach(s)) g.disabled = 1;
+  for (u32 i = 0; i < g.used; ++i) {
+    slot *s = g.output + i;
+    if (s->token && s != g.current && s != g.previous && signalled(s,0)) retire(s);
   }
   for (int i = 0; i < SHARES; ++i) {
     slot *s = g.shared + i;
@@ -553,8 +585,8 @@ int egl_close(void)
   if (!current()) { allow_direct(0); return 0; }
   error();
   int drained = 1;
-  for (int i = 0; i < LOANS; ++i) {
-    slot *s = g.loan + i;
+  for (u32 i = 0; i < g.used; ++i) {
+    slot *s = g.output + i;
     if (!signalled(s,2000000) || !detach(s)) drained = 0;
   }
   for (int i = 0; i < SHARES; ++i) {
@@ -656,6 +688,27 @@ static int sample(const video_frame *f)
   }
   return last;
 }
+/* Static screens can match a stale snapshot across many refills. Only
+ * read back a reused view once the same allocation has changed. */
+static int changed_band(slot *s, const video_frame *f, int hit)
+{
+  for (int y = 0; y <= FULL_H - TEST_H; y += TEST_H) {
+    const u8 *line = f->y + (y+3)*STRIDE;
+    int low = 255, high = 0, changes = 0;
+    u8 *initial = s->initial[y/TEST_H];
+    for (int x = 0; x < FULL_W; x += SAMPLE_STEP) {
+      int value = line[x];
+      if (!hit) { initial[x/SAMPLE_STEP] = (u8)value; continue; }
+      /* Ignore isolated noise and differences below the RGB tolerance. */
+      int delta = value - initial[x/SAMPLE_STEP];
+      if (delta >= 5 || delta <= -5) ++changes;
+      if (value < low) low = value;
+      if (value > high) high = value;
+    }
+    if (changes >= 2 && high-low > 40) return y+TEST_H;
+  }
+  return 0;
+}
 static void take(slot *s, const video_frame *f)
 {
   s->stream = f->stream;
@@ -668,13 +721,12 @@ static int direct_bind(const video_frame *f, int height)
   issue = E_SOURCE;
   if (f->route != EGL_DIRECT || !egl_can_direct() || f->pitch != STRIDE ||
       f->allocated < STRIDE * f->rows * 3/2 || direct.denied) return 0;
-  slot *s = 0;
-  for (int i = 0; i < LOANS; ++i) {
-    slot *b = g.loan+i;
-    if (!b->token && !b->image) s = b;
-    else if (b->address == (u32)f->y) return 0;
-  }
-  if (!s) { issue = E_BIND; return EGL_BUSY; }
+  if (f->output_index >= OMX_BUFFER_LIMIT) return 0;
+  slot *s = g.output + f->output_index;
+  int hit = s->image != 0;
+  if (s->token || s->sync || s->uncertain || s == g.current || s == g.previous ||
+      (hit && (!s->texture || s->stream != f->stream || s->address != (u32)f->y ||
+               s->rows != f->rows || s->allocated != f->allocated))) return 0;
   int end = 0;
   if (g.verified != f->stream) {
     /* A blank loading screen must not disable import for the whole drive. */
@@ -690,15 +742,39 @@ static int direct_bind(const video_frame *f, int height)
     }
     if (!begin(&direct)) { issue = E_JOURNAL; allow_direct(0); return 0; }
   }
-  glActiveTexture(TEXTURE0);
-  if (image(s,(u32)f->y,f->rows) && (!end || test(s,end,f)) && bind(s,height,FULL_H)) {
-    if (end) LOG("[egl] direct verified stream=%u checks=%u",f->stream,g.checks);
+  if (!g.reuse_checked) {
+    int changed = changed_band(s,f,hit);
+    if (changed) { end = changed; testing = 1; }
+  }
+  int ok = hit;
+  if (!hit) {
+    if (g.used <= f->output_index) g.used = f->output_index + 1;
+    s->stream = f->stream;
+    s->allocated = f->allocated;
+    glActiveTexture(TEXTURE0);
+    u32 start = GetTickCount();
+    ok = image(s,(u32)f->y,f->rows);
+    if (s->image) __atomic_add_fetch(&imports,1u,__ATOMIC_RELEASE);
+    screen_egl_cost(COST_CREATE,start,GetTickCount()-start);
+  }
+  if (ok && (!end || test(s,end,f)) && bind(s,height,FULL_H)) {
+    if (end) {
+      if (hit) g.reuse_checked = 1;
+      LOG("[egl] direct verified stream=%u checks=%u reused=%d",f->stream,g.checks,hit);
+    }
+    if (hit) screen_egl_cost(COST_REUSE,GetTickCount(),0);
     g.verified = f->stream;
     g.bound = s;
     return EGL_DIRECT;
   }
   issue = E_IMPORT;
-  egl_result(EGL_DIRECT,0);
+  if (hit) {
+    /* Keep a reuse failure separate from the 0.1.17 import journal. */
+    direct.denied = 1;
+    allow_direct(0);
+    mark(L"s90-egl-reuse-bad18",1);
+    if (direct.active) { mark(direct.attempt,0); direct.active = 0; }
+  } else egl_result(EGL_DIRECT,0);
   error();
   if (!signalled(s,0) || !detach(s)) {
     /* Context loss cannot release an outstanding failed import. */
@@ -765,7 +841,7 @@ int egl_submit(const video_frame *f)
   s->uncertain = 1;
   if (current() && !error()) {
     if (synchronous && (s->surface || s->token) && !s->sync) {
-      glFinish();
+      finish_read(s);
       if (!error() && current()) s->uncertain = 0;
     } else if (!synchronous && (!s->sync || api.discard(g.display,s->sync))) {
       s->sync = api.fence(g.display,FENCE,0);
@@ -790,7 +866,7 @@ int egl_submit(const video_frame *f)
     g.current = s;
     /* Release a retired loan here when it really is complete. Waiting
      * for the next draw would consume the last spare OMX buffer. */
-    if (retired && retired->token && signalled(retired,0) && !detach(retired)) g.disabled = 1;
+    if (retired && retired->token && signalled(retired,0)) retire(retired);
   }
   return 1;
 }

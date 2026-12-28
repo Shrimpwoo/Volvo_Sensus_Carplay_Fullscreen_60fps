@@ -12,10 +12,11 @@ if BUILD_DIRECT and BUILD_REORDER:
 STORIES.extend(REORDER_CASES)
 STORIES.append("decoder_callbacks")
 if BUILD_DIRECT:
-    STORIES.append("egl_direct_late_close")
-    EGL_CASES += ("egl_direct_late_close",)
-    WIDE += ("egl_direct_late_close",)
-    NATIVE += ("egl_direct_late_close",)
+    CLOSE_CASES = ("egl_direct_late_close", "egl_direct_idle_close")
+    STORIES.extend(CLOSE_CASES)
+    EGL_CASES += CLOSE_CASES
+    WIDE += CLOSE_CASES
+    NATIVE += CLOSE_CASES
 order_calls = []
 
 
@@ -140,15 +141,16 @@ def egl_direct_late_close():
     advance(3200)
     Car.paused = True
     advance(150)
-    borrowed = set(Share.images.values()).intersection(Decoder.client.values())
-    check("a live direct loan when rendering stops", borrowed and any(d for _, d in Share.fresh[first:]))
+    borrowed = {a for a, _ in Share.pending.values() if a < Share.AT}
+    check("a live direct loan and idle cache entries when rendering stops",
+          borrowed and borrowed < Share.displayed.keys() and borrowed.issubset(Decoder.client.values())
+          and any(d for _, d in Share.fresh[first:]))
     release_at = now + 1600
 
     def delay(sync):
         address, _ = Share.pending[sync]
         if address in borrowed:
             Share.pending[sync] = (address, release_at)
-            Share.busy[address] = release_at
 
     for sync in Share.pending:
         delay(sync)
@@ -170,3 +172,32 @@ def egl_direct_late_close():
     check("signalled late fences retire the component without a reconnect",
           Decoder.freed == 2 and not any(Decoder.buffers.values()) and
           not (Decoder.client or Share.images or Share.pieces or Share.pending or Share.failed or Share.finishes))
+
+
+def egl_direct_idle_close():
+    """An idle cached allocation alone must also delay OMX_FreeBuffer."""
+    connected()
+    live()
+    advance(1600)
+    Car.paused = True
+    advance(150)
+    idle = next(a for a in Share.displayed if a not in Decoder.client.values())
+    release_at = now + 1600
+    original = Share.call
+
+    def delayed_destroy(name):
+        if name == "eglDestroyImageKHR" and Share.images[arg(1)] == idle and now < release_at:
+            return 0
+        return original(name)
+
+    Share.call = staticmethod(delayed_destroy)
+    Car.unplug()
+    advance(1100)
+    check("one idle EGLImage retains its pool after every active fence and texture has gone",
+          list(Share.images.values()) == [idle] and not (Share.busy or Share.pending or Share.textures)
+          and not Decoder.freed and len(Decoder.buffers[1]) == POOL_TARGET
+          and "decoder retained until GPU release" in the_log())
+    advance(2000)
+    check("successful destruction releases all idle imports before the decoder",
+          Share.destroys == Share.imports == POOL_TARGET and Decoder.freed == 1
+          and not (Share.images or Share.failed or Decoder.client or any(Decoder.buffers.values())))

@@ -1,6 +1,7 @@
 """Run after the ARM recording scenarios. Protocol tests also run without a build."""
 import base64
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import BASE_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
+from fps_schema import BASE_FIELDS, BOTTLENECK_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
 from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image
 from report import _route_summary, _unassigned, render
 
@@ -42,9 +43,96 @@ HEAD14 = HEADER.replace(b"CP13", b"CP14")
 TRIAL = bytes.fromhex("f7 3f ff 06 0a 06 46 b0 04 08 10 8e 01 10 86 01 20 80 02 e0 02 "
                       "20 c2 02 a0 03 02 c0 11 01 02 02")
 SNAPSHOT = [3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176, 0, 0, 16, 161, 208, 1, 1120, -1, 1, 1]
+# CP18 starts with five direct swaps and a 13-swap snapshot before Start.
+HEAD18 = HEADER.replace(b"CP13", b"CP18")
+DIRECT = (struct.pack("<I", 0x80000041) + bytes.fromhex("d0 0f 0a 0a 00 00 00 00 30 01 01")
+          + bytes.fromhex("be 0a 06 0a 02 fe 42 1a"))
+TIMINGS = bytes.fromhex("ff ff 04 0a 02 04 08 06 20 12 02 04 06 06 02 0c 0c 08")
 
 
 class Protocol(unittest.TestCase):
+    def test_cp18_all_fields_and_weighted_costs(self):
+        # A second window with 30 swaps. The press was in the preceding window.
+        head = struct.pack("<4s4BIhhI", b"CP18", 1, 1, 30, 2, 34, 200, 200, 1)
+        next_row = (struct.pack("<I", 0x80000040) + bytes.fromhex("32 32") + bytes(5)
+                    + bytes.fromhex("02 32 ff ff 03 09 01 03 30 30 68 09 01 01 10 10 04 0c 02 04"))
+        pages = Pages()
+        pages.add(one_page(head + DIRECT + TIMINGS + next_row))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP18"])), ("0.1.18", 96))
+        self.assertEqual(FORMATS["CP18"][:80], FORMATS["CP17"])
+        self.assertEqual([rows[0][k] for k in BOTTLENECK_FIELDS], [2, 5, 1, 2, 4, 3, 16, 9, 1, 2, 3, 3, 1, 6, 6, 4])
+        self.assertEqual([rows[1][k] for k in BOTTLENECK_FIELDS], [0, 0, 0, 0, 28, 27, 68, 4, 0, 1, 11, 11, 3, 12, 7, 6])
+        with TemporaryDirectory() as tmp:
+            report = export(pages, tmp)
+            html = report.read_text(encoding="utf-8")
+            self.assertIn("CP18 · 0.1.18", html)
+            self.assertIn("EGL_DIRECT 35장 / 전체 35장 (100.0%)", html)
+            self.assertIn("판정 보류 · 일부 기록", html)
+            self.assertIn("최근 문제 · 펜스 미지원 · glFinish 동기화 선택", html)
+            self.assertIn("EGLImage 재사용 32회 / 재사용과 생성 시도 34회 (94.1%)", html)
+            self.assertIn("마지막 유효 구간 말 보유 6개 · 구간 말 최대 6개", html)
+            self.assertIn("CarPlay 터치 시작 1회", html)
+            self.assertIn("EGLImage 생성</th><td>2회</td><td>5ms</td><td>2.5ms</td><td>—", html)
+            self.assertIn("EGLImage 해제</th><td>1회</td><td>2ms</td><td>2.0ms</td><td>—", html)
+            self.assertIn("glFinish</th><td>30회</td><td>84ms</td><td>2.8ms</td><td>9ms</td><td>5.3ms</td><td>2.5ms", html)
+            self.assertIn("터치 중 Qt Q</th><td>3회</td><td>14ms</td><td>4.7ms</td><td>11ms", html)
+            self.assertIn("터치 중 Qt WAIT</th><td>4회</td><td>18ms</td><td>4.5ms</td><td>7ms", html)
+            self.assertEqual(json.loads(report.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
+                samples = list(csv.DictReader(f))
+                for sample, row in zip(samples, rows):
+                    self.assertEqual(sample["path_label"], "EGL_DIRECT")
+                    self.assertTrue(all(sample[k] == str(row[k]) for k in BOTTLENECK_FIELDS))
+
+    def test_cp18_missing_zero_and_gap(self):
+        for tail, expected in (("00 00", "0회</td><td>—</td><td>—</td><td>—"),
+                               ("20 00 02", "1회</td><td>0ms</td><td>0.0ms</td><td>0ms")):
+            pages = Pages()
+            pages.add(one_page(HEAD18 + DIRECT + bytes.fromhex(tail)))
+            self.assertIn("glFinish</th><td>" + expected, render(*pages.unpack()))
+        # A 3000 ms gap carries -1 in every field except span.
+        gap = b"\xff" * 4 + b"\xf0\x2e" + b"\x01" * 31
+        for width in (2, 3, 1, 2):
+            gap += b"\xff" * width + b"\x01" * (width * 8)
+        pages = Pages()
+        pages.add(one_page(HEAD18 + gap))
+        meta, rows = pages.unpack()
+        self.assertTrue(all(rows[0][key] == -1 for key in BOTTLENECK_FIELDS))
+        self.assertNotIn('id="bottlenecks"', render(meta, rows))
+        for broken in (gap[:-1], gap[:-1] + b"\x02"):
+            with self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(HEAD18 + broken))
+                pages.unpack()
+
+    def test_cp18_reject_bad_timings_and_masks(self):
+        for tail in ("", "00", "00 00 00", "00 80", "00 80 42", "10 00 01", "02 00 02", "08 00 02",
+                     "20 00 80 00", "20 00 82 89 7a", "e0 00 02 02 04", "e0 00 04 06 02",
+                     "00 0e 02 02 04", "00 70 02 06 04", "00 40 02"):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(HEAD18 + DIRECT + bytes.fromhex(tail)))
+                pages.unpack()
+        head = struct.pack("<4s4BIhhI", b"CP18", 1, 1, 30, 2, 9, 34, 50, 1)
+        pages = Pages()
+        pages.add(one_page(head + DIRECT + TIMINGS + bytes(9) + bytes.fromhex("80 02 00 00")))
+        with self.assertRaisesRegex(ValueError, "누적값"):
+            pages.unpack()
+
+    def test_cp18_transport_limit(self):
+        self.assertEqual(MAX_BYTES["CP18"], 36441)
+        size = MAX_BYTES["CP18"] - 98 * CHUNK
+        for n in (size, size + 1):
+            page = "CP18:11223344:99:99:" + base64.b32encode(bytes(n)).decode().rstrip("=")
+            if n == size:
+                pages = Pages()
+                pages.add(page)
+                self.assertEqual(len(pages.missing), 98)
+            else:
+                with self.assertRaises(ValueError):
+                    Pages().add(page)
+
     def test_cp17_direct_sync_and_failures(self):
         # 30 complete 1000 ms windows with five swaps each, no CPU copies.
         # A successful offscreen probe and 13 swaps before Start do not count.
@@ -58,6 +146,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual((meta["version"], len(FORMATS["CP17"]), MAX_BYTES["CP17"]), ("0.1.17", 80, 30391))
         self.assertEqual([rows[-1][k] for k in EGL_FIELDS], [0, 5, 3, 5, 1, 4287, 0, 13])
         html = render(meta, rows)
+        self.assertNotIn('id="bottlenecks"', html)
         self.assertIn("EGL_DIRECT 150장 / 전체 150장 (100.0%)", html)
         self.assertIn("제로 카피 검증 · 통과", html)
         self.assertIn("최근 문제 · 펜스 미지원 · glFinish 동기화 선택", html)
@@ -349,6 +438,14 @@ class RoundTrip(unittest.TestCase):
             self.assertIn(meta["id"], report.read_text(encoding="utf-8"))
             data = json.loads(report.with_name("record.json").read_text(encoding="utf-8"))
             self.assertEqual(data, dict(meta=meta, rows=rows))
+            if scenario == "recordrecover17":
+                # Captured from the 0.1.17 analyzer, with only line endings normalized.
+                self.assertEqual(meta["id"], "3EB6C72E")
+                for name, digest in (
+                        ("record.json", "77ed9da8f744e9e908c58cc6d1b0802ef2701f78342788a7e5a119ca7c007de9"),
+                        ("samples.csv", "d78b3283759e51198b665ba467f6c6e35294e12d344fdca68a3d828dab95d109")):
+                    raw = report.with_name(name).read_bytes().replace(b"\r\n", b"\n")
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), digest, name)
             with report.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as f:
                 samples = list(csv.DictReader(f))
             self.assertEqual(len(samples), len(rows))
@@ -363,8 +460,8 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.17")
-        if meta["version"] in ("0.1.13", "0.1.14", "0.1.16", "0.1.17"):
+            self.assertEqual(meta["version"], "0.1.18")
+        if meta["version"] != "0.1.12":
             direct_only = any(r.get("egl_flags", 0) & 4096 for r in rows)
             layout = [768, 864, 6, 3, 3] if direct_only else [768, 864, 6, 4, 2]
             self.assertTrue(any([r[k] for k in EXTRA_FIELDS[:5]] == layout for r in rows))
@@ -432,6 +529,21 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("측정 시작 전 공유 0장 · 직접 참조 13장", html)
         for feature in ("EGL_KHR_fence_sync 확장", "eglCreateSyncKHR", "eglClientWaitSyncKHR", "eglDestroySyncKHR"):
             self.assertIn(feature + " 확인", html)
+
+    def test_cp18_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover18").is_dir():
+            self.skipTest("Earlier build has no CP18 backup scenario")
+        meta, rows = self.check_record("recordrecover18")
+        self.assertEqual((meta["version"], meta["elapsed_ms"], len(rows)), ("0.1.18", 120000, 121))
+        self.assertEqual([rows[0][k] for k in BOTTLENECK_FIELDS], [6, 21, 6, 15, 24, 30, 92, 5, 7, 7, 54, 17, 7, 25, 7, 6])
+        self.assertEqual(sum(r["egl_reuse_n"] for r in rows), 2784)
+        html = render(meta, rows)
+        self.assertIn("제로 카피 검증 · 통과", html)
+        self.assertIn("EGL_DIRECT 2,790장 / 전체 2,790장 (100.0%)", html)
+        self.assertIn("EGLImage 재사용 2,784회 / 재사용과 생성 시도 2,790회 (99.8%)", html)
+        self.assertIn("glFinish</th><td>2,790회</td><td>5,612ms</td><td>2.0ms</td><td>5ms", html)
+        self.assertIn("터치 중 Qt Q</th><td>7회</td><td>54ms</td><td>7.7ms</td><td>17ms", html)
+        self.assertIn("터치 중 Qt WAIT</th><td>7회</td><td>25ms</td><td>3.6ms</td><td>7ms", html)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

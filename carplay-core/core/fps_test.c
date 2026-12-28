@@ -6,9 +6,9 @@
 #include "fps_test.h"
 #include "test_qr.h"
 
-enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, CHUNK = 370,
+enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, CHUNK = 370,
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
-       CP16 = 0x36315043u, CP17 = 0x37315043u };
+       CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -16,11 +16,13 @@ typedef struct {
     struct { int row[ROWS][ORIGINAL]; u32 checksum; } cp12;
     struct { int row[ROWS][FIELDS13]; u32 checksum; } cp13;
     struct { int row[ROWS][FIELDS14]; u32 checksum; } cp14;
+    struct { int row[ROWS][FIELDS16]; u32 checksum; } cp16; /* also CP17 */
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
 #define SLOT_BYTES(fields) (32u + ROWS * (fields) * 4u + 4u)
 typedef char size_check[sizeof(recording) == SLOT_BYTES(FPS_FIELDS) &&
+                        __builtin_offsetof(recording, data.cp16.checksum) == SLOT_BYTES(FIELDS16) - 4 &&
                         __builtin_offsetof(recording, data.cp14.checksum) == SLOT_BYTES(FIELDS14) - 4 &&
                         __builtin_offsetof(recording, data.cp13.checksum) == SLOT_BYTES(FIELDS13) - 4 &&
                         __builtin_offsetof(recording, data.cp12.checksum) == SLOT_BYTES(ORIGINAL) - 4 ? 1 : -1];
@@ -30,10 +32,10 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-/* CP16 and CP17 masks occupy 4 + 2 + 3 + 1 bytes. Only the duration delta can need
+/* CP18 masks occupy 4 + 2 + 3 + 1 + 2 bytes. Only the duration delta can need
  * four bytes. All other values stay in [-1, 1000000], so their largest
  * zig-zag delta is 2000002, below 2^21 (three LEB128 bytes). */
-static u8 wire[20 + ROWS * (10 + 4 + (FPS_FIELDS - 1) * 3)];
+static u8 wire[20 + ROWS * (FPS_FIELDS / 8 + 4 + (FPS_FIELDS - 1) * 3)];
 typedef char page_limit[sizeof wire <= 99 * CHUNK ? 1 : -1];
 static u32 length, packet_id;
 
@@ -75,7 +77,8 @@ static int field_count(u32 magic)
   if (magic == CP12) return ORIGINAL;
   if (magic == CP13) return FIELDS13;
   if (magic == CP14) return FIELDS14;
-  if (magic == CP16 || magic == CP17) return FPS_FIELDS;
+  if (magic == CP16 || magic == CP17) return FIELDS16;
+  if (magic == CP18) return FPS_FIELDS;
   return 0;
 }
 
@@ -84,7 +87,16 @@ static const int *row_at(const recording *r, u32 i)
   if (r->magic == CP12) return r->data.cp12.row[i];
   if (r->magic == CP13) return r->data.cp13.row[i];
   if (r->magic == CP14) return r->data.cp14.row[i];
+  if (r->magic == CP16 || r->magic == CP17) return r->data.cp16.row[i];
   return r->data.current.row[i];
+}
+
+/* Nonnegative counts, totals and maxima are capped at one million.
+ * Compare ceil(total / n) to peak to avoid overflowing n * peak. */
+static int timing_ok(const int *v)
+{
+  int n = v[0], total = v[1], peak = v[2];
+  return peak <= total && (n ? (total + n - 1) / n <= peak : total == 0);
 }
 
 /* Never overwrite the latest successful save before the replacement is complete. */
@@ -104,7 +116,7 @@ static void read_slot(u32 index)
       !duration_ok(session.seconds) || session.hidden > 1 || (session.sequence & 1) != index ||
       session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
       (magic == CP12 ? session.data.cp12.checksum : magic == CP13 ? session.data.cp13.checksum :
-       magic == CP14 ? session.data.cp14.checksum :
+       magic == CP14 ? session.data.cp14.checksum : fields == FIELDS16 ? session.data.cp16.checksum :
        session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
   const int *first = 0;
   for (u32 i = 0; i < session.n; ++i) {
@@ -112,16 +124,18 @@ static void read_slot(u32 index)
     if (v[0] < 1 || v[0] > 3600000 || v[31] > 1000 || (v[0] > 2500) != (v[6] == -1)) return;
     for (int j = 1; j < fields; ++j)
       if (v[j] < -1 || v[j] > 1000000) return;
-    if (fields != FPS_FIELDS) continue;
+    if (fields < FIELDS16) continue;
     if (v[0] > 2500) {
       for (int j = 1; j < fields; ++j) if (v[j] != -1) return;
       continue;
     }
     /* The two pre-Start counters are fixed across the whole capture, even
      * across gaps. Only per-window route counts contribute to fresh swaps. */
-    for (int j = FIELDS14; j < FPS_FIELDS; ++j) if (v[j] < 0) return;
+    for (int j = FIELDS14; j < fields; ++j) if (v[j] < 0) return;
     if (v[17] < 0 || v[18] < 0 || v[17] + v[18] + v[72] + v[73] != v[31]) return;
-    if (v[74] > 4 || v[75] > 14 || v[76] > 5 || v[77] > (magic == CP17 ? 8191 : 255)) return;
+    if (v[74] > 4 || v[75] > 14 || v[76] > 5 || v[77] > (magic == CP16 ? 255 : 8191)) return;
+    if (magic == CP18 && ((!v[80] && v[81]) || (!v[82] && v[83]) || v[95] > 32 ||
+                          !timing_ok(v + 85) || !timing_ok(v + 89) || !timing_ok(v + 92))) return;
     if (!first) first = v;
     if (v[78] != first[78] || v[79] != first[79]) return;
   }
@@ -187,7 +201,8 @@ static void describe(void)
     put_changes(v, last, ORIGINAL);
     if (fields >= FIELDS13) put_changes(v + ORIGINAL, last + ORIGINAL, FIELDS13 - ORIGINAL);
     if (fields >= FIELDS14) put_changes(v + FIELDS13, last + FIELDS13, FIELDS14 - FIELDS13);
-    if (fields == FPS_FIELDS) put_changes(v + FIELDS14, last + FIELDS14, FPS_FIELDS - FIELDS14);
+    if (fields >= FIELDS16) put_changes(v + FIELDS14, last + FIELDS14, FIELDS16 - FIELDS14);
+    if (fields == FPS_FIELDS) put_changes(v + FIELDS16, last + FIELDS16, FPS_FIELDS - FIELDS16);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -206,7 +221,8 @@ static int export_page(int page)
   const char *prefix = saved.magic == CP12 ? "CP12:%08x:%02d:%02d:" :
                        saved.magic == CP13 ? "CP13:%08x:%02d:%02d:" :
                        saved.magic == CP14 ? "CP14:%08x:%02d:%02d:" :
-                       saved.magic == CP16 ? "CP16:%08x:%02d:%02d:" : "CP17:%08x:%02d:%02d:";
+                       saved.magic == CP16 ? "CP16:%08x:%02d:%02d:" :
+                       saved.magic == CP17 ? "CP17:%08x:%02d:%02d:" : "CP18:%08x:%02d:%02d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -305,7 +321,7 @@ int fps_begin(int start_pressed)
 {
   if (ui.state != FPS_ARMED || (ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = CP17;
+  session.magic = CP18;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;
@@ -322,6 +338,7 @@ void fps_capture(const int values[FPS_FIELDS])
   v[0] = values[0] > 3600000 ? 3600000 : values[0];
   for (int i = 1; i < FPS_FIELDS; ++i) {
     int x = values[i];
+    if (i >= FIELDS16 && x < 0) x = 0;
     v[i] = v[0] > 2500 || x < 0 ? -1 : x > 1000000 ? 1000000 : x;
   }
   if (v[31] > 1000) v[31] = 1000;

@@ -510,7 +510,23 @@ Item {
                 }
             }
         }
-        MouseArea { objectName: "touch"; anchors.fill: parent; enabled: plane.showing; onPressed: if (plane.full && !plane.directStatus) plane.command(3, 1); onClicked: if (!plane.full) plane.toFull() }
+        MouseArea {
+            objectName: "touch"
+            anchors.fill: parent
+            enabled: plane.showing
+            property bool tracking: false
+            function endContact() {
+                if (tracking) plane.command(3, 0)
+                tracking = false
+            }
+            onPressed: {
+                tracking = plane.full && !plane.directStatus
+                if (tracking) plane.command(3, 1)
+            }
+            onReleased: endContact()
+            onCanceled: endContact()
+            onClicked: if (!plane.full) plane.toFull()
+        }
         // Above the phone's touch area. A rejected Start leaves the control available.
         Rectangle {
             objectName: "testStart"

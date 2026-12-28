@@ -116,6 +116,9 @@ void screen_read_timing(screen_timing *out, int review_window)
   }
   out->pre_shared = pre_shared;
   out->pre_imported = pre_imported;
+#if S90_DIRECT
+  out->cached = egl_cached();
+#endif
 #if S90_TRACE
   trace_row row = trace;
   memset(&trace,0,sizeof trace);
@@ -539,7 +542,7 @@ int screen_start_contact(u32 now, u32 down)
 }
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
-  int waited, direct, cpu, wide;
+  int waited, touching, direct, cpu, wide;
   u32 path, stream, testable, route, number, received, decoded, valid, measurement, submitted;
   int native;
 } pending;
@@ -548,13 +551,16 @@ static struct {
   u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, uploads, submit, swap;
 } pace;
 
-int screen_requested(void)
+int screen_requested(int touching)
 {
   /* Qt consumes the most recent published image at draw time. Don't wake it
    * repeatedly for the same outstanding draw. Retain the first WAIT stamp. */
   static u32 asked_at;
   u32 empty = 0, now = GetTickCount();
-  if (!__atomic_compare_exchange_n(&requested, &empty, now ? now : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
+  /* Classify the original request in the same atomic word. WAIT is
+   * bounded to 999 ms, so a 31-bit modular tick is sufficient. */
+  u32 stamp = (now & 0x7fffffffu) | (touching ? 0x80000000u : 0);
+  if (!__atomic_compare_exchange_n(&requested, &empty, stamp ? stamp : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
       && now - asked_at < 40) return 0;
   asked_at = now;
   return 1;
@@ -567,6 +573,28 @@ static struct {
   int enabled, seen;
   u32 last, count, bins[2502]; /* 2501 is the overflow bin */
 } gaps;
+
+#if S90_SHARED
+/* CP18 measures operations, including redraws without a fresh swap.
+ * Driver calls and GPU waits always finish outside the timing lock. */
+void screen_egl_cost(int operation, u32 start, u32 elapsed)
+{
+  lock_in(&timing_lock);
+  if (gaps.enabled && (int)(start - began) >= 0) {
+    switch (operation) {
+    case COST_CREATE: ++times.create_n; times.create_ms += elapsed; break;
+    case COST_DESTROY: ++times.destroy_n; times.destroy_ms += elapsed; break;
+    case COST_REUSE: ++times.reuse_n; break;
+    case COST_FINISH:
+      ++times.finish_n;
+      times.finish_ms += elapsed;
+      if (elapsed > times.finish_max) times.finish_max = elapsed;
+      break;
+    }
+  }
+  lock_out(&timing_lock);
+}
+#endif
 
 static void fps_swap_tick(u32 now)
 {
@@ -601,6 +629,7 @@ void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
 #endif
   if (start) {
     began = GetTickCount();
+    __atomic_store_n(&requested,0u,__ATOMIC_RELEASE);
     u32 stream = video_stream_id();
     pre_shared = stream_totals.stream == stream ? stream_totals.shared : 0;
     pre_imported = stream_totals.stream == stream ? stream_totals.imported : 0;
@@ -667,6 +696,11 @@ void screen_swapped(void)
 #endif
   fps_swap_tick(now);
   if (pending.waited) { times.waits++; times.wait += pending.wait; }
+  if (pending.waited && pending.touching) {
+    ++times.touch_waits;
+    times.touch_wait += pending.wait;
+    if (pending.wait > times.touch_wait_max) times.touch_wait_max = pending.wait;
+  }
   times.submit += pending.submit;
   times.swap += now - pending.end;
   times.age += pending.age;
@@ -1025,7 +1059,8 @@ restore:
   u32 end = GetTickCount();
   if (pending.ready) {
     pending.end = end;
-    pending.wait = t - request;
+    pending.wait = (t - request) & 0x7fffffffu;
+    pending.touching = (int)(request >> 31);
     pending.waited = request && pending.wait < 1000;
     pending.upload = upload_ms;
     pending.submit = end - t - upload_ms;

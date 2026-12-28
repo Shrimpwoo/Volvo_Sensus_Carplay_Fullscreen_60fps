@@ -13,6 +13,9 @@ u32 egl_sync_flags(void);
 /* The decoder may read these two flags. No Qt or GL calls here. */
 int egl_can_direct(void);
 int egl_pending(void);
+u32 egl_cached(void);    /* atomic count including idle DIRECT imports, also gates OMX free */
+enum { COST_CREATE, COST_DESTROY, COST_REUSE, COST_FINISH };
+void screen_egl_cost(int operation, u32 start, u32 elapsed);
 
 /* All other functions are serialized by the Qt rendering thread. */
 void egl_attrib_save(void);       /* before any change to vertex array zero */

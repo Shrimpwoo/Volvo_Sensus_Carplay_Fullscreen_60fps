@@ -145,6 +145,13 @@ public:
     watch();
   }
 
+  /* No coordinates or finger IDs. Include a short tail for Qt delivery. */
+  bool touchWindow(unsigned now)
+  {
+    if (released && now - touchEnd > 150) released = false;
+    return pressed || released;
+  }
+
   /* Both paths run on the GUI thread. Request once per published picture,
    * even if a queued notification arrives after the timer. */
   void requestLatest(bool fromTimer)
@@ -154,7 +161,7 @@ public:
     unsigned generation = video_buffered();
     if (seen != generation) {
       seen = generation;
-      if (!screen_requested()) return;
+      if (!screen_requested(counting && touchWindow(GetTickCount()))) return;
       ++pictureRequests;
       if (fromTimer) ++rescued;
       view->quickWindow()->update();
@@ -165,10 +172,14 @@ public:
   {
     unsigned sent = __atomic_exchange_n(&coming, 0u, __ATOMIC_ACQ_REL);
     if (sent && counting && (!manualTest(FPS_ACTIVE) || (int)(sent - testStarted) >= 0)) {
-      unsigned delay = GetTickCount() - sent;
+      unsigned now = GetTickCount(), delay = now - sent;
       if (delay < 2500) {
         queueTotal += delay; ++queueCount;
         if (delay > queueMax) queueMax = delay;
+        if (touchWindow(now)) {
+          ++touchSignals; touchQueue += delay;
+          if (delay > touchMax) touchMax = delay;
+        }
       }
     }
     requestLatest(false);
@@ -253,14 +264,25 @@ public:
   {
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
-    LOG("[view] command %d, %d", what, v);
+    if (what != 3) LOG("[view] command %d, %d", what, v);
     if (what == 1 && v == 1) {
       carplay_resize();                                /* worker checks the disconnected state again */
       lastRestore = carplay_restore_status();
       set("restoreStatus", lastRestore);
     }
     else if (what == 2) carplay_show(v);
-    else if (what == 3 && !screen_direct_status()) carplay_press();
+    else if (what == 3) {
+      if (v == 1 && !screen_direct_status()) {
+        pressed = true;
+        released = false;
+        ++touchCount;
+        carplay_press();
+      } else if (!v && pressed) {
+        pressed = false;
+        released = true;
+        touchEnd = GetTickCount();
+      }
+    }
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
       bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
       fps_command(what, v, hasCounter && (!manual || hasStart) && (carplay_size == 1 || carplay_size == 2));
@@ -271,6 +293,7 @@ public:
              carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() && fps_begin(1)) {
       /* Discard the waiting window. A repeated Start cannot reset the baseline. */
       testStarted = GetTickCount();
+      pressed = released = false;
       readSample(testStarted, 0);
       publishTest();
       view->quickWindow()->update();
@@ -348,6 +371,7 @@ public:
         fps_finish();
       }
       counting = counter;
+      pressed = released = false;
       startSample();
       if (counting) fps_begin(0);
       publishTest();
@@ -460,6 +484,15 @@ private:
       values[74] = (int)s.egl_state;  values[75] = (int)s.egl_reason;
       values[76] = (int)transfer[11]; values[77] = (int)s.egl_flags;
       values[78] = (int)s.pre_shared; values[79] = (int)s.pre_imported;
+      /* CP18. Use sample counts and totals, including short windows. */
+      values[80] = (int)s.create_n;    values[81] = (int)s.create_ms;
+      values[82] = (int)s.destroy_n;   values[83] = (int)s.destroy_ms;
+      values[84] = (int)s.reuse_n;     values[85] = (int)s.finish_n;
+      values[86] = (int)s.finish_ms;   values[87] = (int)s.finish_max;
+      values[88] = (int)touchCount;    values[89] = (int)touchSignals;
+      values[90] = (int)touchQueue;    values[91] = (int)touchMax;
+      values[92] = (int)s.touch_waits; values[93] = (int)s.touch_wait;
+      values[94] = (int)s.touch_wait_max; values[95] = (int)s.cached;
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -477,6 +510,7 @@ private:
     if (!window || recording)
       for (int i = 0; i < 4; ++i) priorTransfer[i] = transfer[3 + i];
     queueCount = queueTotal = queueMax = rescued = maxBeatGap = 0;
+    touchCount = touchSignals = touchQueue = touchMax = 0;
     lastBeat = now;
     sampleStalls = stalls;
   }
@@ -558,6 +592,8 @@ private:
   bool firstReported = false;
   bool hasCounter = false, hasStart = false, counting = false;
   unsigned testStarted = 0;
+  bool pressed = false, released = false;
+  unsigned touchEnd = 0, touchCount = 0, touchSignals = 0, touchQueue = 0, touchMax = 0;
   int timerSeconds = 0;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
   unsigned priorTransfer[4] = {};

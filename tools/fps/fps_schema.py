@@ -17,11 +17,18 @@ TRIAL_FIELDS = (
 EGL_FIELDS = (
     "egl_shared egl_direct egl_state egl_reason egl_pool egl_flags egl_pre_shared egl_pre_direct"
 ).split()
+BOTTLENECK_FIELDS = (
+    "egl_create_n egl_create_ms egl_destroy_n egl_destroy_ms egl_reuse_n "
+    "finish_n finish_ms finish_max_ms touch_n touch_queue_n touch_queue_ms touch_queue_max_ms "
+    "touch_wait_n touch_wait_ms touch_wait_max_ms egl_cached"
+).split()
 CP13_FIELDS = BASE_FIELDS + EXTRA_FIELDS
 CP14_FIELDS = CP13_FIELDS + TRIAL_FIELDS
-FIELDS = CP14_FIELDS + EGL_FIELDS
-FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS, "CP16": FIELDS, "CP17": FIELDS}
-VERSIONS = {"CP12": "0.1.12", "CP13": "0.1.13", "CP14": "0.1.14", "CP16": "0.1.16", "CP17": "0.1.17"}
+CP17_FIELDS = CP14_FIELDS + EGL_FIELDS
+FIELDS = CP17_FIELDS + BOTTLENECK_FIELDS
+FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
+           "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": FIELDS}
+VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (
     "기록된 문제 없음", "화면 크기 또는 배치", "화면 수명 주기 또는 컨텍스트",

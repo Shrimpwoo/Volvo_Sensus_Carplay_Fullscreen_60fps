@@ -3,11 +3,10 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (BUFFER_RESULTS, CP17_FLAGS, CP17_REASONS, CP17_STATES, DIRECT_ONLY,
+from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, DIRECT_ONLY,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, REASONS,
                         ROUNDS, ROUTE_STOP, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
-_FIELDS = ["end_ms", *FIELDS]
 _DASH = "—"
 
 
@@ -85,14 +84,14 @@ def _direct_summary(rows, direct, total, last, incomplete):
         '드라이버 내부 복사는 측정할 수 없습니다. 화면 밖 이미지 검사는 공유 재생 장수에서 제외합니다.</p>')
 
 
-def _egl_summary(rows, cp17=False, incomplete=False):
+def _egl_summary(rows, direct_mode=False, incomplete=False):
     """Only completed fresh swaps count. Pre-recording totals are frozen snapshots."""
     if not rows:
         return '<p class="notice">EGL 사용 여부를 확인할 유효 구간이 없습니다.</p>'
     last = rows[-1]
     # Unplugging may clear the stream before the final capture. Retain that
     # window's swaps, but show the most recent observed stream diagnostics.
-    if cp17:
+    if direct_mode:
         last = next((r for r in reversed(rows) if r["egl_state"] or r["egl_reason"]
                      or r["egl_flags"] & 4), last)
     shared = sum(r["egl_shared"] for r in rows)
@@ -100,11 +99,11 @@ def _egl_summary(rows, cp17=False, incomplete=False):
     total = sum(r["swaps"] for r in rows)
     count = shared + direct
     status = "EGL 사용 확인" if count else "EGL 사용 기록 없음" if total else "새 영상 교환 없음"
-    states = CP17_STATES if cp17 else EGL_STATES
-    reason = _lookup(CP17_REASONS if cp17 else EGL_REASONS, last["egl_reason"])
-    if cp17 and last["egl_reason"] == 5 and last["egl_flags"] & SYNC_FINISH:
+    states = CP17_STATES if direct_mode else EGL_STATES
+    reason = _lookup(CP17_REASONS if direct_mode else EGL_REASONS, last["egl_reason"])
+    if direct_mode and last["egl_reason"] == 5 and last["egl_flags"] & SYNC_FINISH:
         reason = "펜스 미지원 · glFinish 동기화 선택"
-    check = _direct_summary(rows, direct, total, last["egl_flags"], incomplete) if cp17 else ""
+    check = _direct_summary(rows, direct, total, last["egl_flags"], incomplete) if direct_mode else ""
     return (
         f'<div class="transfer" id="egl-summary"><h2>{status}</h2>'
         f'<p><b>측정 중 EGL {count:,}장 / 전체 {total:,}장 ({_percent(count, total)})</b> &nbsp; '
@@ -183,6 +182,42 @@ def _lookup(labels, index):
 
 def _per_frame(total, count):
     return f"{total / count:.1f}ms" if total >= 0 and count > 0 else _DASH
+
+
+def _bottleneck_summary(rows, low, high):
+    """CP18 times are per-window sums. Repaints and Qt samples have independent counts."""
+    def total(key):
+        return sum(r[key] for r in rows)
+
+    def average(group, key):
+        return _per_frame(sum(r[key + "_ms"] for r in group), sum(r[key + "_n"] for r in group))
+
+    reuse = total("egl_reuse_n")
+    attempts = reuse + total("egl_create_n")
+    body = []
+    for label, key in (("EGLImage 생성", "egl_create"), ("EGLImage 해제", "egl_destroy"),
+                       ("glFinish", "finish"), ("터치 중 Qt Q", "touch_queue"), ("터치 중 Qt WAIT", "touch_wait")):
+        n = total(key + "_n")
+        ms = _unit(total(key + "_ms"), "ms") if n else _DASH
+        peak = max(r.get(key + "_max_ms", -1) for r in rows) if n else -1
+        means = "".join(f"<td>{average(group, key)}</td>" for group in (low, high))
+        body.append(f'<tr><th scope="row">{label}</th><td>{n:,}회</td><td>{ms}</td>'
+                    f'<td>{average(rows, key)}</td><td>{_unit(peak, "ms")}</td>{means}</tr>')
+    return (
+        '<section id="bottlenecks"><h2>EGL_DIRECT 처리 시간과 터치 중 Qt 대기</h2>'
+        f'<p><b>EGLImage 재사용 {reuse:,}회 / 재사용과 생성 시도 {attempts:,}회 ({_percent(reuse, attempts)})</b> &nbsp; '
+        f'마지막 유효 구간 말 보유 {rows[-1]["egl_cached"]:,}개 · 구간 말 최대 {max(r["egl_cached"] for r in rows):,}개</p>'
+        f'<p>CarPlay 터치 시작 {total("touch_n"):,}회 · 측정 시작 버튼 제외</p>'
+        '<div class="scroll"><table aria-label="EGL_DIRECT와 터치 중 Qt 단계별 시간">'
+        '<thead><tr><th>작업</th><th>횟수</th><th>합계</th><th>평균</th><th>최대</th>'
+        '<th>20 FPS 미만 평균</th><th>30 FPS 이상 평균</th></tr></thead><tbody>' + "".join(body) +
+        '</tbody></table></div>'
+        '<p class="foot">각 평균은 해당 구간들의 시간 합계를 작업 횟수 합계로 나눈 값입니다. 표본이 없거나 최댓값을 기록하지 않은 칸은 — 로 표시합니다. '
+        '생성·해제에는 직접 참조용 텍스처와 EGLImage 처리 시도가 포함됩니다. 보유 개수에는 사용 중인 객체도 포함됩니다. '
+        'glFinish는 같은 영상을 다시 그릴 때도 호출될 수 있습니다.</p>'
+        '<p class="foot">터치를 누른 동안과 뗀 뒤 150ms까지를 터치 구간으로 봅니다. Q는 이때 Qt가 받은 알림의 대기 시간입니다. '
+        'WAIT는 이때 요청한 갱신 중 새 영상이 교환된 경우의 그리기 시작 전 대기 시간입니다. '
+        '두 지표는 서로 다른 표본을 사용합니다. 터치부터 화면 반응까지의 시간은 측정하지 않습니다.</p></section>')
 
 
 def _copy_summary(rows):
@@ -279,11 +314,13 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp17 = meta.get("version") == VERSIONS["CP17"]
-    egl = cp17 or meta.get("version") == VERSIONS["CP16"]
+    cp18 = meta.get("version") == VERSIONS["CP18"]
+    direct_mode = cp18 or meta.get("version") == VERSIONS["CP17"]
+    egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
+    fields = ["end_ms", *(FIELDS if cp18 else CP17_FIELDS)]
+    data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
     high = [r for r in valid if r["fps"] >= 30]
@@ -314,7 +351,7 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP17 · 0.1.17" if cp17 else "CP16 · 0.1.16" if egl else
+        version="CP18 · 0.1.18" if cp18 else "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
@@ -329,11 +366,12 @@ def render(meta, rows):
                              ("IN 50 이상", [r for r in valid if r["in"] >= 50])]),
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
-        egl_summary=_egl_summary(valid, cp17, gap_ms or meta.get("partial")) if egl else "",
-        egl=json.dumps(egl), sync_finish=SYNC_FINISH if cp17 else 0,
-        egl_states=json.dumps(CP17_STATES if cp17 else EGL_STATES),
-        egl_reasons=json.dumps(CP17_REASONS if cp17 else EGL_REASONS),
-        egl_pools=json.dumps(EGL_POOLS), egl_flags=json.dumps(CP17_FLAGS if cp17 else EGL_FLAGS),
+        egl_summary=_egl_summary(valid, direct_mode, gap_ms or meta.get("partial")) if egl else "",
+        bottleneck_summary=_bottleneck_summary(valid, low, high) if cp18 and valid else "",
+        cp18=json.dumps(cp18), egl=json.dumps(egl), sync_finish=SYNC_FINISH if direct_mode else 0,
+        egl_states=json.dumps(CP17_STATES if direct_mode else EGL_STATES),
+        egl_reasons=json.dumps(CP17_REASONS if direct_mode else EGL_REASONS),
+        egl_pools=json.dumps(EGL_POOLS), egl_flags=json.dumps(CP17_FLAGS if direct_mode else EGL_FLAGS),
         route_summary=_route_summary(valid, egl) if trials and valid else "",
         copy_summary=_copy_summary(valid) if trials and valid else "",
         trial_section=_trial_section(data) if trials else "", trials=json.dumps(trials),
@@ -470,6 +508,7 @@ footer{text-align:center;margin:12px}
  $route_summary
  $copy_summary
 </section>
+$bottleneck_summary
 <section id="series" $hidden>
  <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
  <div class="row"><h2>시간에 따른 변화</h2><span class="muted interactive">그래프를 누르거나 아래 슬라이더를 움직이세요.</span></div>
@@ -533,6 +572,7 @@ if (rows.length) {
   scrub.disabled=rows.length===1;
   const extended=$extended;
   const trials=$trials;
+  const cp18=$cp18;
   const egl=$egl,eglStates=$egl_states,eglReasons=$egl_reasons,eglPools=$egl_pools,eglFlags=$egl_flags;
   const eglReason=r=>r.egl_reason===5 && (r.egl_flags & $sync_finish)
     ? "펜스 미지원 · glFinish 동기화 선택" : eglReasons[r.egl_reason];
@@ -593,6 +633,21 @@ if (rows.length) {
   chart("프레임 처리량 · 초당","fps","in",60);
   if(egl)chart("EGL로 교환한 새 영상 · 구간별 장수","egl_shared","egl_direct",10,"EGL_SHARED","EGL_DIRECT");
   chart("업로드와 그리기 대기 · ms","upload","wait",30,"UP");
+  if(cp18){
+    // Missing samples break the trace. A measured 0 ms remains a real point.
+    for(const r of rows){
+      r.finishMean=r.finish_n>0?r.finish_ms/r.finish_n:-1;
+      r.finishPeak=r.finish_n>0?r.finish_max_ms:-1;
+      r.queuePeak=r.touch_queue_n>0?r.touch_queue_max_ms:-1;
+      r.waitPeak=r.touch_wait_n>0?r.touch_wait_max_ms:-1;
+    }
+    if(rows.some(r=>r.finish_n>0))
+      chart("glFinish · 호출당 ms","finishMean","finishPeak",10,"평균","최대").classList.add("interactive");
+    if(rows.some(r=>r.egl_create_n>0||r.egl_destroy_n>0))
+      chart("EGLImage 처리 · 구간 합계 ms","egl_create_ms","egl_destroy_ms",10,"생성","해제").classList.add("interactive");
+    if(rows.some(r=>r.touch_queue_n>0||r.touch_wait_n>0))
+      chart("터치 중 Qt 대기 · 최대 ms","queuePeak","waitPeak",10,"Q","WAIT").classList.add("interactive");
+  }
   if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
     const box=chart("최대 간격 · ms","max_swap_ms","max_in_ms",100,"새 영상 교환","입력");
     box.classList.add("interactive");
@@ -623,6 +678,20 @@ if (rows.length) {
         ["구간 말 상태",eglStates[r.egl_state],"최근 문제 · "+eglReason(r)],
         ["직접 참조 버퍼",eglPools[r.egl_pool],"플래그 "+fmt(r.egl_flags)],
         ["EGL 기능과 처리 이력",flags.join(" · ")||"기록된 항목 없음",""]
+      );
+    }
+    if(cp18){
+      const timing=(title,key)=>{
+        const n=r[key+"_n"],total=r[key+"_ms"],peak=r[key+"_max_ms"];
+        const avg=n>0?(total/n).toFixed(1)+"ms":"—";
+        const max=peak===undefined?"":" · 최대 "+(n>0?ms(peak):"—");
+        return [title,count(n)+" · 합계 "+(n>0?ms(total):"—"),"평균 "+avg+max];
+      };
+      info.unshift(
+        ["EGLImage 재사용",count(r.egl_reuse_n),"구간 말 보유 "+unit(r.egl_cached,"개")],
+        timing("EGLImage 생성","egl_create"),timing("EGLImage 해제","egl_destroy"),
+        timing("glFinish","finish"),["CarPlay 터치 시작",count(r.touch_n),"측정 시작 버튼 제외"],
+        timing("터치 중 Qt Q","touch_queue"),timing("터치 중 Qt WAIT","touch_wait")
       );
     }
     if(trials){

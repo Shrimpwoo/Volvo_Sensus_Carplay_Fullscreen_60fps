@@ -5,6 +5,7 @@
  *
  * The parameter numbers and structures were read out of the unit's DLLs. Structures are arrays of 32-bit words here. */
 #include "internal.h"
+#include "egl_path.h"
 
 enum { STATE_LOADED = 1, STATE_IDLE = 2, STATE_RUN = 3, CMD_STATE = 0 };
 enum { P_VIDEO_INIT = 0x01000004, P_PORT = 0x02000001, P_FORMAT = 0x06000001,
@@ -63,8 +64,8 @@ static u32 egl_mode;
 static int opening;
 /* EGL_DIRECT and P_REORDER are adapted from Sensus-CarPlay-Core
  * 460f10a4 (nis057489, GPL-2.0). Unlike that implementation, the drawing
- * thread must retire the EGL view and signal GPU completion for every
- * individual lease. Nothing is aged out by a timer or swap callback. */
+ * thread must signal GPU completion for every individual lease. A cached
+ * view can outlive the lease, but must never outlive the allocation. */
 enum { LEND_SLOTS = 3 };
 static struct held_image { omx_buffer *b; u32 stream, token; int done; } gpu[LEND_SLOTS];
 static int gpu_count, quarantined, lendable;
@@ -188,7 +189,7 @@ static volatile int broken;                            /* errors since the last 
 #define PORT_WORDS 24
 static u32 port[2][PORT_WORDS];
 static u32 first_port;
-#define MOST 32
+#define MOST OMX_BUFFER_LIMIT
 static omx_buffer *in_all[MOST], *out_all[MOST];
 static omx_buffer *in_free[MOST], *out_full[64];
 /* Header ownership changes only on an actual Empty/Fill and its single
@@ -361,7 +362,9 @@ static int shut(void)
   for (int i = 0; i < LEND_SLOTS; ++i) {
     if (gpu[i].b && gpu[i].done) { gpu[i].b = 0; --gpu_count; }
   }
-  int unsafe = retained = gpu_count || quarantined;
+  /* Even an idle texture still refers to its decoder allocation. Never
+   * rely only on the active lease count after a partial/failed teardown. */
+  int unsafe = retained = gpu_count || quarantined || egl_cached();
   lock_out(&lk);
   if (unsafe) {
     LOG("[video] decoder retained until GPU release, stream=%u", stream_id);
@@ -390,6 +393,9 @@ static int late_release(void)
   if (!retained || quarantined) return 0;
   lock_in(&lk);
   int ready = 1;
+#if S90_DIRECT
+  if (egl_cached()) ready = 0;
+#endif
   for (int i = 0; i < LEND_SLOTS; ++i) if (gpu[i].b && !gpu[i].done) ready = 0;
   lock_out(&lk);
   return ready;
@@ -432,6 +438,11 @@ static int can_lend(void)
     omx_buffer *b = (k ? out_all : in_all)[i];
     if (!b->data || !b->room || b->room > left || (u32)b->data > ~0u - b->room) return 0;
     if (k && ((u32)b->data % 16 || b->room < bytes || b->room > p[6])) return 0;
+    /* Every output must own a distinct backing range for its full lifetime. */
+    if (k) for (u32 j = 0; j < i; ++j) {
+      omx_buffer *a = out_all[j];
+      if ((u32)a->data < (u32)b->data + b->room && (u32)b->data < (u32)a->data + a->room) return 0;
+    }
     left -= b->room;
   }
   return 1;
@@ -948,7 +959,9 @@ static int offer_image(omx_buffer *b, video_frame *f)
 #if S90_DIRECT
   /* Full allocation backs the pixmap. Only visible UV rows must be
    * initialized. The shader clamps UV coordinates before sampling. */
-  if (!lendable || pitch != 768 || f->allocated < pitch * f->rows * 3 / 2) {
+  f->output_index = buffer_index(out_all,b);
+  if (!lendable || pitch != 768 || f->allocated < pitch * f->rows * 3 / 2 ||
+      f->output_index >= p[4] || b->data != out_data[f->output_index]) {
     lock_out(&lk); return 0;
   }
   f->route = EGL_DIRECT;

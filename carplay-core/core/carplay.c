@@ -13,6 +13,7 @@
  * is compared with those by a checksum; with any other, this does nothing. */
 #include "internal.h"
 #include "h264.h"
+#include "fps_test.h"
 
 volatile int carplay_link, carplay_size, carplay_live, carplay_x, carplay_y, carplay_w, carplay_h;
 static volatile int wanted, full, new_size, presses, ending;      /* from the page. ending 1: the app is being closed, 2: all is put back */
@@ -558,6 +559,50 @@ static u32 inputs, queue_stalls;
 unsigned carplay_inputs(void) { return __atomic_load_n(&inputs, __ATOMIC_RELAXED); }
 unsigned carplay_queue_stalls(void) { return __atomic_load_n(&queue_stalls, __ATOMIC_RELAXED); }
 
+/* Keep the last timestamp across sample boundaries, but never across tests.
+ * Only the recording path takes this lock. Multiple complete pictures read
+ * in the same ring pass have a real observed spacing of zero milliseconds. */
+static lock gap_lock;
+static int tracking;
+static struct { u32 previous; int have, longest, slow; } input_gaps;
+
+void fps_input_track(int enabled)
+{
+  lock_in(&gap_lock);
+  input_gaps.have = input_gaps.slow = 0;
+  input_gaps.longest = -1;
+  __atomic_store_n(&tracking, enabled, __ATOMIC_RELEASE);
+  lock_out(&gap_lock);
+}
+
+unsigned fps_input_sample(int *max_ms, int *over_100)
+{
+  lock_in(&gap_lock);
+  unsigned count = carplay_inputs();
+  *max_ms = input_gaps.longest;
+  *over_100 = input_gaps.slow;
+  input_gaps.longest = -1;
+  input_gaps.slow = 0;
+  lock_out(&gap_lock);
+  return count;
+}
+
+static void count_input(u32 now)
+{
+  int track = __atomic_load_n(&tracking, __ATOMIC_ACQUIRE);
+  if (track) lock_in(&gap_lock);
+  __atomic_add_fetch(&inputs, 1u, __ATOMIC_RELAXED);
+  if (!track) return;
+  if (input_gaps.have) {
+    u32 gap = now - input_gaps.previous;
+    if (gap > 100) ++input_gaps.slow;
+    if ((int)gap > input_gaps.longest) input_gaps.longest = (int)gap;
+  }
+  input_gaps.previous = now;
+  input_gaps.have = 1;
+  lock_out(&gap_lock);
+}
+
 static void show_picture(u32 n, u32 now)
 {
   static int odd;
@@ -565,7 +610,7 @@ static void show_picture(u32 n, u32 now)
   set_start_codes(picture, n);
   h264_look(&i, picture, n);
   if (!i.starts || i.bad) { if (odd++ < 5) { char h[80]; LOGE("[ring] %u bytes that are no H.264: %s", n, hex_text(h, sizeof h, picture, n, 16)); } return; }
-  if (i.body != ~0u) __atomic_add_fetch(&inputs, 1u, __ATOMIC_RELAXED);
+  if (i.body != ~0u) count_input(now);
   count.pictures++; count.bytes += n; came = now;
   if (n > count.most) count.most = n;
   if (i.sps) {
@@ -856,7 +901,13 @@ static DWORD fingers(void *unused)
   return 0;
 }
 
-void carplay_start(void) { first_size(); thread_start("carplay", worker, 0, 128 * 1024, 249); thread_start("fingers", fingers, 0, 0, 249); }
+void carplay_start(void)
+{
+  lock_init(&gap_lock);
+  first_size();
+  thread_start("carplay", worker, 0, 128 * 1024, 249);
+  thread_start("fingers", fingers, 0, 0, 249);
+}
 void carplay_resize(void)
 {
   if (ending || carplay_link != LINK_READY || carplay_live > LIVE_NO) return;

@@ -291,7 +291,7 @@ check("copy view retains green FPS and ignores the IN warning",
       digits.property("color").name() == "#39ff75" and labels[0].property("color").name() == "#b6c9c3")
 look("copy and upload")
 tap("fpsBadge"); did("taps on copy measurements reach CarPlay", (3, 1))
-for reason, label in enumerate(("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME")):
+for reason, label in enumerate(("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND")):
     tell(transferReason=reason)
     check("copy path is " + label, labels[4].property("text") == label and
           labels[4].parentItem().boundingRect().contains(labels[4].mapRectToItem(labels[4].parentItem(), labels[4].boundingRect())))

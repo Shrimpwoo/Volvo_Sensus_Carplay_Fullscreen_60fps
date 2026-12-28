@@ -3,12 +3,9 @@ from html import escape
 import json
 from string import Template
 
+from fps_schema import FIELDS, REASONS, VERSIONS
 
-_FIELDS = (
-    "end_ms span_ms in dec buf ui gl fps queue wait upload submit swap age copy y uv "
-    "pairs direct packed reason skip replaced beatmax cpu wall samples stalls timer "
-    "peak signals waits swaps"
-).split()
+_FIELDS = ["end_ms", *FIELDS]
 _DASH = "—"
 
 
@@ -46,8 +43,36 @@ def _compare(groups):
     return "".join(cells)
 
 
+def _transfer_summary(rows):
+    """Summarize observed events only. Never treat a missing row as zero."""
+    def gaps(name, maximum, count):
+        ends = [r[count] for r in rows if r[count] >= 0]
+        times = [r[maximum] for r in rows if r[maximum] >= 0]
+        return (f"{name} {sum(ends) if ends else _DASH}회"
+                f" (최대 {str(max(times)) + 'ms' if times else _DASH})")
+
+    def cost(label, key, number):
+        known = [(number(r), r[key]) for r in rows if number(r) >= 0]
+        samples = sum(n for n, ms in known if ms >= 0)
+        avg = (f"{sum(n * ms for n, ms in known if ms >= 0) / samples:.1f}ms"
+               if samples else _DASH)
+        return f"{label} {sum(n for n, _ in known) if known else _DASH}장 · {avg}"
+
+    def row_copies(r):
+        return r["packed"] - r["bulk"] if r["bulk"] >= 0 and r["packed"] >= 0 else -1
+
+    counts = [gaps("입력", "max_in_ms", "in_long"), gaps("새 영상 교환", "max_swap_ms", "swap_long")]
+    costs = [cost("블록 복사", "bulk_ms", lambda r: r["bulk"]),
+             cost("행별 복사", "row_ms", row_copies),
+             cost("직접 업로드", "direct_ms", lambda r: r["direct"])]
+    return ('<div class="transfer"><p><b>100ms 초과 간격</b> &nbsp; ' + " / ".join(counts) +
+            '</p><p><b>처리 장수와 평균 시간</b> &nbsp; ' + " / ".join(costs) +
+            '</p><p class="muted interactive">유효 구간에 기록된 값입니다. 복사는 CP, 직접 업로드는 UP의 구간 평균을 각 방식의 장수로 가중했습니다. 서로 다른 작업을 측정하므로 시간만으로 우열을 판단하기 어렵습니다.</p></div>')
+
+
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
+    extended = meta.get("version") == VERSIONS["CP13"]
     data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and r["span_ms"] > 0]
     low = [r for r in valid if r["fps"] < 20]
@@ -87,7 +112,8 @@ def render(meta, rows):
         p95=percentile("p95_ms"), p99=percentile("p99_ms"), intervals=f"{intervals:,}",
         short=_percent(short, _duration(upload)), long=_percent(long, _duration(upload)),
         comparison=_compare([("전체", valid), ("20 FPS 미만", low), ("30 FPS 이상", high)]),
-        hidden="" if data else "hidden",
+        hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
+        transfer_summary=_transfer_summary(valid) if extended and valid else "",
         # Only whitelisted integer fields are embedded. No original QR payload,
         # file path or arbitrary text from the input is evaluated as script.
         records=json.dumps(data, separators=(",", ":")), elapsed_ms=elapsed,
@@ -128,6 +154,11 @@ button:hover,select:hover{background:var(--tint)}
 .metrics small{display:block}
 .notice{margin-top:14px;background:var(--warn);padding:9px 12px;border-radius:8px;color:var(--amber)}
 .foot{margin-top:12px;font-size:13px;color:var(--quiet)}
+.transfer{margin-top:12px;font-size:14px;border-top:1px solid var(--rule);padding-top:10px}
+.transfer p+p{margin-top:4px}
+.extra-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:8px;margin-top:12px}
+.extra-grid div{background:var(--bg);padding:10px 12px;border-radius:8px;font-size:13px}
+.extra-grid b{display:block;margin-bottom:4px}
 .chart{margin-top:16px}
 .legend{justify-content:flex-start;gap:7px 15px;font-size:13px}
 .legend span{display:flex;align-items:center;gap:5px}
@@ -174,7 +205,8 @@ footer{text-align:center;margin:12px}
  section{break-inside:avoid;padding:10px;margin:0 0 10px;border-radius:5px}
  .metrics{grid-template-columns:repeat(4,1fr);gap:6px}.big,.metrics>div:last-child .big{font-size:16pt}
  button,.controls,section:last-of-type,.cursor,.focus,.interactive{display:none}
- .plot{height:85px}.chart,.foot,.scroll,.notice{margin-top:6px}
+ .plot{height:77px}.chart,.foot,.scroll,.notice,.transfer{margin-top:6px}
+ .transfer{font-size:9pt;padding-top:4px}
  .scroll{overflow:visible}table{font-size:8.5pt}thead{font-size:8pt}td,th{padding:3px 2px}
  .foot,footer,.muted,small{font-size:9pt;line-height:1.4}
 }
@@ -198,7 +230,8 @@ footer{text-align:center;margin:12px}
   <div>교환 간격 P95 / P99<div class="big">$p95 / $p99</div><small>단위 ms · 간격 $intervals개</small></div>
  </div>
  $note
- <p class="foot">평균 FPS는 새 영상이 포함된 Qt 버퍼 교환 횟수를 유효 시간으로 나눈 값입니다. P95와 P99는 이런 교환 사이의 간격을 짧은 순으로 나열했을 때 95%, 99% 지점에 있는 근삿값입니다. 패널의 물리적 주사율은 별도입니다.</p>
+ <p class="foot">평균 FPS는 새 영상이 포함된 Qt 버퍼 교환 횟수를 유효 시간으로 나눈 값입니다. P95와 P99는 이런 교환 사이의 간격을 짧은 순으로 나열했을 때 95%, 99% 지점에 있는 근삿값입니다. 입력이 뜸한 시간도 포함됩니다. 패널의 물리적 주사율은 별도입니다.</p>
+ $transfer_summary
 </section>
 <section id="series" $hidden>
  <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
@@ -213,7 +246,7 @@ footer{text-align:center;margin:12px}
  <div class="focus">
   <div class="row"><output id="sample" for="scrub" aria-live="polite"></output><small>— 표시는 측정값 없음</small></div>
   <p id="gap" class="notice" hidden>이 구간은 유효한 측정값이 없습니다. 그래프에서 사선으로 표시합니다.</p>
-  <div id="detail"><div id="groups"></div><p id="extras" class="muted"></p><p id="path" class="foot"></p></div>
+  <div id="detail"><div id="groups"></div><p id="extras" class="muted"></p><p id="path" class="foot"></p><div id="extended" hidden></div></div>
  </div>
 </section>
 <section>
@@ -235,6 +268,7 @@ footer{text-align:center;margin:12px}
   <p><b>Q</b>는 알림이 GUI에 도착할 때까지, <b>WAIT</b>는 첫 갱신 요청부터 그리기 시작까지의 시간입니다. <b>UP</b>은 텍스처 준비와 업로드, <b>DRAW</b>는 나머지 그리기 작업, <b>SWP</b>는 그리기 종료부터 교환 신호까지입니다. 측정이 겹치거나 서로 다른 프레임을 사용하므로 이 시간을 더하면 안 됩니다.</p>
   <p><b>AGE</b>는 디코딩 후 복사 시작 또는 직접 업로드할 영상을 가져올 때까지, <b>CP</b>는 실제 출력에 사용한 복사본의 평균 복사 시간입니다. <b>Y · UV</b>는 밝기와 색상 텍스처의 업로드 시간입니다. 전송 상태 아래 숫자는 준비된 텍스처 쌍 수입니다.</p>
   <p><b>SKIP · REPL</b>은 복사 전 생략과 그리기 전 교체 횟수입니다. <b>BEAT</b>는 Qt 보조 타이머의 최대 간격, <b>CPU · WALL</b>은 같은 업로드 표본의 렌더 스레드 실행 시간과 실제 경과 시간입니다. GPU 사용률은 포함되지 않습니다.</p>
+  <p><b>0.1.13의 최대 간격</b>은 입력 또는 새 영상 교환 사이의 시간입니다. 간격이 끝나는 구간에 기록되며 구간 길이보다 길 수 있습니다. 두 그래프의 값은 같은 영상 한 장의 처리 지연을 뜻하지 않습니다. 출력 버퍼 여유는 설정 개수에서 최소 개수를 뺀 값입니다. 실제 빈 버퍼 수와 다를 수 있습니다.</p>
   <p>0은 실제 횟수가 없거나 시간이 반올림된 결과입니다. 유효 표본이 없으면 — 로 표시합니다. 긴 공백을 가로질러 값을 보간하지 않습니다.</p>
  </details>
 </section>
@@ -255,12 +289,14 @@ if (rows.length) {
   const scrub=byId("scrub");
   scrub.max=rows.length-1;
   scrub.disabled=rows.length===1;
-  const paths=["PAIR","ROW","BUF","FMT","BUSY","PERF","ERR","WARM","TIME"];
+  const extended=$extended;
+  const paths=$reasons;
   const meanings=[
     "전송 상태 수집 대기", "패딩이 있는 영상을 직접 읽을 행 간격 기능이 없음",
     "디코더 버퍼 여유 부족 또는 확인 불가", "버퍼 형식이나 배치가 직접 전송 조건과 다름",
     "앞선 직접 업로드 버퍼를 사용 중이거나 반환 대기 중", "직접 업로드가 느려 일반 복사로 복귀",
-    "직접 업로드 오류로 일반 복사 재시도", "일반 복사 기준 측정 중", "시험 시간 내 표본이 부족해 일반 복사로 복귀"
+    "직접 업로드 오류로 일반 복사 재시도", "일반 복사 기준 측정 중", "시험 시간 내 표본이 부족해 일반 복사로 복귀",
+    "패딩을 포함해 블록 단위로 복사", "블록 복사 시험이 느려 행별 복사로 복귀", "패딩을 포함한 처리에 필요한 버퍼 범위 조건을 충족하지 않음"
   ];
   const groups=[
     ["프레임 처리량","초당 횟수",["IN","DEC","BUF","UI","GL","FPS"],["in","dec","buf","ui","gl","fps"]],
@@ -280,15 +316,14 @@ if (rows.length) {
     }
     return d;
   }
-  function chart(name,a,b,minimum) {
+  function chart(name,a,b,minimum,firstLabel=a.toUpperCase(),secondLabel=b.toUpperCase()) {
     const top=rows.reduce((m,r)=>valid(r)?Math.max(m,r[a],r[b]):m,minimum);
     const limit=Math.ceil(top/10)*10;
     const box=document.createElement("div");
     box.className="chart";
     const bands=rows.filter(r=>!valid(r)).map(r=>'<rect x="'+1000*start(r)/end+'" width="'+1000*Math.max(0,r.span_ms)/end+'" height="100" fill="url(#stripe-'+a+')"/>').join("");
     const ticks=[0,.25,.5,.75,1].map(f=>"<span>"+sec(Math.round(end*f))+"</span>").join("");
-    const label=a==="upload"?"UP":a.toUpperCase();
-    box.innerHTML='<div class="legend"><b>'+name+'</b><span>'+label+'</span><span class="alt">'+b.toUpperCase()+'</span>'+
+    box.innerHTML='<div class="legend"><b>'+name+'</b><span>'+firstLabel+'</span><span class="alt">'+secondLabel+'</span>'+
       (bands?'<span class="gap">측정 공백</span>':'')+'</div>'+
       '<div class="plot"><div class="axis yaxis"><span>'+limit+'</span><span>'+limit/2+'</span><span>0</span></div>'+
       '<svg viewBox="0 0 1000 100" preserveAspectRatio="none" role="img" aria-label="'+name+' '+a+' 및 '+b+' 추이">'+
@@ -305,9 +340,35 @@ if (rows.length) {
     }
     plot.onpointerdown=e=>{plot.setPointerCapture(e.pointerId);seek(e)};
     plot.onpointermove=e=>{if(plot.hasPointerCapture(e.pointerId)) seek(e)};
+    return box;
   }
   chart("프레임 처리량 · 초당","fps","in",60);
-  chart("업로드와 그리기 대기 · ms","upload","wait",30);
+  chart("업로드와 그리기 대기 · ms","upload","wait",30,"UP");
+  if (extended && rows.some(r=>has(r,"max_swap_ms")||has(r,"max_in_ms"))) {
+    const box=chart("최대 간격 · ms","max_swap_ms","max_in_ms",100,"새 영상 교환","입력");
+    box.classList.add("interactive");
+    const note=document.createElement("small");
+    note.textContent="간격이 끝난 구간에 표시합니다. 정지 화면 등으로 입력이 뜸해지면 새 영상 교환도 줄어들 수 있습니다.";
+    box.append(note);
+  }
+  function showExtended(r) {
+    const block=byId("extended");
+    block.hidden=false;
+    block.className="extra-grid";
+    const unit=(n,s)=>n>=0?n+s:"—";
+    const ms=n=>unit(n,"ms");
+    const count=n=>unit(n,"회");
+    const support=n=>n===1?"사용 가능":n===0?"사용 불가":"—";
+    const rows=r.packed>=0&&r.bulk>=0?r.packed-r.bulk:-1;
+    const info=[
+      ["최대 간격과 100ms 초과 횟수","입력 "+ms(r.max_in_ms)+" · "+count(r.in_long),"교환 "+ms(r.max_swap_ms)+" · "+count(r.swap_long)],
+      ["디코더 출력","행 간격 "+unit(r.pitch,"B")+" · "+unit(r.slice_height,"행"),"버퍼 "+fmt(r.buffers)+" / 최소 "+fmt(r.min_buffers)+" / 여유 "+fmt(r.spare)],
+      ["복사 장수와 평균 CP","블록 "+unit(r.bulk,"장")+" · "+ms(r.bulk_ms),"행별 "+unit(rows,"장")+" · "+ms(r.row_ms)],
+      ["직접 업로드와 평균 UP",unit(r.direct,"장")+" · "+ms(r.direct_ms),"그중 패딩 포함 "+unit(r.wide_direct,"장")],
+      ["측정 및 전송 기능","스레드 CPU 계측 "+support(r.cpu_state),"GL 행 간격 지정 "+support(r.unpack_rows)]
+    ];
+    block.innerHTML=info.map(([title,a,b])=>"<div><b>"+title+"</b>"+a+"<br>"+b+"</div>").join("");
+  }
   function select(i) {
     i=Math.max(0,Math.min(rows.length-1,i));
     const r=rows[i];
@@ -339,6 +400,7 @@ if (rows.length) {
     ];
     byId("extras").textContent=extra.map(([label,key])=>label+" "+fmt(r[key])).join("  ·  ");
     byId("path").textContent=mode+" · "+(r.direct>0?"이 구간에 디코더 버퍼에서 직접 업로드한 프레임이 있습니다.":meanings[r.reason]||"전송 상태 미기록");
+    if(extended)showExtended(r);
   }
   scrub.oninput=()=>select(+scrub.value);
   byId("prev").onclick=()=>select(+scrub.value-1);

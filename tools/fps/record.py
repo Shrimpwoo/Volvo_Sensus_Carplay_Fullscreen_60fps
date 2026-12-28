@@ -1,4 +1,4 @@
-"""CP12 v1. Decode only the numeric measurements published by fps_test.c."""
+"""CP12 and CP13 v1. Decode only the numeric measurements published by fps_test.c."""
 import base64
 import binascii
 import csv
@@ -8,16 +8,15 @@ import re
 import struct
 import zlib
 
+from fps_schema import BASE_FIELDS, FIELDS, REASONS, VERSIONS
 from report import render
 
-FIELDS = ("span_ms in dec buf ui gl fps queue wait upload submit swap age copy y uv "
-          "pairs direct packed reason skip replaced beatmax cpu wall samples stalls "
-          "timer peak signals waits swaps").split()
+HEADER = struct.Struct("<4s4BIhhI")
 CHUNK = 370
-MAX_BYTES = 20 + 121 * (4 + len(FIELDS) * 4)
-MAX_PAGES = (MAX_BYTES + CHUNK - 1) // CHUNK
-PAGE = re.compile(r"CP12:([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
-REASONS = ("PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME")
+MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + len(fields) * 4)
+             for fmt, fields in (("CP12", BASE_FIELDS), ("CP13", FIELDS))}
+PREFIXES = tuple(fmt + ":" for fmt in VERSIONS)
+PAGE = re.compile(r"(CP1[23]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
 
 
 def require(condition, message="지원되지 않거나 손상된 측정 데이터입니다."):
@@ -27,75 +26,90 @@ def require(condition, message="지원되지 않거나 손상된 측정 데이�
 
 def parse_page(text):
     m = PAGE.fullmatch(text.strip())
-    require(m, "0.1.12의 CP12 QR 코드가 아닙니다.")
-    key, number, total, code = m.groups()
+    require(m, "CarPlay Full의 CP12 또는 CP13 QR 코드를 선택하세요.")
+    fmt, key, number, total, code = m.groups()
     number, total = int(number), int(total)
-    require(1 <= number <= total <= MAX_PAGES)
+    require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
     try:
         data = base64.b32decode(code + "=" * (-len(code) % 8))
     except binascii.Error as exc:
         raise ValueError("QR 문자가 손상되었습니다.") from exc
     require(base64.b32encode(data).decode().rstrip("=") == code)
     require(0 < len(data) <= CHUNK and (number == total or len(data) == CHUNK))
-    return key, number, total, data
+    require((number - 1) * CHUNK + len(data) <= MAX_BYTES[fmt])
+    return fmt, key, number, total, data
+
+
+def read_group(data, pos, last, first, width):
+    """A mask is immediately followed by its deltas, before the next mask."""
+    require(pos + width <= len(data))
+    mask = int.from_bytes(data[pos:pos+width], "little")
+    pos += width
+    for bit in range(width * 8):
+        if not mask & (1 << bit):
+            continue
+        value = 0
+        for shift in range(0, 28, 7):
+            require(pos < len(data))
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if not byte & 128:
+                require(byte != 0)  # no unchanged fields or overlong encodings
+                break
+        else:
+            raise ValueError("기록값이 올바른 범위를 벗어났습니다.")
+        last[first + bit] += (value >> 1) ^ -(value & 1)
+    return pos
 
 
 class Pages:
     def __init__(self):
-        self.key, self.total, self.parts = "", 0, {}
+        self.fmt, self.key, self.total, self.parts = "", "", 0, {}
 
     @property
     def missing(self):
         return [k for k in range(1, self.total + 1) if k not in self.parts]
 
     def add(self, text):
-        key, n, total, data = parse_page(text)
-        require(not self.key or (self.key, self.total) == (key, total),
+        fmt, key, n, total, data = parse_page(text)
+        require(not self.key or (self.fmt, self.key, self.total) == (fmt, key, total),
                 "다른 테스트의 QR입니다. 한 번에 한 세션만 선택하세요.")
         require(self.parts.get(n, data) == data, f"{n}번 페이지가 서로 다릅니다. 초기화하고 다시 읽으세요.")
-        self.key, self.total = key, total
+        self.fmt, self.key, self.total = fmt, key, total
         self.parts[n] = data
 
     def unpack(self):
         require(self.total, "읽은 QR이 없습니다.")
         require(not self.missing, "누락된 페이지 " + ", ".join(map(str, self.missing)))
         data = b"".join(self.parts[i] for i in range(1, self.total + 1))
-        require(20 <= len(data) <= MAX_BYTES)
+        require(HEADER.size <= len(data) <= MAX_BYTES[self.fmt])
         require(f"{zlib.crc32(data):08X}" == self.key, "검사값이 일치하지 않습니다. 초기화 후 다시 읽으세요.")
-        signature, version, flags, seconds, n, intervals, p95, p99, seq = struct.unpack_from("<4s4BIhhI", data)
-        require(signature == b"CP12" and version == 1 and not flags & ~3)
+        signature, version, flags, seconds, n, intervals, p95, p99, seq = HEADER.unpack_from(data)
+        require(signature == self.fmt.encode("ascii") and version == 1 and not flags & ~3)
         require(seconds in (30, 60, 120) and 1 <= n <= 121)
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
-        pos, end, last, rows = 20, 0, [0] * len(FIELDS), []
+        extended = self.fmt == "CP13"
+        fields = FIELDS if extended else BASE_FIELDS
+        pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
-            require(pos + 4 <= len(data))
-            mask = int.from_bytes(data[pos:pos+4], "little")
-            pos += 4
-            for idx in range(len(last)):
-                if not (mask >> idx) & 1:
-                    continue
-                value = 0
-                for shift in range(0, 28, 7):
-                    require(pos < len(data))
-                    byte = data[pos]
-                    pos += 1
-                    value |= (byte & 127) << shift
-                    if not byte & 128:
-                        break
-                else:
-                    raise ValueError("기록값이 올바른 범위를 벗어났습니다.")
-                last[idx] += (value >> 1) ^ -(value & 1)
+            pos = read_group(data, pos, last, 0, 4)
+            if extended:
+                pos = read_group(data, pos, last, 32, 2)
             require(1 <= last[0] <= 3600000 and all(-1 <= v <= 1000000 for v in last[1:]))
             require(end < seconds * 1000)
             if last[0] > 2500:
                 require(all(v == -1 for v in last[1:]))
             else:
-                require(0 <= last[6] and 0 <= last[31] <= 1000 and 0 <= last[19] < len(REASONS))
+                require(0 <= last[6] and 0 <= last[31] <= 1000 and 0 <= last[19] < (len(REASONS) if extended else 9))
+                if extended:
+                    require(last[45] <= 1 and last[46] <= 1)
+                    require(last[37] <= last[17] and last[38] <= last[18])
             end += last[0]
-            rows.append(dict(end_ms=end, **dict(zip(FIELDS, last))))
+            rows.append(dict(end_ms=end, **dict(zip(fields, last))))
         require(pos == len(data) and bool(flags & 1) == (end < seconds * 1000))
-        meta = dict(version="0.1.12", id=self.key, sequence=seq, requested_s=seconds, elapsed_ms=end,
+        meta = dict(version=VERSIONS[self.fmt], id=self.key, sequence=seq, requested_s=seconds, elapsed_ms=end,
                     partial=bool(flags & 1), hidden=bool(flags & 2), p95_ms=p95, p99_ms=p99, intervals=intervals)
         return meta, rows
 
@@ -117,7 +131,7 @@ def scan_image(image):
             if max(shot.size) < 1800:
                 shot = shot.resize((2 * shot.width, 2 * shot.height))
         hits = zxingcpp.read_barcodes(shot, formats=zxingcpp.BarcodeFormat.QRCode)
-        found = [r.text for r in hits if r.valid and r.text.startswith("CP12:")]
+        found = [r.text for r in hits if r.valid and r.text.startswith(PREFIXES)]
         if found:
             return found
     raise ValueError("QR을 찾지 못했습니다. 흰 여백까지 포함해 선명하게 촬영하세요.")
@@ -143,10 +157,11 @@ def export(pages, target):
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "samples.csv").open("w", encoding="utf-8-sig", newline="") as fp:
         writer = csv.writer(fp)
-        writer.writerow(["end_ms", *FIELDS, "path_label"])
+        columns = ["end_ms", *(FIELDS if pages.fmt == "CP13" else BASE_FIELDS)]
+        writer.writerow([*columns, "path_label"])
         for row in rows:
             reason = "DIR" if row["direct"] > 0 else REASONS[row["reason"]] if row["reason"] >= 0 else ""
-            writer.writerow(["" if row[k] < 0 else row[k] for k in ("end_ms", *FIELDS)] + [reason])
+            writer.writerow(["" if row[k] < 0 else row[k] for k in columns] + [reason])
     (folder / "record.json").write_text(json.dumps(dict(meta=meta, rows=rows), ensure_ascii=False, indent=2), encoding="utf-8")
     (folder / "report.html").write_text(report, encoding="utf-8")
     return folder / "report.html"

@@ -364,7 +364,10 @@ private:
   void readSample(unsigned now, unsigned elapsed, unsigned window = 0)
   {
     static const char *const names[6] = { "inputFps", "decodeFps", "bufferFps", "requestFps", "drawFps", "videoFps" };
-    const unsigned totals[6] = { carplay_inputs(), video_decoded(), video_buffered(), pictureRequests,
+    const bool recording = window && fps_status()->state == FPS_ACTIVE;
+    int maxInput = -1, longInputs = 0;
+    const unsigned inputs = recording ? fps_input_sample(&maxInput, &longInputs) : carplay_inputs();
+    const unsigned totals[6] = { inputs, video_decoded(), video_buffered(), pictureRequests,
                                  screen_fresh_draws(), screen_fresh_swaps() };
     unsigned stalls = carplay_queue_stalls();
     screen_timing s;
@@ -400,17 +403,24 @@ private:
       updateProperty(loadNames[i], elapsed ? load[i] : -1, lastLoad[i]);
     lastSkipped = skipped;
     lastReplaced = replaced;
-    if (window && fps_status()->state == FPS_ACTIVE) {
+    if (recording) {
       /* One whitelisted numeric snapshot, using exactly the HUD's counters.
        * Long UI pauses get a duration-only gap rather than zero FPS. */
-      int values[32] = {
+      int values[FPS_FIELDS] = {
         (int)(window > 3600000 ? 3600000 : window),
         lastFps[0], lastFps[1], lastFps[2], lastFps[3], lastFps[4], lastFps[5],
         ms[0], ms[1], ms[2], ms[3], ms[4],
         path[0], path[1], path[2], path[3], path[4], (int)s.direct, (int)s.copies, (int)s.path,
         load[0], load[1], load[2], load[3], load[4], (int)s.cpu_samples,
-        (int)(stalls - sampleStalls), (int)rescued, (int)queueMax, (int)queueCount, (int)s.waits, (int)s.swaps
+        (int)(stalls - sampleStalls), (int)rescued, (int)queueMax, (int)queueCount, (int)s.waits, (int)s.swaps,
+        /* CP13: decoder layout, transfer counts and path-specific mean times,
+         * input/swap intervals, capability flags and direct upload mean. */
+        -1, -1, -1, -1, -1, (int)s.wide_direct, (int)s.bulk,
+        meanMs(s.bulk_copy, s.bulk), meanMs(s.copy - s.bulk_copy, s.copies - s.bulk),
+        maxInput, (int)s.max_swap_ms, longInputs, (int)s.swap_long,
+        upload_clock_state(), (int)s.unpack_rows, meanMs(s.direct_upload, s.direct)
       };
+      video_layout(values + 32);
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();

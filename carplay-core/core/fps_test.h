@@ -5,6 +5,7 @@ extern "C" {
 #endif
 
 enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
+enum { FPS_FIELDS = 48 };
 typedef struct {
   int state, duration, remaining, hidden, error, ready;
   int elapsed, samples, avg10, low, high, p95, p99, low_ms, high_ms, gaps, pages, partial;
@@ -16,8 +17,12 @@ void fps_init(void);
 int fps_poll(void);
 void fps_command(int command, int value, int available);
 void fps_begin(void);
-void fps_capture(const int values[32]);
+void fps_capture(const int values[FPS_FIELDS]);
 void fps_finish(void);
+/* Input intervals use the timestamps of the existing ring reads. */
+void fps_input_track(int enabled);
+unsigned fps_input_sample(int *max_ms, int *over_100);
+int upload_clock_state(void);    /* -1 unconfirmed, 0 unavailable, 1 usable */
 /* Cross-thread histogram is synchronized by the renderer's timing lock. */
 void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99);
 #ifdef __cplusplus

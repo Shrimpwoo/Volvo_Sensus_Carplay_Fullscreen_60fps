@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.12",
-      "versionCode": 13,
-      "summary": "Offline FPS test and QR export for PC analysis. Full resolution and Restore Full Screen. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.13",
+      "versionCode": 14,
+      "summary": "Full-resolution NV12 transfer trials, CP13 diagnostics and fullscreen return after camera/Home. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.12.zip",
-      "size": 89353,
-      "sha256": "2c0ae1be617bff40fbd607f27557498b281821d01ca0b9b70bbd8b13c59b4ae3",
+      "url": "packages/0x000000DB-0.1.13.zip",
+      "size": 92315,
+      "sha256": "f0c7c154d24a04c7149dcca53c1e0ea224d5bdfa0fbf774b207ac6d4f42e6fb2",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.12",
+          "versionCode": 13,
+          "url": "packages/0x000000DB-0.1.12.zip",
+          "size": 89353,
+          "sha256": "2c0ae1be617bff40fbd607f27557498b281821d01ca0b9b70bbd8b13c59b4ae3",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.11",
           "versionCode": 12,

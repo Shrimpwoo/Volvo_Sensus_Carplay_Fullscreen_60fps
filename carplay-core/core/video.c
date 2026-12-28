@@ -60,6 +60,28 @@ static video_frame latest;
 static u32 direct_mode, latest_came, taken_came, offered_at;
 void video_direct(int mode) { __atomic_store_n(&direct_mode, (u32)mode, __ATOMIC_RELEASE); }
 
+/* Published with picture_mode after OMX has returned the actual port layout.
+ * The minimum is a declared requirement, not a live free-buffer count. */
+static int layout[5];
+void video_layout(int out[5])
+{
+  for (int i = 0; i < 5; ++i) out[i] = -1;
+  if (!work) return;
+  lock_in(&lk);
+  if (picture_mode) memcpy(out, layout, sizeof layout);
+  lock_out(&lk);
+}
+
+/* On slow transfers give the existing latest-picture queue a chance to
+ * coalesce during the start of an upload. Neither GL nor OMX waits on us. */
+static u32 uploading_at, previous_upload;
+void video_upload_begin(u32 tick) { __atomic_store_n(&uploading_at, tick, __ATOMIC_RELEASE); }
+void video_upload_end(u32 elapsed)
+{
+  __atomic_store_n(&previous_upload, elapsed, __ATOMIC_RELAXED);
+  __atomic_store_n(&uploading_at, 0, __ATOMIC_RELEASE);
+}
+
 void video_push(const u8 *p, u32 n, u32 ts, int config)
 {
   lock_in(&lk);
@@ -242,6 +264,12 @@ static int open_decoder(int w, int h)
   taken_at = GetTickCount();
   last_gap = next_gap = 0;
   copy_lead = 8;
+  const u32 *out = port[1];
+  layout[0] = out[14] && out[14] <= 8192 ? (int)out[14] : -1;
+  layout[1] = out[15] && out[15] <= 8192 ? (int)out[15] : -1;
+  layout[2] = (int)out[4];
+  layout[3] = out[5] && out[5] <= out[4] ? (int)out[5] : -1;
+  layout[4] = layout[3] < 0 ? -1 : layout[2] - layout[3];
   picture_mode = 1;
   lock_out(&lk);
   for (u32 i = 0; i < port[1][4]; i++) {
@@ -458,14 +486,21 @@ static int keep(omx_buffer *b, u32 decoded_at)
   const u8 *uv = b->data + b->offset + row * rows + row * (u32)(now.y / 2) + (u32)now.x;
   video_frame f = { y, uv, (int)w, (int)h, (int)row, 1, 1, 0, 0, PACKED };
   u32 mode = __atomic_load_n(&direct_mode, __ATOMIC_ACQUIRE);
-  /* Only the known full-size linear NV12 format, with two spare outputs.
-   * No assumptions about opaque OMX handles or the decoder's padding. */
+  /* The ordinary packed path reads only the visible bytes. Both wide paths
+   * read the last UV row's padding too. Verify its *entire* extent against
+   * nFilledLen and nAllocLen before allowing either path. */
+  int wide = row != w && (mode == TRANSFER_WIDE || mode == TRANSFER_BULK);
+  int bulk = 0;
   if (!mode) f.path = WARMING;
   else if (!b->room || p[20] != NV12 || p[14] != row || p[15] != rows ||
            w != FULL_W || h != FULL_H || now.x || now.y || (row & 3) ||
            b->filled < extent || b->filled > b->room - b->offset) f.path = BAD_LAYOUT;
-  else if (row != w && mode != 2) f.path = NO_ROWS;
-  else if (p[4] < 4 || !p[5] || p[5] > p[4] - 2) f.path = NO_SPARES;
+  else if (wide && (row > MAX_PITCH || (rows & 1) || b->filled < row * (rows + h / 2))) f.path = PAD_BOUNDS;
+  else if (row != w && !wide && mode != TRANSFER_ROWS) f.path = NO_ROWS;
+  else if (mode == TRANSFER_BULK || p[4] < 4 || !p[5] || p[5] > p[4] - 2) {
+    bulk = wide;
+    f.path = NO_SPARES;
+  }
   else {
     lock_in(&lk);
     if (!reading && !finished) {
@@ -473,9 +508,12 @@ static int keep(omx_buffer *b, u32 decoded_at)
       return 1;
     }
     f.path = LOAN_BUSY;
+    bulk = wide;                                      /* keep both texture allocations at the same width */
     lock_out(&lk);
   }
-  need = w * h * 3 / 2;
+  /* Reserve room for the bounded wide trial up front. Do not allocate
+   * a second four-frame pool when a stream first switches away from rows. */
+  need = (w == FULL_W && h == FULL_H ? MAX_PITCH : w) * h * 3 / 2;
   if (picture_room < need) {
     lock_in(&lk);
     newest = showing = -1;
@@ -490,7 +528,11 @@ static int keep(omx_buffer *b, u32 decoded_at)
   u8 *o = picture[to];
   int large = way() && !((w | row | (u32)y | (u32)uv | (u32)o) & 3);
   u32 begin = GetTickCount();
-  if (row == w) {
+  if (bulk) {
+    copy_fast(o, y, row * h);
+    copy_fast(o + row * h, uv, row * h / 2);
+    f.path = PADDED_COPY;
+  } else if (row == w) {
     /* A packed plane can be copied in one pass. UV may still start after padded rows. */
     if (large) { copy_large(o, y, w * h); copy_large(o + w * h, uv, w * h / 2); }
     else { copy_fast(o, y, w * h); copy_fast(o + w * h, uv, w * h / 2); }
@@ -508,11 +550,12 @@ static int keep(omx_buffer *b, u32 decoded_at)
   copy_lead = (3 * copy_lead + (copied > 24 ? 24 : copied) + 2) / 4;
   if (copied > stats.max_copy) stats.max_copy = copied;
   if (copied > 15) stats.slow++;
-  f.y = picture[to]; f.uv = picture[to] + w * h; f.pitch = (int)w; f.direct = 0;
+  f.pitch = (int)(bulk ? row : w);
+  f.y = picture[to]; f.uv = picture[to] + f.pitch * h; f.direct = 0;
   f.age = begin - decoded_at; f.copy = copied;
   publish(b, 0, &f, to, decoded_at);
   t = GetTickCount() - t;
-  way_took(copied);
+  if (!bulk) way_took(copied);
   if (t > most) most = t;
   sum += t;
   if (t > 15) slow++;
@@ -534,16 +577,24 @@ static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
     for (u32 i = out_got + 1; i != out_put; i++) {
       if (out_full[i % 64]->filled) { *newer = 1; break; }
     }
-    if (!*newer && is_fresh && !offered && !reading && !finished &&
+    if (!*newer && !offered && !reading && !finished &&
         next_gap >= 32 && out_put - out_got == 1 &&
         port[1][4] >= 3 && port[1][5] && port[1][4] > port[1][5]) {
       u32 t = GetTickCount(), age = t - published_at, since = t - taken_at;
       u32 cutoff = next_gap - copy_lead - 5;  /* lead <= 24, plus scheduling margin */
+      u32 start = __atomic_load_n(&uploading_at, __ATOMIC_ACQUIRE);
+      if (!is_fresh && start && t - start < 6 && since < cutoff && copy_lead >= 16 &&
+          __atomic_load_n(&previous_upload, __ATOMIC_RELAXED) >= 17) {
+        *wait = 6 - (t - start);
+        if (*wait > cutoff - since) *wait = cutoff - since;
+        deferred = 1;
+        return 0;
+      }
       /* Cover a 125 ms cadence without doing an extra replacement just
        * before the predicted copy. At slower rates refresh at least once
        * every 120 ms even if the next take never arrives. */
       const u32 max_wait = 120;
-      if (since < cutoff && age < max_wait) {
+      if (is_fresh && since < cutoff && age < max_wait) {
         *wait = cutoff - since;
         if (*wait > max_wait - age) *wait = max_wait - age;
         deferred = 1;

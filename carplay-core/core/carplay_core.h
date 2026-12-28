@@ -70,7 +70,10 @@ typedef struct {
   unsigned swaps, waits, wait, upload, submit, swap;
   unsigned age, copies, copy, y, uv, pairs, direct;
   unsigned path, cpu_ms, cpu_wall, cpu_samples;
+  unsigned wide_direct, bulk, bulk_copy, direct_upload;
+  unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
 } screen_timing;
+void video_layout(int out[5]);                        /* pitch, slice height, output count, minimum, nominal spare */
 void screen_read_timing(screen_timing *out);           /* GUI sample, totals in elapsed milliseconds */
 /* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
  * The input is read from the head unit's ring, not measured on the phone. */

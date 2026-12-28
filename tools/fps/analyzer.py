@@ -1,4 +1,4 @@
-"""Offline decoder for the CarPlay Full 0.1.12 diagnostic QR pages."""
+"""Offline decoder for CarPlay Full 0.1.12 and 0.1.13 diagnostic QR pages."""
 import argparse
 import os
 from pathlib import Path
@@ -7,7 +7,8 @@ import sys
 import threading
 import webbrowser
 
-from record import Pages, export, read_file, scan_image
+from fps_schema import VERSIONS
+from record import PREFIXES, Pages, export, read_file, scan_image
 
 APP = "Sensus FPS Analyzer"
 FROZEN = getattr(sys, "frozen", False)
@@ -24,7 +25,7 @@ def gui(target):
     import tkinter as tk
     from tkinter import filedialog, messagebox
     root = tk.Tk()
-    root.title(APP + "   ·   CarPlay Full 0.1.12")
+    root.title(APP + "   ·   CarPlay Full 0.1.13 / 0.1.12")
     root.geometry("780x580")
     root.minsize(720, 565)
     root.configure(bg="#0c141c")
@@ -56,7 +57,7 @@ def gui(target):
             w["state"] = "disabled" if busy else "normal"
         analyze["state"] = "normal" if ready and not busy else "disabled"
         meter["text"] = f"{len(pages.parts)} / {pages.total or '–'}"
-        session["text"] = "세션  " + (pages.key or "대기 중")
+        session["text"] = f"세션  {pages.key}   ·   {VERSIONS[pages.fmt]}" if pages.key else "세션 대기 중"
         progress.delete("all")
         count = pages.total or 1
         width = max(10, progress.winfo_width()) / count
@@ -117,7 +118,7 @@ def gui(target):
             data = root.clipboard_get().strip()
         except tk.TclError:
             data = ""
-        if data.startswith("CP12:"):
+        if data.startswith(PREFIXES):
             ingest([("클립보드", lambda: data.split())])
             return
         from PIL import ImageGrab
@@ -128,7 +129,7 @@ def gui(target):
             elif image:
                 ingest([("클립보드", lambda: scan_image(image))])
             else:
-                note["text"] = "QR 이미지 또는 CP12로 시작하는 텍스트를 먼저 복사하세요."
+                note["text"] = "QR 이미지 또는 CP13이나 CP12로 시작하는 텍스트를 먼저 복사하세요."
         except Exception as err:
             messagebox.showerror(APP, str(err), parent=root)
 
@@ -166,7 +167,7 @@ def gui(target):
 
     body = panel(root)
     body.pack(fill="both", expand=True, padx=30, pady=22)
-    label(body, "CARPLAY FULL   /   0.1.12                                      OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
+    label(body, "CARPLAY FULL   /   0.1.13 · 0.1.12                 OFFLINE", 10, "#63e4bf", True).pack(anchor="w")
     label(body, "Sensus  프레임 분석", 23, bold=True).pack(anchor="w", pady=(4, 6))
     label(body, "차량에서 FPS test → Show QR code를 열고 각 페이지를 한 장씩 촬영하세요.", 11, "#b5c9d6").pack(anchor="w")
     box = panel(body, "#172633", padx=20, pady=16)
@@ -206,7 +207,7 @@ def gui(target):
 
 def main():
     parser = argparse.ArgumentParser(description=APP)
-    parser.add_argument("photos", nargs="*", help="QR photos or CP12 text files")
+    parser.add_argument("photos", nargs="*", help="QR 사진 또는 CP13·CP12 텍스트 파일")
     parser.add_argument("--out", type=Path, default=DEFAULT_DIR)
     args = parser.parse_args()
     if not args.photos:

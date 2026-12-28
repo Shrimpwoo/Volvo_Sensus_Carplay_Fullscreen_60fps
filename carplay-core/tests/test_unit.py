@@ -7,18 +7,20 @@ the same names for what goes between that and the page: APP_PKG=path/to/MyApp/bu
 Windows CE, Qt, OpenGL ES and the decoder are stand-ins, from SensusAuto's tests/emulate.py (GPL 2.0). The unit's CarPlay program, its menu,
 its player and the iPhone are stand-ins too, made after what the programs of an IHU 3.2 do. So this shows that the program does what it
 should with them, not that the unit behaves like them. Time is made up."""
+import hashlib
 import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
-STORIES.extend(("recording", "recordpartial", "recordrecover", "recorderror"))
+STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recorderror"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
                 "cameraclosed", "cameracall", "camerapopup", "cameraoff", "cameranative", "cameraread",
@@ -26,8 +28,11 @@ STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerara
 STORIES.extend(("camerahomedismiss", "camerahomelate", "camerahomebounce", "camerahomereopen",
                 "camerahomeafter", "camerahometap"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
+WIDE = ("wide", "extprefix", "widebulk", "widerow", "wideslow", "widelate", "wideerror",
+        "widebounds", "widefilled", "widepitch")
+NATIVE = WIDE + ("recording",)
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
-STORIES.extend((*DIRECT, "extprefix", *CLOCKS, "pacechange", "restorecancel", "restoreread"))
+STORIES.extend((*DIRECT, *WIDE, *CLOCKS, "pacechange", "restorecancel", "restoreread"))
 if len(sys.argv) < 2 or sys.argv[1] not in STORIES:
     with ThreadPoolExecutor(min(len(STORIES), os.cpu_count() or 1)) as pool:       # each story is a program of its own
         done = list(pool.map(lambda s: subprocess.run([sys.executable, __file__, s] + sys.argv[1:], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT), STORIES))
@@ -38,6 +43,7 @@ from unicorn import Uc, UcError, UC_ARCH_ARM, UC_HOOK_CODE, UC_MODE_THUMB  # noq
 from unicorn.arm_const import *  # noqa: E402, F403
 
 STORY, VERBOSE = sys.argv[1], "-v" in sys.argv
+PITCH = 836 if STORY == "widepitch" else 768
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG = os.path.abspath(os.environ.get("APP_PKG") or os.path.join(ROOT, "build", "pkg"))      # another app on this core: its build/pkg
 UNIT = os.path.join(os.path.dirname(PKG), "test", STORY)
@@ -230,13 +236,13 @@ def nv12_fixture():
             row = bytes([(j + 53 * plane) % 251]) * 748
             if not j: row = (b"\xc0" if plane else b"\x51") * 8 + row[8:]
             rows.append(row)
-            padded.extend(row + b"\xfa" * 20)
+            padded.extend(row + b"\xfa" * (PITCH - 748))
         visible.append(b"".join(rows))
-        padded.extend(b"\xfb" * (768 * (4 if plane else 8)))
+        padded.extend(b"\xfb" * (PITCH * (4 if plane else 8)))
     return visible, bytes(padded)
 
 
-if STORY in DIRECT:
+if STORY in DIRECT + WIDE:
     visible_planes, padded_picture = nv12_fixture()
 
 
@@ -279,20 +285,26 @@ class Textures:
     extension_ptr = extension_queries = 0
     reading, planes = None, set()
     direct_draws, upload_sources = [], {}
+    wide_draws, bulk_draws, bulk_copies = [], [], []
+    shaders, programs, program, next_shader = {}, {}, None, 100
     cpu_ticks, cpu_reads = 0, 0
     decoded_at, ages = {}, []
     retry_failed = False
 
     @classmethod
-    def check_plane(cls, data, height):
-        # Require an exact live decoder address, or one of the packed NV12 planes.
+    def check_plane(cls, data, width_bytes, height):
+        # Require an exact live decoder address or a known staging allocation.
         # In particular, accepting a returned buffer just because its bytes still
         # look intact would mask a lifetime bug.
         uv = cls.active == 1
-        origin = data - (768 * 864 if uv else 0)
+        origin = data - (PITCH * 864 if uv else 0)
+        if width_bytes != 748:
+            assert STORY in NATIVE and width_bytes == PITCH <= 832 and not cls.failed
+            assert STORY not in ("widebounds", "widefilled"), "read beyond the last available UV byte"
         owner = next((b for b, base in Decoder.client.items() if base == origin), None)
         if owner is not None:
-            assert STORY in DIRECT and cls.failed is None, "unexpected direct upload"
+            assert STORY in DIRECT + NATIVE and cls.failed is None, "unexpected direct upload"
+            assert width_bytes == (748 if STORY in DIRECT else PITCH)
             assert owner not in Decoder.free_out and owner in Decoder.buffers[1]
             assert cls.reading in (None, owner) and cls.active not in cls.planes
             cls.reading = owner
@@ -300,14 +312,16 @@ class Textures:
             if len(cls.planes) == 2:
                 cls.reading = None
                 cls.planes.clear()
-        elif STORY in DIRECT or STORY == "extprefix":
-            assert sizes.get(data - (748 * 856 if uv else 0)) == 748 * 856 * 3 // 2, "unknown packed plane"
-        pixels = (384 if uv else 768) if owner is not None else 0
+        elif STORY in DIRECT + NATIVE:
+            staging = data - (width_bytes * 856 if uv else 0)
+            assert sizes.get(staging) in (748 * 856 * 3 // 2, 832 * 856 * 3 // 2), "unknown staging plane"
+            assert sizes[staging] >= width_bytes * 856 * 3 // 2
+        pixels = (384 if uv else 768) if owner is not None and STORY in DIRECT else 0
         if cls.qt_unpack:
             assert cls.unpack == {0x0CF2: pixels, 0x0CF3: 0, 0x0CF4: 0}, (cls.unpack, pixels)
-        pitch = 768 if owner is not None else 748
+        pitch = PITCH if owner is not None else width_bytes
         row = bytes(uc.mem_read(data + pitch * 3, 748))
-        if STORY in DIRECT:
+        if STORY in DIRECT + WIDE:
             raw = bytes(uc.mem_read(data, pitch * height))
             image = raw if pitch == 748 else b"".join(raw[i:i+748] for i in range(0, len(raw), pitch))
             base = visible_planes[cls.active]
@@ -329,7 +343,7 @@ class Textures:
             size = (arg(4), arg(5))
             assert (arg(2), arg(3)) == (0, 0) and cls.images[tex][:2] == size, (tex, size)
         # A whole nonuniform row includes the 44 bytes after the last 64-byte block.
-        row, owner = cls.check_plane(data, size[1])
+        row, owner = cls.check_plane(data, size[0] << cls.active, size[1])
         if allocate and STORY == "texturefallback" and tex >= 13 and cls.failed is None:
             cls.error, cls.failed = 0x0505, (len(cls.fresh), row)   # GL_OUT_OF_MEMORY, once
             return
@@ -339,7 +353,11 @@ class Textures:
             if STORY == "badclock": cls.cpu_ticks += 200000
         if STORY == "directslow" and owner is not None:
             now += 5
-        if not allocate and STORY in ("directerror", "retryerror") and owner is not None and cls.reading is None:
+        if STORY == "wideslow" and owner is not None:
+            now += 10
+        if STORY == "widelate" and owner is not None and len(cls.direct_draws) >= 40:
+            now += 18
+        if not allocate and STORY in ("directerror", "retryerror", "wideerror") and owner is not None and cls.reading is None:
             # The first plane succeeded. Both planes must now be retried from
             # staging memory before allowing a draw, with this exact row.
             cls.error, cls.failed = 0x0502, (len(cls.fresh), row)
@@ -362,12 +380,25 @@ class Textures:
     def draw(cls):
         pair = tuple(cls.bound)
         y, uv = (cls.images[t] for t in pair)
-        assert y[0] == 748 and uv[:2] == (374, y[1] // 2) and y[2] == uv[2], "Y and UV are from different frames"
+        assert uv[:2] == (y[0] // 2, y[1] // 2) and y[2] == uv[2], "Y and UV are from different frames"
+        assert abs(drawn["part"][0] - 748 / y[0]) < 1e-6, "incorrect horizontal crop"
+        # GLES is a stand-in. Inspect the program actually bound at draw time,
+        # including repaints, to catch UV interpolation into the padding.
+        source = cls.programs[cls.program]
+        if y[0] > 748:
+            assert "(p.x*0.5+0.5)*part.x" in source
+            assert "min(v.x,part.x*(747.5/748.0))" in source and "texture2D(y,a)" in source
+            assert "min(v.x,part.x*(747.0/748.0))" in source and "texture2D(c,b)" in source
+        else:
+            assert "texture2D(y,v)" in source and "texture2D(c,v)" in source
         if cls.uploaded:
             assert all(t in cls.uploaded for t in pair), "draw uses a stale texture"
             assert cls.reading is None and len({cls.upload_sources[t] for t in pair}) == 1
             if cls.upload_sources[pair[0]] is not None:
                 cls.direct_draws.append(len(cls.fresh))
+                if y[0] > 748: cls.wide_draws.append(len(cls.fresh))
+            elif y[0] > 748:
+                cls.bulk_draws.append(len(cls.fresh))
             cls.fresh.append((pair, y[2]))
             cls.fresh_at.append(now)
             if STORY in ("render8", "pacechange"): cls.ages.append(now - cls.decoded_at[y[2][0]])
@@ -403,7 +434,7 @@ def omx_state(d, new): d.state = new; pending.append((u32(d.cb), (d.comp, 0, 0, 
 
 
 def on_call(_uc, at, _size, _):
-    global updates, last_error, out_at
+    global updates, last_error, out_at, now
     n = names[(at - STUBS) // 4]
     r = 0
     if n.startswith("omx."): dec = Decoder; assert dec.use and dec.comp == arg(0)
@@ -418,7 +449,21 @@ def on_call(_uc, at, _size, _):
     if n == "GetTickCount": r = int(now)
     elif n == "LocalAlloc": r = alloc(arg(1))
     elif n == "LocalFree": spare.setdefault(sizes.pop(arg(0)), []).append(arg(0))
-    elif n == "memcpy": uc.mem_write(arg(0), bytes(uc.mem_read(arg(1), arg(2)))); return
+    elif n == "memcpy":
+        dst, src, count = arg(0), arg(1), arg(2)
+        if STORY in WIDE and count in (PITCH * 856, PITCH * 428):
+            assert STORY not in ("widebounds", "widefilled", "widepitch"), "unsafe full-pitch copy"
+            assert current is not gui and src - (PITCH * 864 if count == PITCH * 428 else 0) in Decoder.client.values()
+            if count == PITCH * 428:
+                assert Textures.bulk_copies[-1] == (dst - PITCH * 856, src - PITCH * 864, PITCH * 856)
+            Textures.bulk_copies.append((dst, src, count))
+            if STORY in ("widebulk", "widerow"): now += 1 if STORY == "widebulk" else 3
+        elif STORY in ("widebulk", "widerow") and count == 748 and src in Decoder.client.values():
+            # Warm-up alternates memcpy and inline VFP. Charge just the first
+            # Y row of each memcpy picture, averaging 2 ms across both paths.
+            now += 4
+        uc.mem_write(dst, bytes(uc.mem_read(src, count)))
+        return
     elif n == "Sleep": return pause("Sleep", now + max(1, arg(0)))
     elif n == "CreateEventW": r = handle("event " + (wstr(arg(3)) if arg(3) else "")); events[r] = bool(arg(2))
     elif n == "CreateMutexW": r = handle("mutex " + (wstr(arg(2)) if arg(2) else "")); last_error = 183 if arg(2) and wstr(arg(2)) in owned else 0
@@ -543,6 +588,7 @@ def on_call(_uc, at, _size, _):
         c = dec.comp = alloc(0x80); dec.cb = arg(3); dec.state = 1; dec.inputs = []; dec.free_out = []; dec.buffers = {0: [], 1: []}
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
         if STORY == "tightpool": dec.ports[1][5] = 5
+        if STORY in ("widebulk", "widerow"): dec.ports[1][5] = 6
         for off, f in ((0x14, "omx.command"), (0x18, "omx.get"), (0x1C, "omx.set"), (0x38, "omx.allocate"), (0x3C, "omx.free"), (0x40, "omx.empty"), (0x44, "omx.fill")): w32(c + off, stub(f))
         w32(arg(0), c)
     elif n == "omx.command": omx_state(dec, arg(2)) if arg(2) != 2 or dec.state == 3 else setattr(dec, "want_idle", True)
@@ -554,6 +600,7 @@ def on_call(_uc, at, _size, _):
             if n == "omx.get": w32(a, *p)
             else:
                 p[:] = struct.unpack("<24I", uc.mem_read(a, 96))
+                if p[2] and STORY == "widepitch": p[14] = PITCH
                 if p[2]: p[6] = p[14] * p[15] * 3 // 2
     elif n == "omx.allocate":
         b = alloc(0x4C); w32(b, 0x4C, 0, alloc(arg(4)), arg(4)); w32(arg(1), b); dec.buffers[arg(2)].append(b)
@@ -626,7 +673,15 @@ def on_call(_uc, at, _size, _):
             values[arg(0)] = (Textures.unpack[arg(0)],)
         w32(arg(1), *values.get(arg(0), (7,)))
     elif n == "glGetVertexAttribiv": w32(arg(2), 0)
-    elif n in ("glCreateShader", "glCreateProgram"): r = 5
+    elif n in ("glCreateShader", "glCreateProgram"):
+        r = Textures.next_shader
+        Textures.next_shader += 1
+        if n == "glCreateProgram": Textures.programs[r] = ""
+    elif n == "glShaderSource":
+        assert arg(1) == 1 and not arg(3)
+        Textures.shaders[arg(0)] = "".join(cstr(u32(arg(2))).split())
+    elif n == "glAttachShader": Textures.programs[arg(0)] += Textures.shaders[arg(1)]
+    elif n == "glUseProgram": Textures.program = arg(0)
     elif n == "glGenTextures":
         assert Textures.next_id < 15, "unexpected third texture pair"
         w32(arg(1), *range(Textures.next_id, Textures.next_id + arg(0)))
@@ -869,8 +924,8 @@ def decode(d_):
         out, p = d_.free_out.pop(0), d_.ports[1]
         assert out not in d_.client
         d_.client[out] = u32(out + 8)
-        if STORY in DIRECT:
-            assert p[14:16] == [768, 864] and p[6] == len(padded_picture)
+        if STORY in DIRECT + WIDE:
+            assert p[14:16] == [PITCH, 864] and p[6] == len(padded_picture)
             uc.mem_write(u32(out + 8), padded_picture)
         else:
             for i in range(0, p[14] * p[13], p[14] * 100): uc.mem_write(u32(out + 8) + i, b"\x51" * 8)
@@ -879,8 +934,13 @@ def decode(d_):
         Textures.decoded_at[d_.made % 251] = now
         # nAllocLen is absent on some headers. Use the known allocation size
         # only for packed copies. Never expose these buffers to direct upload.
-        if STORY == "unreported" or (STORY == "shorttrial" and d_.made >= 24): w32(out + 12, 0)
-        w32(out + 0x10, p[14] * p[15] * 3 // 2); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
+        filled = p[14] * p[15] * 3 // 2
+        if STORY not in DIRECT + NATIVE or STORY == "unreported" or (STORY == "shorttrial" and d_.made >= 24):
+            w32(out + 12, 0)
+        if STORY in ("widebounds", "widefilled"):
+            filled = PITCH * (864 + 428) - 1    # visible chroma fits, final byte of padding does not
+            if STORY == "widebounds": w32(out + 12, filled)
+        w32(out + 0x10, filled); w32(out + 0x38, u32(b + 0x38), u32(b + 0x3C)); w32(out + 0x40, 0x10); d_.made += 1
         pending.append((u32(d_.cb + 8), (d_.comp, 0, out))); out_at = now
 
 
@@ -993,8 +1053,8 @@ def live(where=(10, 56, 748, 856)):
     check("the picture comes, in its place", until(lambda: "at" in drawn, 5000) and drawn["at"] == place_of(*where) and now_is("live", "pictureWidth", "pictureHeight") == (2, where[2], where[3]), (drawn, props))
 
 
-def check_textures(height):
-    expected = {11: (748, height), 12: (374, height // 2), 13: (748, height), 14: (374, height // 2)}
+def check_textures(height, width=748):
+    expected = {11: (width, height), 12: (width // 2, height // 2), 13: (width, height), 14: (width // 2, height // 2)}
     sizes = {tex: data[:2] for tex, data in Textures.images.items()}
     check("both texture pairs match the %d-row image" % height, sizes == expected, sizes)
 
@@ -1247,12 +1307,85 @@ def noswapsignal():
 
 def extprefix():
     connected(); live(); advance(2600)
-    check("extension names are matched as whole tokens", Textures.extension_queries == 1
-          and not Textures.direct_draws and len(Textures.fresh) > 140 and "[transfer] unpack_rows=0" in the_log())
+    check("partial extension names select padded textures without touching row length",
+          Textures.extension_queries == 1 and len(Textures.wide_draws) > 100
+          and "[transfer] unpack_rows=0" in the_log())
+    check_textures(856, PITCH)
+
+
+def wide():
+    direct()
+    check("all borrowed frames used both padded planes without block copies",
+          Textures.wide_draws == Textures.direct_draws and not Textures.bulk_copies)
+
+
+def widebounds():
+    connected(); live(); advance(2700)
+    check("insufficient padding or excessive pitch only permits row copies",
+          len(Textures.fresh) > 140 and not Textures.direct_draws and not Textures.bulk_copies)
     check_textures(856)
-    if HAS_FPS:
-        check("no direct transfers with only prefix matches", now_is("pairCount", "directFrames") == (2, 0), props)
-        check("padded stride without row-length support reports ROW", props.get("transferReason") == 1, props)
+    if HAS_FPS: check("the HUD reports the padding limit", props.get("transferReason") == 11, props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+
+
+widefilled = widepitch = widebounds
+
+
+def wideerror():
+    connected(); live(); advance(3200)
+    failure = Textures.failed
+    check("a rejected wide update replays the exact frame from packed memory",
+          failure and len(Textures.fresh) > failure[0] + 100
+          and Textures.fresh[failure[0]][1] == failure[1] and not Textures.error)
+    check("no more padded uploads after the failed frame",
+          failure and Textures.wide_draws and Textures.wide_draws[-1] < failure[0]
+          and not Textures.bulk_draws and Textures.next_id == 15)
+    check_textures(856)
+    if HAS_FPS: check("wide failure reports ERR", now_is("transferReason", "directFrames") == (6, 0), props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    check("the original loan was released", not Decoder.client, Decoder.client)
+
+
+def widebulk():
+    arm(30)
+    advance(5200 if STORY == "widelate" else 3600)
+    loans, blocks = Textures.wide_draws, Textures.bulk_draws
+    if STORY in ("widebulk", "widerow"):
+        check("no spare buffers means no decoder loans", not Textures.direct_draws)
+        check("the trial compares row and block copies excluding allocations",
+              ("packed=32 bulk=%d bulk_gl=0" % (32 if STORY == "widebulk" else 96)) in the_log())
+    else:
+        check("a slow trial or later slowdown ends direct uploads",
+              (len(loans) == 18 if STORY == "wideslow" else 70 <= len(loans) <= 110)
+              and blocks and max(loans) < min(blocks), (len(loans), len(blocks)))
+    check("each block transfer copies Y and UV separately off the render thread",
+          len(blocks) >= 16 and len(Textures.bulk_copies) >= 2 * len(blocks)
+          and not len(Textures.bulk_copies) % 2, (len(blocks), len(Textures.bulk_copies)))
+    if STORY == "widerow":
+        check("slower block copies retire after the trial", len(blocks) == 18 and blocks[-1] < len(Textures.fresh) - 80)
+        check_textures(856)
+    else:
+        check("steady state uses the padded staging buffer", blocks and blocks[-1] == len(Textures.fresh) - 1)
+        check_textures(856, PITCH)
+    reason = {"widebulk": 9, "widerow": 10}.get(STORY, 5)
+    if HAS_FPS: check("final path reason and loan count", now_is("transferReason", "directFrames") == (reason, 0), props)
+    Car.paused = True; advance(200)
+    check_last_picture()
+    Car.unplug(); advance(1500)
+    check("no output buffers remain after unplug", not Decoder.client and not any(Decoder.buffers.values()))
+    samples = record_rows()
+    if STORY in ("widebulk", "widerow"):
+        cost = 2 if STORY == "widebulk" else 6
+        check("capture distinguishes row and block copy times with no spare outputs",
+              any(row[36] == 0 and row[38] > 0 and row[39] == cost and row[40] >= 0 for row in samples), samples[:1])
+    else:
+        check("capture distinguishes slow borrowed uploads and subsequent block copies",
+              any(row[37] > 0 and row[47] >= 17 for row in samples) and any(row[38] > 0 for row in samples), samples[:2])
+
+
+widerow = wideslow = widelate = widebulk
 
 
 def direct():
@@ -1260,9 +1393,14 @@ def direct():
     check("warm-up uses packed pictures before the first padded direct upload",
           Textures.extension_queries == 1 and len(Textures.direct_draws) > 50
           and 18 <= Textures.direct_draws[0] <= 35, Textures.direct_draws[:5])
-    check_textures(856)
+    check_textures(856, PITCH if STORY == "wide" else 748)
     if HAS_FPS:
         check("successful direct uploads reach the HUD", props.get("directFrames", 0) > 0 and props.get("pairCount") == 2, props)
+    if STORY == "wide":
+        count = len(Textures.fresh)
+        Textures.next_render = now + 200
+        advance(100); Car.paused = True
+        check("one latest loan survives delayed rendering", len(Decoder.client) == 1 and len(Textures.fresh) == count)
     Car.paused = True; advance(200)
     check_last_picture()
     count, pair = len(Textures.fresh), Textures.last_pair
@@ -1273,11 +1411,16 @@ def direct():
     # Hold off the next render so a live offer must be cancelled on disconnect.
     Textures.next_render = now + 500
     Car.paused = False; advance(90)
+    if STORY == "wide":
+        # Drain any frame still in transit to OMX before unplug. Keep the
+        # renderer stalled so the last decoder loan itself must be cancelled.
+        Car.paused = True; advance(45)
     check("a new decoder picture is pending without a render", bool(Decoder.client) and len(Textures.fresh) == count)
     Car.unplug(); advance(1500)
     check("disconnect releases all decoder buffers including the pending offer",
           Decoder.freed == 1 and not Decoder.client and not any(Decoder.buffers.values()), Decoder.client)
     first = len(Textures.direct_draws)
+    Car.paused = False
     Car.connect()
     check("reconnect resumes direct uploads from the new session",
           until(lambda: len(Textures.direct_draws) >= first + 20, 6000))
@@ -1427,7 +1570,7 @@ def export_qr():
     out = os.path.join(UNIT, "pages")
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
-    check("a bounded nonempty result is available", 1 <= total <= 44, props)
+    check("a bounded nonempty result is available", 1 <= total <= 65, props)
     for page in range(1, total + 1):
         press(5, page)
         check("no stale QR on request", now_is("qrReady", "testState") == (0, 4), props)
@@ -1456,6 +1599,17 @@ def arm(seconds):
     check("connected commands do not affect capture", props["testState"] == 2)
 
 
+def record_rows():
+    data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
+    assert len(data) == 32 + 121 * 48 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
+    magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
+    check("CP13 header, CRC and 48-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (0x33315043, 1, 30, int(STORY == "recording"))
+          and 1 <= n <= 121 and intervals > 0
+          and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
+    return list(struct.iter_unpack("<48i", data[32:32 + n * 48 * 4]))
+
+
 def recording():
     arm(-30)
     for rate in (8, 28, 12, 60, 17, 8, 25, 18, 60, 15, 30, 10):
@@ -1473,6 +1627,14 @@ def recording():
     press(5, 1); check("no QR generation while connected", props["testState"] == 0)
     Car.unplug(); advance(1600)
     check("saved under data", os.path.isfile(real(HOME + "data\\fps-1.bin")))
+    samples = record_rows()
+    check("captured pitch, slice height, buffers, minimum and spares",
+          any(row[32:37] == (768, 864, 6, 4, 2) for row in samples), samples[:1])
+    check("wide direct frames, zero-cost mocked upload, no copies or unsupported CPU estimate",
+          any(row[37] == row[31] > 0 and row[38:41] == (0, -1, -1)
+              and row[45:48] == (0, 0, 0) for row in samples), samples[1:3])
+    check("a slow renderer produces long fresh-swap gaps without long input gaps",
+          any(0 < row[41] < 100 < row[42] and row[43] == 0 < row[44] for row in samples), samples[:2])
     check("multiple QR pages", props["resultPages"] >= 2, props)
     export_qr()
 
@@ -1490,17 +1652,31 @@ def recordpartial():
 
 
 def recordrecover():
-    import zlib
     block = bytearray(32 + 121 * 32 * 4)
     struct.pack_into("<8I", block, 0, 0x32315043, 1, 60, 0, 1, 29, 35, 36)
     struct.pack_into("<I", block, 32, 1000)
     for col in (6, 18, 31): struct.pack_into("<I", block, 32 + col * 4, 30)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
-    put(HOME + "data\\fps-0.bin", block + bytes(4))
+    if STORY == "recordrecover13":
+        block.extend(bytes(121 * 16 * 4))
+        struct.pack_into("<8I", block, 0, 0x33315043, 2, 60, 0, 1, 29, 42, 43)
+        struct.pack_into("<16i", block, 32 + 32 * 4, 768, 864, 6, 4, 2, 0, 0, -1, 8, 17, 34, 0, 0, 0, 0, -1)
+        put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
+    else:
+        put(HOME + "data\\fps-0.bin", block + bytes(4))
     start(); place(4); advance(1000)
-    check("previous valid result survives a damaged slot",
-          now_is("resultSamples", "resultAvg10", "resultP99", "resultPartial") == (1, 300, 36, 1), props)
+    check("restore the latest valid CP12 or CP13 recording",
+          now_is("resultSamples", "resultAvg10", "resultP99", "resultPartial") ==
+          (1, 300, 43 if STORY == "recordrecover13" else 36, 1), props)
     export_qr()
+    if STORY == "recordrecover":
+        # Exact QR from the 0.1.12 release for this same synthetic slot.
+        digest = hashlib.sha256(open(os.path.join(UNIT, "pages", "01.png"), "rb").read()).hexdigest()
+        check("legacy result still exports the original CP12 QR",
+              digest == "01fa485207badfd739a27fc40fc148a29aaa1c2fb624f66d6d47d11b9545a40d", digest)
+
+
+recordrecover13 = recordrecover
 
 
 def recorderror():

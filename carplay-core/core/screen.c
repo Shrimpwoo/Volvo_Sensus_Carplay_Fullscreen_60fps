@@ -37,13 +37,14 @@ static volatile int px, py, pw, ph, prows, hx, hy, hr;
 static int state;                                      /* 0 not set up, 1 ready, -1 it cannot be done */
 typedef struct { unsigned id; int part, hole; } shader_program;
 typedef struct { unsigned id[2]; int w, h; } planes;
-static shader_program plain, masked;
+static shader_program plain, masked, padded;
 static planes textures[2];                            /* 0.1.9 double buffering */
 static int current, single, mask_failed, unpack_rows;
 static const char *(*extension_string)(unsigned);
 static struct {
   u32 warm, packed_cost, packed_gl, direct_n, direct_cost;
-  u32 samples;
+  u32 samples, bulk_n, bulk_cost, bulk_gl;
+  u32 watch_n, watch_gl;
   int no_direct;
 } trial;
 typedef struct { u32 y, uv; int allocated; } transfer;
@@ -51,11 +52,16 @@ static void (*delete_textures)(int, const unsigned *);
 volatile unsigned screen_drawn;
 static lock timing_lock;
 static screen_timing times;
+static int probed, interval_seen;
 
 void screen_read_timing(screen_timing *out)
 {
   lock_in(&timing_lock);
   *out = times;
+  if (!probed) out->unpack_rows = ~0u;
+  else out->unpack_rows = (u32)unpack_rows;
+  if (!interval_seen) out->max_swap_ms = ~0u;
+  interval_seen = 0;
   memset(&times, 0, sizeof times);
   lock_out(&timing_lock);
 }
@@ -92,6 +98,9 @@ static void probe_extensions(void)
 {
   const char *ext = extension_string ? extension_string(EXTENSIONS) : 0;
   unpack_rows = has_extension(ext, "GL_EXT_unpack_subimage");
+  lock_in(&timing_lock);
+  probed = 1;
+  lock_out(&timing_lock);
   int image = has_extension(ext, "GL_OES_EGL_image");
   int external = has_extension(ext, "GL_OES_EGL_image_external");
   int base = -1;
@@ -113,13 +122,22 @@ void screen_hole(int x, int y, int r) { hr = 0; hx = x; hy = y; hr = r; }
 
 static const char vertex_text[] =
   "attribute highp vec2 p; uniform highp vec2 part; varying highp vec2 v;"
-  "void main() { v = vec2(p.x * 0.5 + 0.5, 1.0 - (p.y * 0.5 + 0.5) * part.y); gl_Position = vec4(p, 0.0, 1.0); }";
+  "void main() { v = vec2((p.x * 0.5 + 0.5) * part.x, 1.0 - (p.y * 0.5 + 0.5) * part.y); gl_Position = vec4(p, 0.0, 1.0); }";
 /* The normal app never opens a hole. Keep distance/discard out of its shader. */
 #define SAMPLERS "uniform sampler2D y; uniform sampler2D c; varying highp vec2 v;"
-#define CONVERT_BT601 \
-  "  mediump float l = (texture2D(y, v).r - 0.0627) * 1.1644; mediump vec2 d = texture2D(c, v).ra - 0.502;" \
+#define RGB_BT601 \
   "  gl_FragColor = vec4(l + 1.596 * d.y, l - 0.3918 * d.x - 0.813 * d.y, l + 2.0172 * d.x, 1.0);"
+#define CONVERT_BT601 \
+  "  mediump float l = (texture2D(y, v).r - 0.0627) * 1.1644; mediump vec2 d = texture2D(c, v).ra - 0.502;" RGB_BT601
 static const char fragment_text[] = SAMPLERS "void main() {" CONVERT_BT601 "}";
+/* Only used for 748x856 linear NV12. Preserve the original pixel centres
+ * and CLAMP_TO_EDGE on the visible subimage, including the last half-width
+ * UV sample. Texture wrap alone would blend padding into the right edge. */
+static const char padded_text[] = SAMPLERS "uniform highp vec2 part; void main() {"
+  "  highp vec2 a = vec2(min(v.x, part.x * (747.5 / 748.0)), v.y);"
+  "  highp vec2 b = vec2(min(v.x, part.x * (747.0 / 748.0)), v.y);"
+  "  mediump float l = (texture2D(y, a).r - 0.0627) * 1.1644; mediump vec2 d = texture2D(c, b).ra - 0.502;"
+  RGB_BT601 "}";
 static const char hole_text[] = SAMPLERS "uniform highp vec3 hole; void main() {"
   "  if (distance(gl_FragCoord.xy, hole.xy) < hole.z) discard;" CONVERT_BT601 "}";
 
@@ -170,12 +188,16 @@ static int create_planes(planes *p)
   return 1;
 }
 
-/* Same cropped texture size and shaders for both paths. With the unpack
- * extension GL counts pixels, so the interleaved UV plane uses half the pitch. */
+/* With ROW_LENGTH we upload only visible pixels. Without it, upload whole
+ * validated rows and crop via the padded shader. On repaint the decoder
+ * pointer has been returned, so the bound texture is the width authority. */
 static int upload(planes *p, const video_frame *f, transfer *cost)
 {
-  int w = f->w, h = f->h, resize = w != p->w || h != p->h;
-  if ((!f->fresh && resize) || (f->pitch != w && !unpack_rows)) return 0;
+  int w = f->fresh ? (unpack_rows ? f->w : f->pitch) : p->w, h = f->h;
+  int resize = w != p->w || h != p->h;
+  if (!f->fresh && resize) return 0;
+  if (w != f->w && (f->w != FULL_W || h != FULL_H || w < FULL_W || w > MAX_PITCH ||
+                    (w & 3) || !padded.id || (trial.no_direct == DRIVER_ERROR && f->fresh))) return 0;
   if (!p->id[0] && !create_planes(p)) { glGetError(); return 0; }
   if (resize) cost->allocated = 1;
   for (int i = 1; i >= 0; --i) {
@@ -239,9 +261,9 @@ static int bind_picture(video_frame *f, transfer *cost)
   int next = f->fresh && !single && textures[current].w ? 1 - current : current;
   for (;;) {
     if (upload(&textures[next], f, cost)) break;
-    if (f->direct) {
+    if (f->direct || (f->fresh && f->pitch != f->w)) {
       stop_direct(DRIVER_ERROR);
-      LOG("[transfer] direct upload rejected, retrying packed");
+      LOG("[transfer] upload rejected, retrying packed");
       if (!repack(f)) return 0;
       continue;
     }
@@ -263,13 +285,37 @@ static void tune_transfer(const video_frame *f, u32 ms)
   if (trial.warm < 16) {
     trial.packed_gl += ms;
     trial.packed_cost += ms + f->copy;
-    if (++trial.warm == 16 && !trial.no_direct) video_direct(unpack_rows ? 2 : 1);
+    if (++trial.warm == 16 && !trial.no_direct) video_direct(unpack_rows ? TRANSFER_ROWS : TRANSFER_WIDE);
     return;
+  }
+  int wide = !unpack_rows && f->pitch > f->w;
+  if (wide && !f->direct && trial.bulk_n < 16) {
+    trial.bulk_cost += ms + f->copy;
+    trial.bulk_gl += ms;
+    if (++trial.bulk_n == 16) {
+      if (trial.bulk_cost > trial.packed_cost + 16 ||
+          (trial.bulk_gl > 266 && trial.bulk_gl > trial.packed_gl + 16))
+        stop_direct(COPY_LIMIT);
+      LOG("[transfer] packed=%u bulk=%u bulk_gl=%u", trial.packed_cost, trial.bulk_cost, trial.bulk_gl);
+    }
+  }
+  /* A warm-up on a static screen may understate moving-map upload cost.
+   * Bound a sustained render-thread regression without timing a GPU finish. */
+  if (wide && ((f->direct && trial.direct_n == 16) || (!f->direct && trial.bulk_n == 16))) {
+    trial.watch_gl += ms;
+    if (++trial.watch_n == 32) {
+      if (trial.watch_gl > 32 * 32 && trial.watch_gl > 2 * trial.packed_gl + 32 * 4) {
+        stop_direct(f->direct ? TOO_SLOW : COPY_LIMIT);
+        if (f->direct) video_direct(TRANSFER_BULK);
+      }
+      trial.watch_gl = trial.watch_n = 0;
+    }
   }
   if (trial.no_direct || trial.direct_n >= 16) return;
   if (trial.direct_n && ++trial.samples >= 64) {
     stop_direct(TRIAL_TIMEOUT);
-    LOG("[transfer] insufficient direct samples, staying packed");
+    if (wide) video_direct(TRANSFER_BULK);
+    LOG("[transfer] insufficient direct samples, switching to copies");
     return;
   }
   if (f->direct) {
@@ -278,7 +324,10 @@ static void tune_transfer(const video_frame *f, u32 ms)
       /* Worker copies can overlap rendering. Do not move that work onto
        * an already overloaded render thread just to lower aggregate time. */
       if (trial.direct_cost > trial.packed_cost + 16 || trial.direct_cost > 16 * 48 ||
-          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16)) stop_direct(TOO_SLOW);
+          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16)) {
+        stop_direct(TOO_SLOW);
+        if (wide) video_direct(TRANSFER_BULK);
+      }
       LOG("[transfer] 16 frames packed=%u packed_gl=%u direct=%u enabled=%d",
           trial.packed_cost, trial.packed_gl, trial.direct_cost, !trial.no_direct);
     }
@@ -293,7 +342,7 @@ unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMI
 void screen_fps_corner(int on) { __atomic_store_n(&fps_corner, !!on, __ATOMIC_RELAXED); }
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
-  int waited, direct, cpu;
+  int waited, direct, cpu, wide;
   u32 path;
 } pending;
 static struct {
@@ -319,6 +368,9 @@ static void fps_swap_tick(u32 now)
   if (!gaps.enabled) return;
   if (gaps.seen) {
     u32 delta = now - gaps.last;
+    interval_seen = 1;
+    if (delta > times.max_swap_ms) times.max_swap_ms = delta;
+    if (delta > 100) ++times.swap_long;
     ++gaps.bins[delta > 2500 ? 2501 : delta];
     ++gaps.count;
   }
@@ -374,8 +426,15 @@ void screen_swapped(void)
     times.cpu_ms += (unsigned)pending.cpu;
     times.cpu_wall += pending.upload;
   }
-  if (pending.direct) ++times.direct;
-  else { ++times.copies; times.copy += pending.copy; }
+  if (pending.direct) {
+    ++times.direct;
+    times.direct_upload += pending.upload;
+    if (pending.wide) ++times.wide_direct;
+  } else {
+    ++times.copies;
+    times.copy += pending.copy;
+    if (pending.wide) { ++times.bulk; times.bulk_copy += pending.copy; }
+  }
   lock_out(&timing_lock);
   /* Count intervals, not both endpoints. Carry the last swap into the
    * next window and start over after a long pause or a switch of apps. */
@@ -454,6 +513,13 @@ void screen_draw(void)
     int radius = hr;
     if (radius && !masked.id && !mask_failed) mask_failed = !make(&masked, hole_text);
     shader_program *program = (radius && masked.id) || !plain.id ? &masked : &plain;
+    if (!unpack_rows && fresh && f.pitch > cw && !padded.id && trial.no_direct != DRIVER_ERROR) {
+      if (!make(&padded, padded_text) || padded.part < 0) {
+        padded.id = 0;                                  /* bind_picture retries the same image packed */
+        stop_direct(DRIVER_ERROR);
+        glGetError();
+      }
+    }
     glUseProgram(program->id);
     glPixelStorei(ALIGNMENT, cw & 3 ? 1 : 4);
     if (unpack_rows && fresh) {
@@ -469,8 +535,10 @@ void screen_draw(void)
     int sampled = fresh && !(probe++ & 3);
     if (sampled) upload_clock_begin();
     u32 begin = GetTickCount();
+    if (fresh && !borrowed) video_upload_begin(begin);
     int ok = bind_picture(&f, &cost);
     upload_ms = GetTickCount() - begin;
+    if (fresh && !borrowed) video_upload_end(upload_ms);
     pending.cpu = sampled ? upload_clock_end() : -1;
     if (ok && fresh && !cost.allocated) tune_transfer(&f, upload_ms);
     if (borrowed) { video_uploaded(); borrowed = 0; }
@@ -483,7 +551,9 @@ void screen_draw(void)
       LOGE("[screen] texture allocation failed");
       goto restore;
     }
-    const float part[2] = { 1.0f, rows > 0 && rows < ch ? (float)rows / (float)ch : 1.0f };
+    int texture_w = textures[current].w;
+    if (texture_w > cw) { program = &padded; glUseProgram(program->id); }
+    const float part[2] = { (float)cw / (float)texture_w, rows > 0 && rows < ch ? (float)rows / (float)ch : 1.0f };
     glUniform2fv(program->part, 1, part);
     if (program == &masked) {
       const float hole[3] = { (float)hx, (float)(view[3] - hy), (float)radius };
@@ -500,11 +570,12 @@ void screen_draw(void)
       __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
       video_drawn();
       pending.age = f.age; pending.copy = f.copy; pending.direct = f.direct;
+      pending.wide = texture_w > cw;
       pending.path = trial.no_direct ? (u32)trial.no_direct : f.path;
       pending.y = cost.y; pending.uv = cost.uv;
       pending.pairs = 0;
       for (int i = 0; i < 2; ++i)
-        if (textures[i].w == cw && textures[i].h == ch) ++pending.pairs;
+        if (textures[i].w == texture_w && textures[i].h == ch) ++pending.pairs;
       pending.ready = 1;
     }
     if (first) LOG("[screen] first picture drawn at %d,%d %dx%d, window %dx%d, OpenGL error %u", px, py, w, h, view[2], view[3], glGetError());

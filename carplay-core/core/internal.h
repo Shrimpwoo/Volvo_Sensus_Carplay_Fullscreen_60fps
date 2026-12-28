@@ -27,7 +27,10 @@ int video_room(void);                                  /* how many more video_pu
 void video_stop(void);
 void video_drawn(void);                                /* the picture that video_take gave has been drawn: for the log */
 /* Packed-path reason for the HUD, ordered as in main.qml. */
-enum { PACKED, NO_ROWS, NO_SPARES, BAD_LAYOUT, LOAN_BUSY, TOO_SLOW, DRIVER_ERROR, WARMING, TRIAL_TIMEOUT };
+enum { PACKED, NO_ROWS, NO_SPARES, BAD_LAYOUT, LOAN_BUSY, TOO_SLOW, DRIVER_ERROR, WARMING, TRIAL_TIMEOUT,
+       PADDED_COPY, COPY_LIMIT, PAD_BOUNDS };
+enum { TRANSFER_PACK, TRANSFER_TIGHT, TRANSFER_ROWS, TRANSFER_WIDE, TRANSFER_BULK };
+enum { MAX_PITCH = 832 };
 void upload_clock_init(void);
 void upload_clock_begin(void);
 int upload_clock_end(void);
@@ -40,4 +43,6 @@ typedef struct {
  * video_uploaded after both client-memory reads, including failure paths. */
 int video_take(video_frame *frame);
 void video_uploaded(void);
-void video_direct(int mode);  /* 0 packed copy, 1 contiguous OMX, 2 also strided */
+void video_direct(int mode);
+void video_upload_begin(u32 tick);
+void video_upload_end(u32 elapsed);

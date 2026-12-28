@@ -47,7 +47,7 @@ Item {
     property int directFrames: 0                 // direct uploads in the latest sample, independent of the pair count
     property int transferReason: 0
     property string transferLabel: directFrames > 0 ? "DIR" :
-        (["PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME"][transferReason] || "PAIR")
+        (["PAIR", "ROW", "BUF", "FMT", "BUSY", "PERF", "ERR", "WARM", "TIME", "PAD", "LIMIT", "BOUND"][transferReason] || "PAIR")
     property int skippedRate: -1
     property int replacedRate: -1
     property int beatMaxMs: -1
@@ -454,7 +454,7 @@ Item {
                               : plane.diagnosticMode === 1 ? ["Q", "WAIT", "UP", "DRAW", "SWP", "FPS"][index]
                               : cell.blocked ? "IN!" : ["IN", "DEC", "BUF", "UI", "GL", "FPS"][index]
                         color: cell.blocked ? "#ffbe55" : index === 5 ? "#91efb3" : "#b6c9c3"
-                        font.pixelSize: 13; font.bold: true
+                        font.pixelSize: text.length > 4 ? 11 : 13; font.bold: true
                     }
                     Text {
                         objectName: index === 5 ? "fpsDigits" : "stage" + index

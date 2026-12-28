@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.13",
-      "versionCode": 15,
-      "summary": "Build 15. Arm 60 s, connect, then tap Start at top right. Elapsed time at top left. IHU 3.2 only. Do not use with Lysview.",
+      "version": "0.1.14",
+      "versionCode": 16,
+      "summary": "Top-left Start, right FPS, adaptive buffer and upload trials, CP14 QR diagnostics. IHU 3.2 only. Do not use with Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.13.zip",
-      "size": 93375,
-      "sha256": "0168749eacb19ec7b15bd4af367520b1cc0c75ea44721a667df4fc1bc776eeb0",
+      "url": "packages/0x000000DB-0.1.14.zip",
+      "size": 96220,
+      "sha256": "e75e9a88af0e1795ca1d00da7a88fb5ca47666cc140241724b358d07fa6c627a",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.13",
+          "versionCode": 15,
+          "url": "packages/0x000000DB-0.1.13.zip",
+          "size": 93375,
+          "sha256": "0168749eacb19ec7b15bd4af367520b1cc0c75ea44721a667df4fc1bc776eeb0",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.12",
           "versionCode": 13,

@@ -57,8 +57,17 @@ static int deferred;
  * lk protects transitions, upload_guard protects the client's GL read from shut(). */
 static omx_buffer *offered, *reading, *finished;
 static video_frame latest;
-static u32 direct_mode, latest_came, taken_came, offered_at;
-void video_direct(int mode) { __atomic_store_n(&direct_mode, (u32)mode, __ATOMIC_RELEASE); }
+static u32 direct_mode, latest_came, taken_came, offered_at, stream_id, taken_stream;
+unsigned video_stream_id(void) { return __atomic_load_n(&stream_id, __ATOMIC_ACQUIRE); }
+void video_direct(int mode)
+{
+  /* A late draw of the old packed texture must not tune a reopened decoder. */
+  if (!work) return;
+  lock_in(&lk);
+  if (picture_mode && taken_stream && taken_stream == video_stream_id())
+    __atomic_store_n(&direct_mode, (u32)mode, __ATOMIC_RELEASE);
+  lock_out(&lk);
+}
 
 /* Published with picture_mode after OMX has returned the actual port layout.
  * The minimum is a declared requirement, not a live free-buffer count. */
@@ -72,14 +81,33 @@ void video_layout(int out[5])
   lock_out(&lk);
 }
 
+/* Per-stream negotiation and bulk comparison, lifetime copy counters.
+ * All snapshots use the same lock as publishing a decoded picture. */
+static u32 pool[3], abandoned, copies, copy_time, overlaps, bulk_n[2], bulk_ms[2];
+void video_transfer(unsigned out[11])
+{
+  for (int i = 0; i < 11; ++i) out[i] = i < 3 ? ~0u : 0;
+  if (!work) return;
+  lock_in(&lk);
+  if (picture_mode) memcpy(out, pool, sizeof pool);
+  out[3] = abandoned; out[4] = copies; out[5] = copy_time; out[6] = overlaps;
+  for (int i = 0; i < 2; ++i) { out[7 + 2*i] = bulk_n[i]; out[8 + 2*i] = bulk_ms[i]; }
+  lock_out(&lk);
+}
+
 /* On slow transfers give the existing latest-picture queue a chance to
  * coalesce during the start of an upload. Neither GL nor OMX waits on us. */
-static u32 uploading_at, previous_upload;
-void video_upload_begin(u32 tick) { __atomic_store_n(&uploading_at, tick, __ATOMIC_RELEASE); }
+static u32 uploading_at, previous_upload, upload_epoch;
+void video_upload_begin(u32 tick)
+{
+  __atomic_add_fetch(&upload_epoch, 1u, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&uploading_at, tick, __ATOMIC_RELEASE);
+}
 void video_upload_end(u32 elapsed)
 {
   __atomic_store_n(&previous_upload, elapsed, __ATOMIC_RELAXED);
   __atomic_store_n(&uploading_at, 0, __ATOMIC_RELEASE);
+  __atomic_add_fetch(&upload_epoch, 1u, __ATOMIC_RELEASE);
 }
 
 void video_push(const u8 *p, u32 n, u32 ts, int config)
@@ -126,6 +154,33 @@ static omx_buffer *in_free[MOST], *out_full[64];
 static u32 output_at[64];                             /* callback time, before any coalescing */
 static volatile u32 in_put, in_got, out_put, out_got;
 static u32 fed, fed_bytes, ready_told;
+static u32 image_row, image_rows, visible_bytes;
+static int last_aborted;
+
+/* One consistent bound for selecting a newer output and for actually copying
+ * it. A queued empty/short output never displaces the last complete picture. */
+static u32 image_size(u32 row, u32 rows)
+{
+  u32 w = (u32)now.cw, h = (u32)now.ch, x = (u32)now.x, y = (u32)now.y;
+  if (!w || !h || row > 8192 || rows > 8192 || w > row || h > rows ||
+      x > row - w || y > rows - h || ((w | h | x | y) & 1)) return 0;
+  return row * (rows + y / 2 + h / 2 - 1) + x + w;
+}
+
+static int complete(const omx_buffer *b)
+{
+  u32 capacity = b->room ? b->room : port[1][6];
+  return b->data && visible_bytes && b->offset <= capacity &&
+         b->filled >= visible_bytes && b->filled <= capacity - b->offset;
+}
+
+/* Caller holds lk. Only the output worker can remove these entries. */
+static int newer_output(u32 from)
+{
+  for (u32 i = from; i != out_put; ++i)
+    if (complete(out_full[i % 64])) return 1;
+  return 0;
+}
 
 static int on_omx_event(omx *h, void *app, u32 event, u32 a, u32 b, void *p)
 {
@@ -202,14 +257,66 @@ static int shut(void)
   int e = lib.release(dec), f = __sync_sub_and_fetch(&omx_open, 1) == 0 && lib.deinit ? lib.deinit() : 0;
   LOGD("[video] released: %x %x", e, f);
   dec = 0;
-  return 0;
+  return e;
+}
+
+/* Only the decoder thread changes this policy. On failure, use the original
+ * allocation on this and subsequent opens, never retry within the same run.
+ * The component may accept SetParameter but ignore or clamp its value. */
+enum { POOL_DEFAULT, POOL_RAISED, POOL_CLAMPED, POOL_REFUSED, POOL_SETUP, POOL_STALLED };
+enum { TARGET_BUFFERS = 5 };
+static u32 original_count, pool_fallback;
+static int expanded;
+static int full_picture(void)
+{
+  return now.cw == FULL_W && now.ch == FULL_H && !now.x && !now.y;
+}
+
+static int select_pool(u32 report[3])
+{
+  u32 *p = port[1];
+  report[0] = p[4]; report[1] = 0; report[2] = POOL_DEFAULT;
+  if (!full_picture() || p[5] != 3) return 1;
+  if (pool_fallback) {
+    report[0] = original_count; report[1] = TARGET_BUFFERS; report[2] = pool_fallback;
+    return p[4] == original_count;
+  }
+  if ((p[4] != 3 && p[4] != 4) || p[20] != NV12 ||
+      p[12] != (u32)now.w || p[13] != (u32)now.h ||
+      p[14] < FULL_W || p[14] > MAX_PITCH || (p[14] & 3) ||
+      p[15] < FULL_H || p[15] > 8192 || (p[15] & 1) ||
+      p[6] < p[14] * (p[15] + FULL_H / 2)) return 1;
+
+  original_count = p[4];
+  report[1] = TARGET_BUFFERS;
+  u32 request[PORT_WORDS], actual[PORT_WORDS] = { 0x60, 0, first_port + 1 };
+  memcpy(request, p, sizeof request);
+  request[4] = TARGET_BUFFERS;
+  expanded = 1;                                      /* any uncertainty requires a fresh component */
+  int err = dec->set(dec, P_PORT, request);
+  if (dec->get(dec, P_PORT, actual)) return 0;
+  show_port("after optional buffer request", actual);
+  if (actual[2] != p[2] || actual[3] != p[3] || actual[5] != p[5] || actual[6] != p[6] ||
+      actual[12] != p[12] || actual[13] != p[13] || actual[14] != p[14] ||
+      actual[15] != p[15] || actual[19] != p[19] || actual[20] != p[20]) return 0;
+  if (actual[4] == original_count) {
+    expanded = 0;
+    report[2] = pool_fallback = POOL_REFUSED;
+    return 1;
+  }
+  if (err || actual[4] < original_count || actual[4] > TARGET_BUFFERS) return 0;
+  report[2] = actual[4] == TARGET_BUFFERS ? POOL_RAISED : POOL_CLAMPED;
+  memcpy(p, actual, sizeof actual);
+  return 1;
 }
 
 #define TRY(what, call) do { int e_ = (call); LOGD("[video] " what ": %x", e_); if (e_) { LOGE("[video] " what " failed: %x", e_); return 0; } } while (0)
 
-static int open_decoder(int w, int h)
+static int setup_decoder(int w, int h)
 {
   u32 init[4] = { 16, 0 }, unit[4] = { 16, 0 };
+  u32 report[3];
+  expanded = 0;
   if (!lib.dll) {
     if (!(lib.dll = dll_load("libomxr_core.dll"))) return 0;
     lib.init = dll_function(lib.dll, "OMX_Init"); lib.deinit = dll_function(lib.dll, "OMX_Deinit");
@@ -237,6 +344,7 @@ static int open_decoder(int w, int h)
     show_port("as it was", p);
     p[12] = (u32)w; p[13] = (u32)h;
     if (i) { p[14] = (u32)((w + 31) & ~31); p[15] = (u32)((h + 31) & ~31); p[20] = NV12; }
+    if (i && full_picture() && pool_fallback && p[5] == 3) p[4] = original_count;
     TRY("port settings wanted", dec->set(dec, P_PORT, p));
   }
   u32 f[7] = { 0x1C, 0, first_port + 1, 0, 0, NV12, 0 };
@@ -249,6 +357,7 @@ static int open_decoder(int w, int h)
   for (u32 i = 0; i < 2; i++) { port[i][0] = 0x60; port[i][2] = first_port + i; TRY("port settings read back", dec->get(dec, P_PORT, port[i])); show_port("now", port[i]); }
   if (port[0][4] > MOST || port[1][4] > MOST || !port[0][4] || !port[1][4]) { LOGE("[video] a number of buffers that cannot be"); return 0; }
 
+  if (!select_pool(report)) return 0;
   if (go_to(STATE_IDLE, "idle")) return 0;
   for (u32 k = 0; k < 2; k++) for (u32 i = 0; i < port[k][4]; i++) {
     omx_buffer *b = 0;
@@ -270,14 +379,35 @@ static int open_decoder(int w, int h)
   layout[2] = (int)out[4];
   layout[3] = out[5] && out[5] <= out[4] ? (int)out[5] : -1;
   layout[4] = layout[3] < 0 ? -1 : layout[2] - layout[3];
-  picture_mode = 1;
+  image_row = out[14] ? out[14] : (u32)((now.w + 31) & ~31);
+  image_rows = out[15] ? out[15] : out[13];
+  visible_bytes = image_size(image_row, image_rows);
+  last_aborted = 0;
+  taken_stream = 0;
+  memcpy(pool, report, sizeof pool);
+  bulk_n[0] = bulk_n[1] = bulk_ms[0] = bulk_ms[1] = 0;
+  __atomic_store_n(&direct_mode, TRANSFER_PACK, __ATOMIC_RELEASE);
+  picture_mode = 1;                                   /* accept callbacks from the initial FillThisBuffer calls */
   lock_out(&lk);
   for (u32 i = 0; i < port[1][4]; i++) {
     int r = dec->fill(dec, out_all[i]);
     if (r) { LOGE("[video] giving output buffer %u: %x", i, r); return 0; }
   }
-  LOG("[video] the decoder runs");
+  __atomic_add_fetch(&stream_id, 1u, __ATOMIC_RELEASE);
+  LOG("[video] the decoder runs, output buffers default=%u request=%u result=%u", report[0], report[1], report[2]);
   return 1;
+}
+
+static int open_decoder(int w, int h)
+{
+  if (setup_decoder(w, h)) return 1;
+  if (!expanded) return 0;
+  /* No compressed data has been submitted. Reopen once with the original
+   * count, retaining the initial SPS and first picture in the input queue. */
+  pool_fallback = POOL_SETUP;
+  LOG("[video] optional pool setup failed, reopening with %u outputs", original_count);
+  if (shut()) return 0;
+  return setup_decoder(w, h);
 }
 
 static omx_buffer *free_input(void)
@@ -323,6 +453,21 @@ static int give(const u8 *a, u32 an, const u8 *b, u32 bn, u32 ts)
   return 1;
 }
 
+/* A component can acknowledge an optional buffer count and then stop
+ * returning usable pictures. Count publications, not short OMX callbacks or
+ * swaps. A still screen without incoming frames is not a stall. */
+static int pool_stalled(void)
+{
+  static u32 last_count, last_fed, since;
+  if (!expanded || !fed) return 0;
+  u32 count = video_buffered(), t = GetTickCount();
+  if (fed == 1 || count != last_count) {
+    last_count = count; last_fed = fed; since = t;
+    return 0;
+  }
+  return fed - last_fed >= 20 && t - since >= 1000;
+}
+
 /* ---- the thread that feeds the decoder ---- */
 static DWORD decoder(void *unused)
 {
@@ -364,9 +509,14 @@ static DWORD decoder(void *unused)
       } else if (open > 0) {
         if (fed < 3 || current.n > 200000) { char h[80]; LOGD("[video] picture %u, %u bytes, time %u: %s", fed, current.n, current.ts, hex_text(h, sizeof h, current.p, current.n, 16)); }
         if (give(config, config_n, current.p, current.n, current.ts)) { config_n = 0; bad = 0; } else bad++;
-        if (bad > 3 || broken > 20) {
-          LOGE("[video] the decoder is started anew");
-          shut(); open = 0; bad = 0; config_n = config_all;
+        if (bad >= (expanded ? 2 : 4) || broken > 20 || pool_stalled()) {
+          if (expanded) {
+            pool_fallback = POOL_STALLED;
+            LOG("[video] decoder stalled, reopening with %u outputs", original_count);
+          } else LOGE("[video] the decoder is started anew");
+          if (shut()) { video_failed = 1; open = -1; }
+          else open = 0;
+          bad = 0; config_n = config_all;
         }
       }
       lock_in(&lk); if (seen == asked) slot_out++; lock_out(&lk);
@@ -401,6 +551,12 @@ static void way_took(u32 ms)
   if (tried >= TRIES) return;
   took[tried & 1] += ms;
   if (++tried == TRIES) LOG("[video] taking %u pictures over: %u ms the unit's way, %u ms in large pieces, which is used from now on: %s", TRIES / 2, took[0], took[1], way() ? "large pieces" : "the unit's way");
+}
+
+static void copy_rows(u8 *dst, const u8 *src, u32 count, u32 width, u32 pitch, int large)
+{
+  if (large) for (u32 i = 0; i < count; ++i) copy_large(dst + i * width, src + i * pitch, width);
+  else for (u32 i = 0; i < count; ++i) copy_fast(dst + i * width, src + i * pitch, width);
 }
 
 /* how old the pictures are, counted from when they came from the phone */
@@ -442,6 +598,30 @@ static void recycle(omx_buffer *b)
   if (e) LOGE("[video] giving an output buffer back: %x", e);
 }
 
+static void skipped_picture(void)
+{
+  stats.skipped++;
+  __atomic_add_fetch(&skipped_total, 1u, __ATOMIC_RELAXED);
+}
+
+/* With no spare outputs we must never wait for a better picture. Only quit
+ * an unpublished copy if a complete replacement has already arrived AND
+ * the last completed copy is still waiting for the renderer. After one
+ * abort always finish the next copy. The caller recycles the output now. */
+static int superseded(void)
+{
+  lock_in(&lk);
+  int abort_copy = is_fresh && newer_output(out_got);
+  if (abort_copy) {
+    ++abandoned;
+    last_aborted = 1;
+    /* Separate from SKIP, where no CPU copy had started. */
+    ++video_pictures;
+  }
+  lock_out(&lk);
+  return abort_copy;
+}
+
 /* Publish while holding lk. An untaken direct candidate can be returned now.
  * A candidate already in use has moved to reading and is never recycled here. */
 static void publish(omx_buffer *b, omx_buffer *loan, const video_frame *f, int index, u32 decoded_at)
@@ -469,16 +649,10 @@ static void publish(omx_buffer *b, omx_buffer *loan, const video_frame *f, int i
 static int keep(omx_buffer *b, u32 decoded_at)
 {
   const u32 *p = port[1];
-  u32 row = p[14], rows = p[15] ? p[15] : p[13], w = (u32)now.cw, h = (u32)now.ch, t = GetTickCount(), need;
+  u32 row = image_row, rows = image_rows, w = (u32)now.cw, h = (u32)now.ch, t = GetTickCount(), need;
   static u32 slow, most, sum, count;
   int to;
-  if (!row) row = (u32)((now.w + 31) & ~31);
-  u32 capacity = b->room ? b->room : p[6];    /* AllocateBuffer request if the header omits nAllocLen */
-  if (!b->data || !w || !h || !row || row > 8192 || rows > 8192 ||
-      w > row || h > rows || (u32)now.x > row - w || (u32)now.y > rows - h ||
-      ((w | h | (u32)now.x | (u32)now.y) & 1) || b->offset > capacity) return 0;
-  u32 extent = row * (rows + (u32)now.y / 2 + h / 2 - 1) + (u32)now.x + w;
-  if (extent > capacity - b->offset) {
+  if (!complete(b)) {
     LOGE("[video] short NV12 buffer: %u bytes, row %u, rows %u", b->room, row, rows);
     return 0;
   }
@@ -493,8 +667,7 @@ static int keep(omx_buffer *b, u32 decoded_at)
   int bulk = 0;
   if (!mode) f.path = WARMING;
   else if (!b->room || p[20] != NV12 || p[14] != row || p[15] != rows ||
-           w != FULL_W || h != FULL_H || now.x || now.y || (row & 3) ||
-           b->filled < extent || b->filled > b->room - b->offset) f.path = BAD_LAYOUT;
+           w != FULL_W || h != FULL_H || now.x || now.y || (row & 3)) f.path = BAD_LAYOUT;
   else if (wide && (row > MAX_PITCH || (rows & 1) || b->filled < row * (rows + h / 2))) f.path = PAD_BOUNDS;
   else if (row != w && !wide && mode != TRANSFER_ROWS) f.path = NO_ROWS;
   else if (mode == TRANSFER_BULK || p[4] < 4 || !p[5] || p[5] > p[4] - 2) {
@@ -524,27 +697,43 @@ static int keep(omx_buffer *b, u32 decoded_at)
   }
   lock_in(&lk);
   for (to = 0; to == newest || to == showing; to++) ;
+  int check = is_fresh && !last_aborted && p[4] == 3 && p[5] == 3 && full_picture();
   lock_out(&lk);
   u8 *o = picture[to];
-  int large = way() && !((w | row | (u32)y | (u32)uv | (u32)o) & 3);
+  int aligned = !((w | row | (u32)y | (u32)uv | (u32)o) & 3);
+  int large = aligned && way(), sample = -1;
+  /* Bulk and packed rows have different access patterns. Compare eight
+   * complete, aligned plane pairs each, then retain the faster method. */
+  if (bulk && aligned) {
+    u32 n = bulk_n[0] + bulk_n[1];
+    if (n < 16) large = sample = (int)(n & 1);
+    else large = bulk_ms[1] < bulk_ms[0];
+  }
+  u32 epoch = __atomic_load_n(&upload_epoch, __ATOMIC_ACQUIRE);
   u32 begin = GetTickCount();
-  if (bulk) {
-    copy_fast(o, y, row * h);
-    copy_fast(o + row * h, uv, row * h / 2);
-    f.path = PADDED_COPY;
-  } else if (row == w) {
+  if (bulk || row == w) {
     /* A packed plane can be copied in one pass. UV may still start after padded rows. */
-    if (large) { copy_large(o, y, w * h); copy_large(o + w * h, uv, w * h / 2); }
-    else { copy_fast(o, y, w * h); copy_fast(o + w * h, uv, w * h / 2); }
-  } else if (large) {
-    for (u32 i = 0; i < h; i++, y += row, o += w) copy_large(o, y, w);
-    for (u32 i = 0; i < h / 2; i++, uv += row, o += w) copy_large(o, uv, w);
+    u32 n = row * h;
+    if (large) { copy_large(o, y, n); copy_large(o + n, uv, n / 2); }
+    else { copy_fast(o, y, n); copy_fast(o + n, uv, n / 2); }
+    if (bulk) f.path = PADDED_COPY;
   } else {
-    for (u32 i = 0; i < h; i++, y += row, o += w) copy_fast(o, y, w);
-    for (u32 i = 0; i < h / 2; i++, uv += row, o += w) copy_fast(o, uv, w);
+    u32 n = check ? h / 2 : h;
+    copy_rows(o, y, n, w, row, large);
+    if (check) {
+      if (superseded()) return 0;
+      copy_rows(o + n*w, y + n*row, h - n, w, row, large);
+      if (superseded()) return 0;
+    }
+    copy_rows(o + w*h, uv, h / 2, w, row, large);
   }
   u32 copied = GetTickCount() - begin;
+  int overlap = (epoch & 1) || epoch != __atomic_load_n(&upload_epoch, __ATOMIC_ACQUIRE);
   lock_in(&lk);
+  last_aborted = 0;
+  ++copies; copy_time += copied;
+  if (overlap) ++overlaps;
+  if (sample >= 0) { ++bulk_n[sample]; bulk_ms[sample] += copied; }
   stats.copies++; stats.copy_ms += copied;
   /* Bounded moving estimate of the time needed for the next packed copy. */
   copy_lead = (3 * copy_lead + (copied > 24 ? 24 : copied) + 2) / 4;
@@ -574,9 +763,7 @@ static omx_buffer *next_output(u32 *wait, int *newer, u32 *decoded_at)
   if (!picture_mode || out_got == out_put) return 0;
   omx_buffer *b = out_full[out_got % 64];
   if (b->filled) {
-    for (u32 i = out_got + 1; i != out_put; i++) {
-      if (out_full[i % 64]->filled) { *newer = 1; break; }
-    }
+    *newer = newer_output(out_got + 1);
     if (!*newer && !offered && !reading && !finished &&
         next_gap >= 32 && out_put - out_got == 1 &&
         port[1][4] >= 3 && port[1][5] && port[1][4] > port[1][5]) {
@@ -637,10 +824,7 @@ static DWORD taker(void *unused)
       u32 a = decoded_at - came_at(b);
       lock_in(&lk);
       if (a < 5000) { stats.decoded += a; stats.n++; if (a > stats.max_decode) stats.max_decode = a; }
-      if (newer) {
-        stats.skipped++;
-        __atomic_add_fetch(&skipped_total, 1u, __ATOMIC_RELAXED);
-      }
+      if (newer) skipped_picture();
       lock_out(&lk);
       if (newer) video_pictures++;
       else if (keep(b, decoded_at)) b = 0;
@@ -663,6 +847,7 @@ int video_take(video_frame *f)
     return 0;
   }
   *f = latest;
+  taken_stream = video_stream_id();
   f->fresh = is_fresh;
   f->direct = offered != 0;
   if (is_fresh) {

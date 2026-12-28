@@ -5,7 +5,7 @@ extern "C" {
 #endif
 
 enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
-enum { FPS_FIELDS = 48 };
+enum { FPS_FIELDS = 72 };
 enum { FPS_MANUAL_SECONDS = 60 }; /* Start button for this preset only */
 typedef struct {
   int state, duration, remaining, hidden, error, ready;

@@ -9,8 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import BASE_FIELDS, EXTRA_FIELDS, FIELDS
-from record import Pages, export, read_file, scan_image
+from fps_schema import BASE_FIELDS, EXTRA_FIELDS, FORMATS, TRIAL_FIELDS, VERSIONS
+from record import MAX_BYTES, Pages, export, read_file, scan_image
+from report import render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
 
@@ -37,9 +38,69 @@ def one_page(data):
 HEADER = struct.pack("<4s4BIhhI", b"CP13", 1, 1, 30, 1, 4, 2501, 2501, 1)
 BASE = struct.pack("<I", 0x800e0041) + bytes.fromhex("d0 0f 0a 02 08 12 0a")
 EXTRA = bytes.fromhex("ff bf 80 0c c0 0d 10 0a 06 02 04 12 10 98 11 80 05 08 06 02 1a")
+HEAD14 = HEADER.replace(b"CP13", b"CP14")
+TRIAL = bytes.fromhex("f7 3f ff 06 0a 06 46 b0 04 08 10 8e 01 10 86 01 20 80 02 e0 02 "
+                      "20 c2 02 a0 03 02 c0 11 01 02 02")
+SNAPSHOT = [3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176, 0, 0, 16, 161, 208, 1, 1120, -1, 1, 1]
 
 
 class Protocol(unittest.TestCase):
+    def test_cp14_snapshots_and_counts(self):
+        # Identical consecutive rows. Four window counters must contribute
+        # twice, while the decision and all cumulative trial totals appear once.
+        head = struct.pack("<4s4BIhhI", b"CP14", 1, 1, 30, 2, 9, 34, 50, 1)
+        pages = Pages()
+        pages.add(one_page(head + BASE + EXTRA + TRIAL + bytes(9)))
+        meta, rows = pages.unpack()
+        self.assertEqual(meta["version"], "0.1.14")
+        self.assertEqual([r["end_ms"] for r in rows], [1000, 2000])
+        for row in rows:
+            self.assertEqual([row[k] for k in TRIAL_FIELDS], SNAPSHOT)
+        html = render(meta, rows)
+        self.assertEqual(html.count('<article class="event"'), 1)
+        self.assertIn('<span class="decision">기록 시작 전 중단</span>', html)
+        self.assertIn("예열 시작 후 1,120ms", html)
+        self.assertIn("완료 70장 · 합계 560ms · 장당 8.0ms", html)
+        self.assertIn("업로드와 겹친 복사 8장", html)
+        self.assertIn("<td>16</td><td>128ms</td><td>8.0ms</td>", html)
+
+    def test_cp14_retest(self):
+        # Negative deltas clear a prior pre-recording decision and watch_up
+        # is set for a sustained slowdown in round 2.
+        head = struct.pack("<4s4BIhhI", b"CP14", 1, 1, 30, 2, 9, 34, 50, 1)
+        changes = bytes(6) + bytes.fromhex("00 00 f8 04 8f 09 32 02 01")
+        pages = Pages()
+        pages.add(one_page(head + BASE + EXTRA + TRIAL + changes))
+        meta, rows = pages.unpack()
+        self.assertEqual([rows[1][k] for k in TRIAL_FIELDS[-5:]], [3, 536, 24, 2, 0])
+        html = render(meta, rows)
+        self.assertEqual(html.count('<article class="event"'), 2)
+        self.assertIn("중단 판단에 사용한 평균 UP 24ms", html)
+        self.assertIn("기록 중 중단", html)
+
+    def test_cp14_invalid_masks_and_codes(self):
+        self.assertEqual(MAX_BYTES["CP14"], 20 + 121 * (9 + 72 * 4))
+        self.assertEqual((MAX_BYTES["CP14"] + 369) // 370, 98)
+        base = HEAD14 + BASE + EXTRA
+        for tail in (TRIAL[:2], TRIAL[:-1], TRIAL + b"\x00", TRIAL[:-1] + b"\x04",
+                     TRIAL[:-2] + b"\x06\x02", TRIAL[:-6] + b"\x14" + TRIAL[-5:],
+                     TRIAL[:5] + b"\x0c" + TRIAL[6:], TRIAL[:9] + b"\x48" + TRIAL[10:],
+                     TRIAL[:-3] + b"\x02" + TRIAL[-2:]):
+            with self.subTest(tail=tail), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(base + tail))
+                pages.unpack()
+        with self.assertRaises(ValueError):
+            Pages().add("CP14:11223344:99:99:AA")
+
+    def test_cp14_all_missing(self):
+        # Missing values cannot become zero-cost trials or fake decisions.
+        pages = Pages()
+        pages.add(one_page(HEAD14 + BASE + EXTRA + b"\xff\xff\xff" + b"\x01" * 24))
+        meta, rows = pages.unpack()
+        self.assertTrue(all(rows[0][k] == -1 for k in TRIAL_FIELDS))
+        self.assertNotIn("장당 0.0ms", render(meta, rows))
+
     def test_cp13_fields_and_export(self):
         # Explicit zero values are unchanged from the zero-initialized prior row.
         pages = Pages()
@@ -107,10 +168,10 @@ class RoundTrip(unittest.TestCase):
         path = ROOT / scenario / "HDD3/Qt/0x000000DB/data" / f'fps-{meta["sequence"] % 2}.bin'
         raw = path.read_bytes()
         fmt = raw[:4]
-        self.assertIn(fmt, (b"CP12", b"CP13"))
+        self.assertIn(fmt.decode(), FORMATS)
         self.assertEqual(pages.fmt.encode(), fmt)
-        fields = BASE_FIELDS if fmt == b"CP12" else FIELDS
-        self.assertEqual(meta["version"], "0.1.12" if fmt == b"CP12" else "0.1.13")
+        fields = FORMATS[pages.fmt]
+        self.assertEqual(meta["version"], VERSIONS[pages.fmt])
         record = struct.Struct(f"<{len(fields)}i")
         self.assertEqual(len(raw), 32 + 121 * record.size + 4)
         self.assertEqual(zlib.crc32(raw[:-4]), struct.unpack_from("<I", raw, len(raw)-4)[0])
@@ -142,8 +203,8 @@ class RoundTrip(unittest.TestCase):
         self.assertFalse(meta["partial"])
         self.assertEqual(len(rows), 30)
         if "SENSUS_TEST_ROOT" not in os.environ:
-            self.assertEqual(meta["version"], "0.1.13")
-        if meta["version"] == "0.1.13":
+            self.assertEqual(meta["version"], "0.1.14")
+        if meta["version"] in ("0.1.13", "0.1.14"):
             self.assertTrue(any([r[k] for k in EXTRA_FIELDS[:5]] == [768, 864, 6, 4, 2] for r in rows))
             self.assertTrue(any(r["wide_direct"] == r["direct"] == r["swaps"] > 0 for r in rows))
             self.assertTrue(any(r["in_long"] == 0 < r["swap_long"] and
@@ -164,6 +225,13 @@ class RoundTrip(unittest.TestCase):
         meta, rows = self.check_record("recordrecover13")
         self.assertEqual((meta["version"], meta["sequence"], meta["p99_ms"]), ("0.1.13", 2, 43))
         self.assertEqual(rows[0]["row_ms"], 8)
+
+    def test_cp14_backup(self):
+        if "SENSUS_TEST_ROOT" in os.environ and not (ROOT / "recordrecover14").is_dir():
+            self.skipTest("Earlier build has no CP14 backup scenario")
+        meta, rows = self.check_record("recordrecover14")
+        self.assertEqual((meta["version"], meta["sequence"], meta["p99_ms"]), ("0.1.14", 3, 45))
+        self.assertEqual([rows[0][k] for k in TRIAL_FIELDS], SNAPSHOT)
 
     def test_two_codes_in_one_image(self):
         from PIL import Image

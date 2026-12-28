@@ -1,4 +1,4 @@
-"""CP12 and CP13 v1. Decode only the numeric measurements published by fps_test.c."""
+"""Decode CP12, CP13 and CP14 v1 diagnostic pages from fps_test.c."""
 import base64
 import binascii
 import csv
@@ -8,15 +8,15 @@ import re
 import struct
 import zlib
 
-from fps_schema import BASE_FIELDS, FIELDS, REASONS, VERSIONS
+from fps_schema import BUFFER_RESULTS, FORMATS, REASONS, ROUNDS, STOPS, VERSIONS
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
 CHUNK = 370
 MAX_BYTES = {fmt: HEADER.size + 121 * (len(fields) // 8 + len(fields) * 4)
-             for fmt, fields in (("CP12", BASE_FIELDS), ("CP13", FIELDS))}
+             for fmt, fields in FORMATS.items()}
 PREFIXES = tuple(fmt + ":" for fmt in VERSIONS)
-PAGE = re.compile(r"(CP1[23]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
+PAGE = re.compile(r"(CP1[234]):([A-F0-9]{8}):([0-9]{2}):([0-9]{2}):([A-Z2-7]{2,592})")
 
 
 def require(condition, message="지원되지 않거나 손상된 측정 데이터입니다."):
@@ -26,7 +26,7 @@ def require(condition, message="지원되지 않거나 손상된 측정 데이�
 
 def parse_page(text):
     m = PAGE.fullmatch(text.strip())
-    require(m, "CarPlay Full의 CP12 또는 CP13 QR 코드를 선택하세요.")
+    require(m, "CarPlay Full의 CP12, CP13 또는 CP14 QR 코드를 선택하세요.")
     fmt, key, number, total, code = m.groups()
     number, total = int(number), int(total)
     require(1 <= number <= total <= (MAX_BYTES[fmt] + CHUNK - 1) // CHUNK)
@@ -63,6 +63,37 @@ def read_group(data, pos, last, first, width):
     return pos
 
 
+def validate_row(row, fmt):
+    span = row["span_ms"]
+    require(1 <= span <= 3600000)
+    if span > 2500:
+        require(all(v == -1 for k, v in row.items() if k != "span_ms"))
+        return
+    require(all(-1 <= v <= 1000000 for v in row.values()))
+    require(row["fps"] >= 0 and 0 <= row["swaps"] <= 1000)
+    require(0 <= row["reason"] < (9 if fmt == "CP12" else len(REASONS)))
+    if fmt == "CP12":
+        return
+    require(row["cpu_state"] <= 1 and row["unpack_rows"] <= 1)
+    require(row["wide_direct"] <= row["direct"] and row["bulk"] <= row["packed"])
+    if fmt == "CP13":
+        return
+    require(row["buffer_result"] < len(BUFFER_RESULTS))
+    require(row["trial_round"] < len(ROUNDS) and row["trial_stop"] < len(STOPS))
+    require(row["trial_before"] <= 1)
+    if row["trial_stop"] <= 0:
+        require(row["trial_before"] != 1 and row["stop_ms"] == -1)
+    if row["trial_stop"] not in (3, 5):
+        require(row["watch_up"] == -1)
+    if row["all_copies"] >= 0:
+        require(row["overlap_copies"] <= row["all_copies"])
+    for count, totals in (("all_copies", ("all_copy_ms",)), ("fast_n", ("fast_total_ms",)),
+                          ("large_n", ("large_total_ms",)), ("trial_row_n", ("trial_row_cp", "trial_row_up")),
+                          ("trial_direct_n", ("trial_direct_up",)), ("trial_bulk_n", ("trial_bulk_cp", "trial_bulk_up"))):
+        if row[count] == 0:
+            require(all(row[key] <= 0 for key in totals))
+
+
 class Pages:
     def __init__(self):
         self.fmt, self.key, self.total, self.parts = "", "", 0, {}
@@ -90,24 +121,19 @@ class Pages:
         require(seconds in (30, 60, 120) and 1 <= n <= 121)
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
-        extended = self.fmt == "CP13"
-        fields = FIELDS if extended else BASE_FIELDS
+        fields = FORMATS[self.fmt]
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
             pos = read_group(data, pos, last, 0, 4)
-            if extended:
+            if self.fmt != "CP12":
                 pos = read_group(data, pos, last, 32, 2)
-            require(1 <= last[0] <= 3600000 and all(-1 <= v <= 1000000 for v in last[1:]))
+            if self.fmt == "CP14":
+                pos = read_group(data, pos, last, 48, 3)
+            row = dict(zip(fields, last))
+            validate_row(row, self.fmt)
             require(end < seconds * 1000)
-            if last[0] > 2500:
-                require(all(v == -1 for v in last[1:]))
-            else:
-                require(0 <= last[6] and 0 <= last[31] <= 1000 and 0 <= last[19] < (len(REASONS) if extended else 9))
-                if extended:
-                    require(last[45] <= 1 and last[46] <= 1)
-                    require(last[37] <= last[17] and last[38] <= last[18])
-            end += last[0]
-            rows.append(dict(end_ms=end, **dict(zip(fields, last))))
+            end += row["span_ms"]
+            rows.append(dict(end_ms=end, **row))
         require(pos == len(data) and bool(flags & 1) == (end < seconds * 1000))
         meta = dict(version=VERSIONS[self.fmt], id=self.key, sequence=seq, requested_s=seconds, elapsed_ms=end,
                     partial=bool(flags & 1), hidden=bool(flags & 2), p95_ms=p95, p99_ms=p99, intervals=intervals)
@@ -157,7 +183,7 @@ def export(pages, target):
     folder.mkdir(parents=True, exist_ok=True)
     with (folder / "samples.csv").open("w", encoding="utf-8-sig", newline="") as fp:
         writer = csv.writer(fp)
-        columns = ["end_ms", *(FIELDS if pages.fmt == "CP13" else BASE_FIELDS)]
+        columns = ["end_ms", *FORMATS[pages.fmt]]
         writer.writerow([*columns, "path_label"])
         for row in rows:
             reason = "DIR" if row["direct"] > 0 else REASONS[row["reason"]] if row["reason"] >= 0 else ""

@@ -209,16 +209,20 @@ check("no Start or timer in ordinary playback", not start.isVisible() and not ti
 tell(testDuration=60, testState=1, pictureHeight=480)
 check("a small picture cannot start a test", not start.isVisible() and not timer.isVisible())
 tell(pictureHeight=856)
-check("Start alone occupies the 144 x 64 upper right opening",
-      start.isVisible() and not badge.isVisible() and not timer.isVisible() and part("startLabel").property("text") == "Start"
-      and start.mapToScene(QPoint(0, 0)) == QPoint(614, 56) and start.width() == 144 and start.height() == 64
+check("Start at top left leaves the active upper right FPS badge in view",
+      start.isVisible() and badge.isVisible() and not timer.isVisible() and part("startLabel").property("text") == "Start"
+      and start.mapToScene(QPoint(0, 0)) == QPoint(10, 56) and start.width() == 144 and start.height() == 64
       and start.property("color").alpha() == 255)
+tell(videoFps=43)
+check("waiting FPS continues changing on the right", digits.property("text") == "43" and badge.mapToScene(QPoint(0,0)) == QPoint(470,56))
+tap("fpsBadge"); did("waiting FPS passes touches to CarPlay", (3, 1))
+tell(videoFps=60)
 look("manual-wait")
 tap("touch"); did("CarPlay can be prepared before pressing Start", (3, 1))
 tap("testStart"); did("the Start tap belongs only to the recorder", (6, 1))
 check("wait for confirmation from the shell", start.isVisible() and not timer.isVisible())
 tell(testHidden=1)
-check("hide FPS cannot hide Start", start.isVisible() and not badge.isVisible())
+check("hide FPS applies only once the test starts", start.isVisible() and badge.isVisible())
 tap("testStart"); did("Start can still be pressed after a rejected attempt", (6, 1))
 tell(testState=2, testRemaining=60, testElapsed=0)
 check("the hidden counter leaves an upper left timer from zero",

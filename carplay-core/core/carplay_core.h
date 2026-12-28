@@ -64,7 +64,7 @@ enum { PLACE_NONE, PLACE_TILE, PLACE_FULL };           /* not on the screen, ope
 int carplay_place(int place, int x, int y, int w, int h);
 int screen_start(void);                                /* 0: OpenGL ES cannot be had */
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
-void screen_requested(void);                           /* GUI thread, before scheduling a video redraw */
+int screen_requested(void);                            /* GUI thread, false if a recent draw is pending */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
 typedef struct {
   unsigned swaps, waits, wait, upload, submit, swap;
@@ -72,9 +72,11 @@ typedef struct {
   unsigned path, cpu_ms, cpu_wall, cpu_samples;
   unsigned wide_direct, bulk, bulk_copy, direct_upload;
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
+  int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;
 void video_layout(int out[5]);                        /* pitch, slice height, output count, minimum, nominal spare */
-void screen_read_timing(screen_timing *out);           /* GUI sample, totals in elapsed milliseconds */
+void video_transfer(unsigned out[11]);                /* negotiation, monotonic workload totals, copy trials */
+void screen_read_timing(screen_timing *out, int review_window);
 /* Monotonic totals, sampled from the GUI thread. Take unsigned differences.
  * The input is read from the head unit's ring, not measured on the phone. */
 unsigned carplay_inputs(void);                         /* H.264 records with picture data, excluding configuration-only records */
@@ -86,7 +88,7 @@ unsigned video_replaced(void);                         /* published but not take
 unsigned screen_fresh_draws(void);                     /* new frames submitted to GL */
 unsigned screen_fresh_swaps(void);                     /* completed swaps containing a new video frame */
 enum { HUD_FPS = 1, HUD_START = 2, HUD_TIMER = 4 };
-void screen_fps_corner(int flags);                     /* QML overlays on the full-size video, HUD_START replaces HUD_FPS */
+void screen_fps_corner(int flags);                     /* left Start or timer, independent right FPS badge */
 void screen_hole(int x, int y, int r);                 /* a round place left out of the picture, for a button of yours; r 0: none */
 extern void (*volatile video_came)(void);              /* called for each decoded picture, on the decoder's thread: only pass a signal on */
 extern volatile unsigned video_pictures, screen_drawn; /* how many have been decoded, and drawn */

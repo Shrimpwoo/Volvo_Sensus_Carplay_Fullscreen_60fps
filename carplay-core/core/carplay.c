@@ -887,7 +887,7 @@ static DWORD fingers(void *unused)
       const touch *f = &t[from];
       u32 down = whole(f->time);
       if (on_start && (f->finger != start_finger || (int)(down - start_last) > 0)) on_start = 0;
-      if (on_start || (f->x - (FULL_X + FULL_W - START_W) < START_W && f->y - FULL_Y < START_H &&
+      if (on_start || (f->x - FULL_X < START_W && f->y - FULL_Y < START_H &&
                        screen_start_contact(now, down))) {
         start_finger = f->finger;
         start_last = whole(t[n - 1].time);

@@ -41,12 +41,19 @@ static shader_program plain, masked, padded;
 static planes textures[2];                            /* 0.1.9 double buffering */
 static int current, single, mask_failed, unpack_rows;
 static const char *(*extension_string)(unsigned);
+/* The draw and swap callbacks alone write the active trial. The GUI reads
+ * only the last complete snapshot, even when the user arms after warm-up. */
+typedef struct { u32 n, span, input, last, received; } cadence;
 static struct {
   u32 warm, packed_cost, packed_gl, direct_n, direct_cost;
   u32 samples, bulk_n, bulk_cost, bulk_gl;
-  u32 watch_n, watch_gl;
-  int no_direct;
+  u32 watch_n, watch_gl, stream, round, start, stop, stopped_ms, watch_average;
+  u32 motion_n, motion_gl, motion_at, motion_inputs;
+  int no_direct, last_path, watching;
+  cadence rate[3];                                 /* row / direct / block */
 } trial;
+static unsigned decision, reported, before_test, review;
+static int last_trial[13];
 typedef struct { u32 y, uv; int allocated; } transfer;
 static void (*delete_textures)(int, const unsigned *);
 volatile unsigned screen_drawn;
@@ -54,10 +61,14 @@ static lock timing_lock;
 static screen_timing times;
 static int probed, interval_seen;
 
-void screen_read_timing(screen_timing *out)
+void screen_read_timing(screen_timing *out, int review_window)
 {
   lock_in(&timing_lock);
   *out = times;
+  memcpy(out->trial, last_trial, sizeof last_trial);
+  out->trial[12] = last_trial[8] && reported == before_test;
+  if (!last_trial[8]) out->trial[9] = out->trial[10] = -1;
+  if (review_window && last_trial[8]) __atomic_store_n(&review, reported, __ATOMIC_RELEASE);
   if (!probed) out->unpack_rows = ~0u;
   else out->unpack_rows = (u32)unpack_rows;
   if (!interval_seen) out->max_swap_ms = ~0u;
@@ -234,8 +245,17 @@ static void release_pair(int index)
   memset(p, 0, sizeof *p);
 }
 
-static void stop_direct(int why)
+enum {
+  TR_BULK_COST = 1, TR_BULK_UP, TR_BULK_LATE, TR_DIRECT_COST, TR_DIRECT_LATE,
+  TR_TIMEOUT, TR_DRIVER, TR_BULK_RATE, TR_DIRECT_RATE
+};
+static void stop_direct(int why, u32 detail)
 {
+  if (trial.stop == TR_DRIVER) return;
+  trial.stop = detail;
+  trial.stopped_ms = GetTickCount() - trial.start;
+  trial.motion_n = trial.motion_gl = 0;
+  ++decision;
   trial.no_direct = why;
   video_direct(0);
 }
@@ -262,7 +282,7 @@ static int bind_picture(video_frame *f, transfer *cost)
   for (;;) {
     if (upload(&textures[next], f, cost)) break;
     if (f->direct || (f->fresh && f->pitch != f->w)) {
-      stop_direct(DRIVER_ERROR);
+      stop_direct(DRIVER_ERROR, TR_DRIVER);
       LOG("[transfer] upload rejected, retrying packed");
       if (!repack(f)) return 0;
       continue;
@@ -277,57 +297,147 @@ static int bind_picture(video_frame *f, transfer *cost)
   return 1;
 }
 
-/* Compare client-side transfer costs. Never stall GL to time GPU completion.
- * Ignore allocation frames. Bound a partially successful direct trial too. */
-static void tune_transfer(const video_frame *f, u32 ms)
+static void reset_trial(u32 stream, u32 round, u32 tick)
 {
-  if (f->w != FULL_W || f->h != FULL_H) return;
+  memset(&trial, 0, sizeof trial);
+  trial.stream = stream;
+  trial.round = round;
+  trial.start = tick;
+  trial.last_path = -1;
+}
+
+/* Snapshot under timing_lock. Store totals alongside sample counts so that
+ * even a short comparison made before manual Start remains interpretable. */
+static void publish_trial(void)
+{
+  reported = decision;
+  last_trial[0] = trial.warm;
+  last_trial[1] = trial.packed_cost - trial.packed_gl;
+  last_trial[2] = trial.packed_gl;
+  last_trial[3] = trial.direct_n;
+  last_trial[4] = trial.direct_cost;
+  last_trial[5] = trial.bulk_n;
+  last_trial[6] = trial.bulk_cost - trial.bulk_gl;
+  last_trial[7] = trial.bulk_gl;
+  last_trial[8] = trial.stop;
+  last_trial[9] = trial.stop ? (int)trial.stopped_ms : -1;
+  last_trial[10] = trial.stop == TR_DIRECT_LATE || trial.stop == TR_BULK_LATE ? (int)trial.watch_average : -1;
+  last_trial[11] = trial.round;
+}
+
+/* Compare fresh swaps only. Ignore resizing, transitions between paths,
+ * long gaps and slow or dissimilar input. An extra veto can only turn off
+ * an experimental transfer, never enable one on insufficient evidence. */
+static void add_interval(int path, u32 tick)
+{
+  cadence *s = trial.rate + path;
+  u32 in = carplay_inputs(), dt = tick - s->last;
+  if (path == trial.last_path && dt && dt <= 100 && s->n < 15) {
+    s->n++;
+    s->span += dt;
+    s->input += in - s->received;
+  }
+  trial.last_path = path;
+  s->last = tick;
+  s->received = in;
+}
+
+static int slower_rate(int path)
+{
+  const cadence *a = trial.rate, *b = trial.rate + path;
+  if (a->n < 12 || b->n < 12 || b->span <= 22 * b->n) return 0;
+  if (a->input < 1 || b->input < 1 || a->input > 150 || b->input > 150 ||
+      a->input * 1000 < 40 * a->span || b->input * 1000 < 40 * b->span) return 0;
+  u32 x = a->input * b->span, y = b->input * a->span;
+  if (5 * x < 4 * y || 5 * y < 4 * x) return 0;
+  return 3 * b->span * a->n > 4 * a->span * b->n;
+}
+
+/* One new comparison if sustained work is different from startup. A full
+ * GUI sample must have observed the initial rejection. Do not retry a GL
+ * error or timeout, nor feed a transient busy-loan copy into the baseline. */
+static void consider_motion(u32 ms, u32 tick)
+{
+  if (trial.round != 1 || !trial.stop || trial.stop == TR_DRIVER || trial.stop == TR_TIMEOUT ||
+      __atomic_load_n(&review, __ATOMIC_ACQUIRE) != decision) return;
+  if (!trial.motion_n) {
+    trial.motion_at = tick;
+    trial.motion_inputs = carplay_inputs();
+  }
+  trial.motion_gl += ms;
+  if (++trial.motion_n < 16) return;
+  u32 span = tick - trial.motion_at, in = carplay_inputs() - trial.motion_inputs;
+  int slow = span >= 150 && span <= 1200 && in <= 120 && in * 1000 >= 40 * span && trial.motion_gl >= 16 * 17;
+  trial.motion_n = trial.motion_gl = 0;
+  if (!slow) return;
+  video_direct(TRANSFER_PACK);
+  reset_trial(trial.stream, 2, tick);
+  LOG("[transfer] reviewing the packed baseline under sustained load");
+}
+
+/* Decisions run on fresh swaps after the decoder loan has been returned.
+ * Neither glFinish nor another blocking graphics query is needed. */
+static void tune_transfer(int direct, int wide, u32 copy, u32 ms, u32 tick)
+{
+  if (trial.stop == TR_DRIVER) return;
   if (trial.warm < 16) {
+    if (wide || direct) return;
+    add_interval(0, tick);
     trial.packed_gl += ms;
-    trial.packed_cost += ms + f->copy;
+    trial.packed_cost += ms + copy;
     if (++trial.warm == 16 && !trial.no_direct) video_direct(unpack_rows ? TRANSFER_ROWS : TRANSFER_WIDE);
     return;
   }
-  int wide = !unpack_rows && f->pitch > f->w;
-  if (wide && !f->direct && trial.bulk_n < 16) {
-    trial.bulk_cost += ms + f->copy;
+  if (trial.no_direct && !wide && !direct) {
+    consider_motion(ms, tick);
+    return;
+  }
+  if (wide && !direct && (trial.no_direct || !trial.direct_n) && trial.bulk_n < 16) {
+    add_interval(2, tick);
+    trial.bulk_cost += ms + copy;
     trial.bulk_gl += ms;
     if (++trial.bulk_n == 16) {
-      if (trial.bulk_cost > trial.packed_cost + 16 ||
-          (trial.bulk_gl > 266 && trial.bulk_gl > trial.packed_gl + 16))
-        stop_direct(COPY_LIMIT);
+      if (trial.bulk_cost > trial.packed_cost + 16) stop_direct(COPY_LIMIT, TR_BULK_COST);
+      else if (trial.bulk_gl > 266 && trial.bulk_gl > trial.packed_gl + 16) stop_direct(COPY_LIMIT, TR_BULK_UP);
+      else if (slower_rate(2)) stop_direct(COPY_LIMIT, TR_BULK_RATE);
       LOG("[transfer] packed=%u bulk=%u bulk_gl=%u", trial.packed_cost, trial.bulk_cost, trial.bulk_gl);
     }
+    if (trial.no_direct == COPY_LIMIT) return;
   }
-  /* A warm-up on a static screen may understate moving-map upload cost.
-   * Bound a sustained render-thread regression without timing a GPU finish. */
-  if (wide && ((f->direct && trial.direct_n == 16) || (!f->direct && trial.bulk_n == 16))) {
+  if (wide && ((direct && !trial.no_direct && trial.direct_n == 16) ||
+               (!direct && trial.no_direct != COPY_LIMIT && trial.bulk_n == 16))) {
+    if (trial.watching != direct) {
+      trial.watching = direct;
+      trial.watch_gl = trial.watch_n = 0;
+    }
     trial.watch_gl += ms;
     if (++trial.watch_n == 32) {
       if (trial.watch_gl > 32 * 32 && trial.watch_gl > 2 * trial.packed_gl + 32 * 4) {
-        stop_direct(f->direct ? TOO_SLOW : COPY_LIMIT);
-        if (f->direct) video_direct(TRANSFER_BULK);
+        trial.watch_average = (trial.watch_gl + 16) / 32;
+        stop_direct(direct ? TOO_SLOW : COPY_LIMIT, direct ? TR_DIRECT_LATE : TR_BULK_LATE);
+        if (direct) video_direct(TRANSFER_BULK);
       }
       trial.watch_gl = trial.watch_n = 0;
     }
   }
   if (trial.no_direct || trial.direct_n >= 16) return;
   if (trial.direct_n && ++trial.samples >= 64) {
-    stop_direct(TRIAL_TIMEOUT);
+    stop_direct(TRIAL_TIMEOUT, TR_TIMEOUT);
     if (wide) video_direct(TRANSFER_BULK);
     LOG("[transfer] insufficient direct samples, switching to copies");
     return;
   }
-  if (f->direct) {
+  if (direct) {
+    add_interval(1, tick);
     trial.direct_cost += ms;
     if (++trial.direct_n == 16) {
       /* Worker copies can overlap rendering. Do not move that work onto
-       * an already overloaded render thread just to lower aggregate time. */
+       * an overloaded render thread just to lower aggregate time. */
       if (trial.direct_cost > trial.packed_cost + 16 || trial.direct_cost > 16 * 48 ||
-          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16)) {
-        stop_direct(TOO_SLOW);
-        if (wide) video_direct(TRANSFER_BULK);
-      }
+          (trial.direct_cost > 266 && trial.direct_cost > trial.packed_gl + 16))
+        stop_direct(TOO_SLOW, TR_DIRECT_COST);
+      else if (slower_rate(1)) stop_direct(TOO_SLOW, TR_DIRECT_RATE);
+      if (trial.no_direct && wide) video_direct(TRANSFER_BULK);
       LOG("[transfer] 16 frames packed=%u packed_gl=%u direct=%u enabled=%d",
           trial.packed_cost, trial.packed_gl, trial.direct_cost, !trial.no_direct);
     }
@@ -356,16 +466,22 @@ int screen_start_contact(u32 now, u32 down)
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
   int waited, direct, cpu, wide;
-  u32 path;
+  u32 path, stream, testable;
 } pending;
 static struct {
   u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, submit, swap;
 } pace;
 
-void screen_requested(void)
+int screen_requested(void)
 {
+  /* Qt consumes the most recent published image at draw time. Don't wake it
+   * repeatedly for the same outstanding draw. Retain the first WAIT stamp. */
+  static u32 asked_at;
   u32 empty = 0, now = GetTickCount();
-  __atomic_compare_exchange_n(&requested, &empty, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  if (!__atomic_compare_exchange_n(&requested, &empty, now ? now : 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)
+      && now - asked_at < 40) return 0;
+  asked_at = now;
+  return 1;
 }
 
 static u32 average(u32 total, u32 count) { return count ? (total + count / 2) / count : 0; }
@@ -396,6 +512,8 @@ void screen_fps_gaps(int start, unsigned *count, int *p95, int *p99)
   /* One GUI owner. Inspect the bins only while the render callback is gated. */
   lock_in(&timing_lock);
   if (start) {
+    before_test = reported;
+    __atomic_store_n(&review, 0, __ATOMIC_RELEASE);
     memset(&gaps, 0, sizeof gaps);
     gaps.enabled = 1;
     lock_out(&timing_lock);
@@ -421,8 +539,13 @@ void screen_swapped(void)
   /* Never count a repaint of the counter itself, or a repeat of the last frame. */
   __atomic_add_fetch(&fresh_swaps, 1u, __ATOMIC_RELAXED);
   u32 now = GetTickCount();
+  if (pending.testable && pending.stream == video_stream_id()) {
+    tune_transfer(pending.direct, pending.wide, pending.copy, pending.upload, now);
+    if (trial.no_direct) pending.path = (u32)trial.no_direct;
+  }
   /* Host elapsed time only. Never force completion of asynchronous GL work. */
   lock_in(&timing_lock);
+  publish_trial();
   times.swaps++;
   fps_swap_tick(now);
   if (pending.waited) { times.waits++; times.wait += pending.wait; }
@@ -488,12 +611,17 @@ void screen_swapped(void)
 #define CUT_Y         BELOW(BADGE_H)
 #define TOP_RIGHT(x,y) { -1, 1, x, 1, -1, -1, x, y, 1, -1, 1, y }
 static const float with_counter[] = TOP_RIGHT(RIGHT_X, CUT_Y);
-static const float with_start[] = TOP_RIGHT(RIGHT_EDGE(START_W), BELOW(START_H));
 static const float with_timer[] = { 1, 1, LEFT_X, 1, 1, -1, LEFT_X, CUT_Y, -1, -1, -1, CUT_Y };
 /* Three columns. Collinear triangles at their shared edges draw no pixels. */
 static const float with_both[] = {
   -1, CUT_Y, -1, -1, LEFT_X, CUT_Y, LEFT_X, -1,
   LEFT_X, 1, LEFT_X, -1, RIGHT_X, 1, RIGHT_X, -1,
+  RIGHT_X, CUT_Y, RIGHT_X, -1, 1, CUT_Y, 1, -1
+};
+#define START_X (-RIGHT_EDGE(START_W))
+static const float with_start[] = {
+  -1, BELOW(START_H), -1, -1, START_X, BELOW(START_H), START_X, -1,
+  START_X, 1, START_X, -1, RIGHT_X, 1, RIGHT_X, -1,
   RIGHT_X, CUT_Y, RIGHT_X, -1, 1, CUT_Y, 1, -1
 };
 
@@ -510,10 +638,12 @@ void screen_draw(void)
   u32 request = __atomic_exchange_n(&requested, 0, __ATOMIC_RELAXED);
   pending.ready = 0;
   if (state < 0 || w <= 0 || h <= 0) return;
+  u32 stream = video_stream_id();
   if (!video_take(&f)) return;
   int borrowed = f.direct;
   fresh = f.fresh; cw = f.w; ch = f.h;
   u32 t = GetTickCount(), upload_ms = 0;
+  if (fresh && stream != trial.stream) reset_trial(stream, 1, t);
 
   glGetIntegerv(VIEWPORT, view);
   glGetIntegerv(PROGRAM, &prog);
@@ -540,7 +670,7 @@ void screen_draw(void)
     if (!unpack_rows && fresh && f.pitch > cw && !padded.id && trial.no_direct != DRIVER_ERROR) {
       if (!make(&padded, padded_text) || padded.part < 0) {
         padded.id = 0;                                  /* bind_picture retries the same image packed */
-        stop_direct(DRIVER_ERROR);
+        stop_direct(DRIVER_ERROR, TR_DRIVER);
         glGetError();
       }
     }
@@ -559,12 +689,11 @@ void screen_draw(void)
     int sampled = fresh && !(probe++ & 3);
     if (sampled) upload_clock_begin();
     u32 begin = GetTickCount();
-    if (fresh && !borrowed) video_upload_begin(begin);
+    if (fresh) video_upload_begin(begin);
     int ok = bind_picture(&f, &cost);
     upload_ms = GetTickCount() - begin;
-    if (fresh && !borrowed) video_upload_end(upload_ms);
+    if (fresh) video_upload_end(upload_ms);
     pending.cpu = sampled ? upload_clock_end() : -1;
-    if (ok && fresh && !cost.allocated) tune_transfer(&f, upload_ms);
     if (borrowed) { video_uploaded(); borrowed = 0; }
     if (unpack_rows && fresh) {
       glPixelStorei(ROW_LENGTH, old_row);
@@ -588,15 +717,17 @@ void screen_draw(void)
     glEnableVertexAttribArray(0);
     u32 hud = !rows && w == FULL_W && h == FULL_H && px == FULL_X && py == FULL_Y
               ? __atomic_load_n(&fps_corner, __ATOMIC_ACQUIRE) : 0;
-    const float *strip = hud == HUD_START ? with_start : hud == HUD_TIMER ? with_timer :
+    const float *strip = (hud & HUD_START) ? with_start : hud == HUD_TIMER ? with_timer :
                          hud == (HUD_TIMER | HUD_FPS) ? with_both : hud == HUD_FPS ? with_counter : corners;
     glVertexAttribPointer(0, 2, FLOAT, 0, 0, strip);
-    glDrawArrays(TRIANGLE_STRIP, 0, strip == with_both ? 12 : strip == corners ? 4 : 6);
+    glDrawArrays(TRIANGLE_STRIP, 0, (strip == with_both || strip == with_start) ? 12 : strip == corners ? 4 : 6);
     if (fresh) {
       __atomic_add_fetch(&screen_drawn, 1u, __ATOMIC_RELAXED);
       video_drawn();
       pending.age = f.age; pending.copy = f.copy; pending.direct = f.direct;
       pending.wide = texture_w > cw;
+      pending.stream = stream;
+      pending.testable = !cost.allocated && cw == FULL_W && ch == FULL_H;
       pending.path = trial.no_direct ? (u32)trial.no_direct : f.path;
       pending.y = cost.y; pending.uv = cost.uv;
       pending.pairs = 0;

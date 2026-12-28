@@ -46,5 +46,6 @@ typedef struct {
 int video_take(video_frame *frame);
 void video_uploaded(void);
 void video_direct(int mode);
+unsigned video_stream_id(void);                       /* identifies the current decoder configuration */
 void video_upload_begin(u32 tick);
 void video_upload_end(u32 elapsed);

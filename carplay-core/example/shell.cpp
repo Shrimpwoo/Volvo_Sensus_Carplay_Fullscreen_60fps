@@ -151,9 +151,9 @@ public:
     unsigned generation = video_buffered();
     if (seen != generation) {
       seen = generation;
+      if (!screen_requested()) return;
       ++pictureRequests;
       if (fromTimer) ++rescued;
-      screen_requested();
       view->quickWindow()->update();
     }
   }
@@ -240,7 +240,7 @@ public:
     set("qrReady", v->ready);
     set("testState", v->state);
     int hud = v->hidden ? 0 : HUD_FPS;
-    if (manualTest(FPS_ARMED)) hud = HUD_START;
+    if (manualTest(FPS_ARMED)) hud = HUD_START | HUD_FPS;
     if (manualTest(FPS_ACTIVE)) hud |= HUD_TIMER;
     screen_fps_corner(counting ? hud : 0);
   }
@@ -392,7 +392,9 @@ private:
                                  screen_fresh_draws(), screen_fresh_swaps() };
     unsigned stalls = carplay_queue_stalls();
     screen_timing s;
-    screen_read_timing(&s);
+    screen_read_timing(&s, elapsed && !manualTest(FPS_ARMED));
+    unsigned transfer[11] = {};
+    if (!window || recording) video_transfer(transfer);
     sampleTime = now;
     for (int i = 0; i < 6; ++i) {
       unsigned delta = totals[i] - sampleFrames[i];
@@ -442,6 +444,12 @@ private:
         upload_clock_state(), (int)s.unpack_rows, meanMs(s.direct_upload, s.direct)
       };
       video_layout(values + 32);
+      /* CP14. The four worker totals include copies superseded before draw.
+       * Compare them to the baseline taken at Start. The other values are
+       * snapshots of decisions that may have happened while waiting. */
+      for (int i = 0; i < 11; ++i)
+        values[48 + i] = i >= 3 && i < 7 ? (int)(transfer[i] - priorTransfer[i - 3]) : (int)transfer[i];
+      for (int i = 0; i < 13; ++i) values[59 + i] = s.trial[i];
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
       else publishTest();
@@ -456,6 +464,8 @@ private:
       LOGD("[timing] queue=%d peak=%u beatmax=%u wait=%d upload=%d submit=%d swap=%d signals=%u waits=%u swaps=%u",
            ms[0], queueMax, maxBeatGap, ms[1], ms[2], ms[3], ms[4], queueCount, s.waits, s.swaps);
     }
+    if (!window || recording)
+      for (int i = 0; i < 4; ++i) priorTransfer[i] = transfer[3 + i];
     queueCount = queueTotal = queueMax = rescued = maxBeatGap = 0;
     lastBeat = now;
     sampleStalls = stalls;
@@ -539,6 +549,7 @@ private:
   unsigned testStarted = 0;
   int timerSeconds = 0;
   unsigned sampleTime = 0, sampleFrames[6] = {}, pictureRequests = 0, sampleStalls = 0;
+  unsigned priorTransfer[4] = {};
   unsigned lastBeat = 0, maxBeatGap = 0, rescued = 0, queueCount = 0, queueTotal = 0, queueMax = 0;
   int lastMs[5] = { -1, -1, -1, -1, -1 };
   int lastTransfer[5] = { -1, -1, -1, -1, -1 }, lastDirect = -1;

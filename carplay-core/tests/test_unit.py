@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 STORIES = ["show", "small", "menu", "jam", "silent", "nothing", "gone", "stale", "other", "closed", "refused", "back", "busy", "leave", "own", "faster", "clock", "swipes", "broken", "early", "again", "tile", "smalltile", "rival", "texturefallback"]
 STORIES.extend(("renderthrottle", "fpsidle", "noswapsignal", "input28", "render28", "missingswaps", "queuepressure"))
 STORIES.extend(("latecallback", "render8"))
-STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recorderror"))
+STORIES.extend(("recording", "recordpartial", "recordrecover", "recordrecover13", "recordrecover14", "recorderror"))
 STORIES.extend(("recordmanual", "recordhidden", "recordnostart"))
 STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerarapid", "camerareject",
                 "cameraoverlay", "cameraauto", "cameranoframe", "camerahome", "cameraunplug", "camerastop",
@@ -29,8 +29,13 @@ STORIES.extend(("camera", "cameramedia", "cameralayout", "cameralong", "camerara
 STORIES.extend(("camerahomedismiss", "camerahomelate", "camerahomebounce", "camerahomereopen",
                 "camerahomeafter", "camerahometap"))
 DIRECT = ("direct", "directerror", "directslow", "tightpool", "retryerror", "unreported", "shorttrial")
+# Initial output count, expected readback in use and CP14 negotiation result.
+POOLS = {"bufraise": (3, 5, 1), "buffour": (4, 5, 1), "bufclamp": (3, 4, 2),
+         "bufreject": (3, 3, 3), "bufignore": (3, 3, 3), "bufinvalid": (3, 3, 4),
+         "bufalloc": (3, 3, 4), "bufstall": (3, 3, 5), "bufretest": (3, 3, 3), "bufquiet": (3, 3, 3),
+         "bufabort": (3, 3, 3)}
 WIDE = ("wide", "extprefix", "widebulk", "widerow", "wideslow", "widelate", "wideerror",
-        "widebounds", "widefilled", "widepitch")
+        "widebounds", "widefilled", "widepitch", "widecadence", "bulkcadence", *POOLS)
 NATIVE = WIDE + ("recording",)
 CLOCKS = ("cputime", "silentclock", "badclock", "failedclock")
 STORIES.extend((*DIRECT, *WIDE, *CLOCKS, "pacechange", "restorecancel", "restoreread"))
@@ -219,6 +224,8 @@ MAY_WRITE = re.compile(re.escape(HOME) + r"data|^\\UH\d\\CarPlay-logs\\view-\d+\
 class Decoder:
     comp, cb, state, ports, buffers, inputs, free_out, given, made, freed, delay, deaf, ready = 0, 0, 1, {}, {0: [], 1: []}, [], [], [], 0, 0, 0, False, 0
     use, open_ = "", 0
+    pool_requests, allocated_pools = [], []
+    allocation_failed = False
     # A buffer is unavailable to GLES as soon as it is returned or released.
     client = {}
 
@@ -275,7 +282,7 @@ class Textures:
     images, allocations, uploaded, fresh = {}, [], [], []
     last_pair = None
     next_render = 0
-    rate = {"render28": 28, "render8": 8}.get(STORY, 0)
+    rate = {"render28": 28, "render8": 8, "bufabort": 12}.get(STORY, 0)
     fresh_at = []
     # A valid extension changes Qt's pre-existing pixel-store state. An almost
     # matching name must never authorize touching any of the three parameters.
@@ -303,6 +310,11 @@ class Textures:
             assert STORY in NATIVE and width_bytes == PITCH <= 832 and not cls.failed
             assert STORY not in ("widebounds", "widefilled"), "read beyond the last available UV byte"
         owner = next((b for b, base in Decoder.client.items() if base == origin), None)
+        if STORY in ("widecadence", "bulkcadence"):
+            # A slow compositor with fast uploads. Only the candidate path
+            # loses render slots, while the incoming frame rate stays at 60.
+            candidate = owner is not None if STORY == "widecadence" else width_bytes > 748
+            cls.rate = 24 if candidate else 60
         if owner is not None:
             assert STORY in DIRECT + NATIVE and cls.failed is None, "unexpected direct upload"
             assert width_bytes == (748 if STORY in DIRECT else PITCH)
@@ -358,6 +370,12 @@ class Textures:
             now += 10
         if STORY == "widelate" and owner is not None and len(cls.direct_draws) >= 40:
             now += 18
+        if STORY == "widerow" and (size[0] << cls.active) == PITCH:
+            now += 3  # block transfer remains expensive even with faster assembly copies
+        if STORY in ("bufretest", "bufquiet"):
+            moving = props.get("testState") == 2
+            wide = (size[0] << cls.active) == PITCH
+            now += (4 if wide else 9) if moving else (3 if wide else 0)
         if not allocate and STORY in ("directerror", "retryerror", "wideerror") and owner is not None and cls.reading is None:
             # The first plane succeeded. Both planes must now be retried from
             # staging memory before allowing a draw, with this exact row.
@@ -464,6 +482,10 @@ def on_call(_uc, at, _size, _):
             # Y row of each memcpy picture, averaging 2 ms across both paths.
             now += 4
         uc.mem_write(dst, bytes(uc.mem_read(src, count)))
+        if STORY == "bufabort" and count == 748 and src - 63 * PITCH in Decoder.client.values():
+            # Let the next decoder callback run partway through the luma plane.
+            assert current is not gui
+            return pause("slow Y copy", now + 22)
         return
     elif n == "Sleep": return pause("Sleep", now + max(1, arg(0)))
     elif n == "CreateEventW": r = handle("event " + (wstr(arg(3)) if arg(3) else "")); events[r] = bool(arg(2))
@@ -588,8 +610,9 @@ def on_call(_uc, at, _size, _):
         dec = Decoder; assert not dec.use; dec.use = "used"
         c = dec.comp = alloc(0x80); dec.cb = arg(3); dec.state = 1; dec.inputs = []; dec.free_out = []; dec.buffers = {0: [], 1: []}
         dec.ports = {0: [0x60, 0, 0, 0, 4, 2, 0x80000] + [0] * 17, 1: [0x60, 0, 1, 1, 6, 4, 1 << 20] + [0] * 17}
+        if STORY in POOLS: dec.ports[1][4:6] = [POOLS[STORY][0], 3]
         if STORY == "tightpool": dec.ports[1][5] = 5
-        if STORY in ("widebulk", "widerow"): dec.ports[1][5] = 6
+        if STORY in ("widebulk", "widerow", "bulkcadence"): dec.ports[1][5] = 6
         for off, f in ((0x14, "omx.command"), (0x18, "omx.get"), (0x1C, "omx.set"), (0x38, "omx.allocate"), (0x3C, "omx.free"), (0x40, "omx.empty"), (0x44, "omx.fill")): w32(c + off, stub(f))
         w32(arg(0), c)
     elif n == "omx.command": omx_state(dec, arg(2)) if arg(2) != 2 or dec.state == 3 else setattr(dec, "want_idle", True)
@@ -599,13 +622,33 @@ def on_call(_uc, at, _size, _):
         elif what == 0x02000001:
             p = dec.ports[u32(a + 8)]
             if n == "omx.get": w32(a, *p)
+            elif p[2] and STORY in POOLS and u32(a + 16) == 5:
+                # Negotiation may only change the count, while still loaded.
+                proposed = list(struct.unpack("<24I", uc.mem_read(a, 96)))
+                assert dec.state == 1 and not any(dec.buffers.values())
+                assert proposed[:4] + proposed[5:] == p[:4] + p[5:] and p[12:16] == [752, 864, 768, 864]
+                dec.pool_requests.append((dec.freed, proposed[4]))
+                if STORY == "bufreject": r = 0x80001005
+                elif STORY not in ("bufignore", "bufretest", "bufquiet", "bufabort"):
+                    p[4] = 4 if STORY == "bufclamp" else 5
+                    if STORY == "bufinvalid": p[14] = 704  # unusable changed layout
             else:
                 p[:] = struct.unpack("<24I", uc.mem_read(a, 96))
+                if p[2] and STORY in POOLS: assert p[4:6] == [POOLS[STORY][0], 3]
                 if p[2] and STORY == "widepitch": p[14] = PITCH
                 if p[2]: p[6] = p[14] * p[15] * 3 // 2
     elif n == "omx.allocate":
-        b = alloc(0x4C); w32(b, 0x4C, 0, alloc(arg(4)), arg(4)); w32(arg(1), b); dec.buffers[arg(2)].append(b)
-        if sum(len(x) for x in dec.buffers.values()) == 10: omx_state(dec, 2)
+        port = arg(2)
+        assert len(dec.buffers[port]) < dec.ports[port][4] and arg(4) == dec.ports[port][6]
+        if STORY == "bufalloc" and port == 1 and len(dec.buffers[1]) == 4:
+            dec.allocation_failed = True
+            w32(arg(1), 0)
+            r = 0x80001000
+        else:
+            b = alloc(0x4C); w32(b, 0x4C, 0, alloc(arg(4)), arg(4)); w32(arg(1), b); dec.buffers[port].append(b)
+            if all(len(dec.buffers[i]) == dec.ports[i][4] for i in (0, 1)):
+                dec.allocated_pools.append(len(dec.buffers[1]))
+                omx_state(dec, 2)
     elif n == "omx.free":
         assert dec.state == 1
         b = arg(2)
@@ -817,6 +860,7 @@ class Car:
         c.stream, c.mem[0xD03ED], c.player = True, 1, "waits"
         assert not u32(c.DATA + 20), "the player would end at once: the last one's stop is still set"
         sent = [0]
+        first_at = now + 200
 
         def picture():
             if not c.stream: return
@@ -830,8 +874,13 @@ class Car:
             wait = c.write(*records, struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
             if not wait: c.sent.append(b"".join(b"\0\0\0\1" + u for u in units))
             rate = 28 if STORY == "input28" else (c.get(c.TOLD + 0x10) or 60)
-            soon_done.append((now + (wait or 1000 / rate), picture))
-        soon_done.append((now + 200, picture))
+            due = now + (wait or 1000 / rate)
+            # The phone runs independently of the simulated upload stalls.
+            # In the control case a slower source must not trigger a retest.
+            if not wait and STORY in ("bufretest", "bufquiet"):
+                due = first_at + sent[0] * 1000 / (60 if STORY == "bufretest" else 30)
+            soon_done.append((due, picture))
+        soon_done.append((first_at, picture))
 
     def stop():
         c = Car
@@ -922,7 +971,7 @@ def decode(d_):
         d, b = d_.inputs.pop(0)
         d_.given.append(d)
         pending.append((u32(d_.cb + 4), (d_.comp, 0, b)))
-        if d_.deaf: continue
+        if d_.deaf or (STORY == "bufstall" and not d_.freed): continue
         out, p = d_.free_out.pop(0), d_.ports[1]
         assert out not in d_.client
         d_.client[out] = u32(out + 8)
@@ -1072,7 +1121,7 @@ def check_strip(where, cutout):
           len(vertices) == len(expected) and all(abs(a - b) < 1e-6 for a, b in zip(vertices, expected)), vertices)
 
 
-def check_overlay(where, left, right, height):
+def check_overlay(where, left, right, left_height=48):
     """Rasterize each row of the strip. No video under Qt and no seams in the rest."""
     v = drawn["vertices"]
     points = [((x + 1) * 374, (1 - y) * 428) for x, y in zip(v[::2], v[1::2])]
@@ -1086,7 +1135,7 @@ def check_overlay(where, left, right, height):
                     if min(y0, y1) <= y < max(y0, y1)]
             if cuts and abs(cuts[0] - cuts[1]) > .0001: spans.append(sorted(cuts))
         spans.sort()
-        start, end = (left, 748 - right) if row < height else (0, 748)
+        start, end = (left if row < left_height else 0), (748 - right if row < 48 else 748)
         if (not spans or abs(spans[0][0] - start) > .001 or abs(spans[-1][1] - end) > .001
                 or any(abs(p[1] - q[0]) > .001 for p, q in zip(spans, spans[1:]))):
             check(where, False, (row, start, end, spans, v))
@@ -1114,8 +1163,9 @@ def check_slow_render(rate):
 def check_last_picture():
     # The nonuniform row is unique within 251 frames. Check the whole row including its 44-byte tail.
     last = bytes((7 * i + Decoder.made - 1) % 251 for i in range(748))
+    complete = Decoder.made == len(Car.sent) if STORY != "bufstall" else 0 < Decoder.made < len(Car.sent) - 20
     check("after input pauses the last decoded picture reaches the screen",
-          Decoder.made == len(Car.sent) and Textures.fresh[-1][1] == last, (Decoder.made, len(Car.sent)))
+          complete and Textures.fresh[-1][1] == last, (Decoder.made, len(Car.sent)))
 
 
 def show():
@@ -1212,6 +1262,9 @@ def render28():
     check("rendering at 28 fps coalesces updates from a 60 fps source",
           len(Decoder.given) >= 200 and 90 <= len(Textures.fresh) <= 105, (len(Decoder.given), len(Textures.fresh)))
     check_slow_render(28)
+    if HAS_FPS:
+        check("one outstanding Qt request covers replacements until the next render slot",
+              props["requestFps"] <= props["drawFps"] + 1 < props["bufferFps"], props)
 
 
 def latecallback():
@@ -1372,20 +1425,107 @@ def wideerror():
     check("the original loan was released", not Decoder.client, Decoder.client)
 
 
+def bufraise():
+    default, active, result = POOLS[STORY]
+    arm(30)
+    advance(2300)
+    check("try five output buffers once, preserving the reported minimum",
+          Decoder.pool_requests == [(0, 5)] and Decoder.ports[1][4:6] == [active, 3],
+          (Decoder.pool_requests, Decoder.ports[1]))
+    expected = [5, 3] if STORY == "bufstall" else [active]
+    check("only a failed setup or stalled expanded pool needs a fresh decoder",
+          Decoder.freed == int(result in (4, 5)) and Decoder.allocated_pools == expected
+          and Decoder.allocation_failed == (STORY == "bufalloc"),
+          (Decoder.freed, Decoder.allocated_pools, Decoder.allocation_failed))
+    check("only two real spare outputs permit direct upload",
+          len(Textures.fresh) >= 100 and bool(Textures.wide_draws) == (active == 5)
+          and bool(Textures.bulk_draws) == (active < 5), (len(Textures.fresh), len(Textures.wide_draws)))
+    Car.paused = True; advance(200)
+    check_last_picture()
+    Car.unplug(); advance(1500)
+    check("release every buffer including partial allocations and any direct loan",
+          not Decoder.client and not any(Decoder.buffers.values()) and Decoder.freed == 1 + int(result in (4, 5)))
+    rows = record_rows(30)
+    check("record the initial, requested and actual output counts and negotiation outcome",
+          any(row[32:37] == (768, 864, active, 3, active - 3)
+              and row[48:51] == (default, 5, result) for row in rows), rows[:1])
+    check("capture the actual path after negotiation",
+          any(row[59] == 16 and row[62 if active == 5 else 64] == 16 and row[37 if active == 5 else 38] > 0
+              for row in rows), rows[:1])
+
+
+buffour = bufclamp = bufreject = bufignore = bufinvalid = bufalloc = bufstall = bufraise
+
+
+def bufabort():
+    arm(30)
+    advance(2300)
+    Car.paused = True; advance(350)
+    check_last_picture()
+    Car.unplug(); advance(1500)
+    rows = record_rows(30)
+    check("release stale row copies on supersession without publishing partial planes",
+          any(row[51] > 0 and row[52] > 0 and row[53] >= 22 for row in rows)
+          and not Decoder.client and not any(Decoder.buffers.values()), rows[:2])
+
+
+def bufretest():
+    arm(60)
+    advance(2400)
+    check("an expensive initial block trial retires before the manual test",
+          props["testState"] == 1 and props["transferReason"] == 10 and len(Textures.bulk_draws) == 18, props)
+    start_manual(False)
+    advance(4800)
+    Car.unplug(); advance(1500)
+    rows = record_rows(60)
+    first = rows[0]
+    check("first window reports the pre-Start bulk cost decision",
+          first[59:62] == (16, 0, 0) and first[64:68] == (16, 0, 96, 1)
+          and first[68] > 0 and first[69:] == (-1, 1, 1), first)
+    if STORY == "bufquiet":
+        check("costly uploads without high-rate input do not reopen the trial",
+              all(row[1] < 40 and row[9] >= 17 and row[70:] == (1, 1) for row in rows), rows[-1:])
+        return
+    check("one moving trial can restore faster block transfers",
+          first[1] >= 40 and max(row[70] for row in rows) == 2
+          and any(row[70] == 2 and row[67] == row[71] == 0 and row[38] > 0
+                  and row[59] == row[64] == 16 and row[61] > row[66] for row in rows), rows[-2:])
+
+
+bufquiet = bufretest
+
+
+def widecadence():
+    arm(30)
+    advance(3300)
+    direct = STORY == "widecadence"
+    candidates = Textures.wide_draws if direct else Textures.bulk_draws
+    check("slow compositor cadence retires a path despite zero mocked upload cost",
+          len(candidates) >= 16 and candidates[-1] < len(Textures.fresh) - 60,
+          (len(candidates), len(Textures.fresh)))
+    check("full input and output rates recover", props["inputFps"] >= 57 and props["videoFps"] >= 55, props)
+    Car.unplug(); advance(1500)
+    rows = record_rows(30)
+    check("CP14 distinguishes a cadence loss from a slow transfer",
+          any(row[67] == (9 if direct else 8) and row[61] == row[63] == row[66] == 0
+              and row[68] > 0 and row[69:] == (-1, 1, 0) for row in rows), rows[-1:])
+
+
+bulkcadence = widecadence
+
+
 def widebulk():
     arm(30)
     advance(5200 if STORY == "widelate" else 3600)
     loans, blocks = Textures.wide_draws, Textures.bulk_draws
     if STORY in ("widebulk", "widerow"):
         check("no spare buffers means no decoder loans", not Textures.direct_draws)
-        check("the trial compares row and block copies excluding allocations",
-              ("packed=32 bulk=%d bulk_gl=0" % (32 if STORY == "widebulk" else 96)) in the_log())
     else:
         check("a slow trial or later slowdown ends direct uploads",
               (len(loans) == 18 if STORY == "wideslow" else 70 <= len(loans) <= 110)
               and blocks and max(loans) < min(blocks), (len(loans), len(blocks)))
-    check("each block transfer copies Y and UV separately off the render thread",
-          len(blocks) >= 16 and len(Textures.bulk_copies) >= 2 * len(blocks)
+    check("the memcpy trial copies Y and UV separately off the render thread",
+          len(blocks) >= 16 and len(Textures.bulk_copies) >= 16
           and not len(Textures.bulk_copies) % 2, (len(blocks), len(Textures.bulk_copies)))
     if STORY == "widerow":
         check("slower block copies retire after the trial", len(blocks) == 18 and blocks[-1] < len(Textures.fresh) - 80)
@@ -1403,10 +1543,21 @@ def widebulk():
     if STORY in ("widebulk", "widerow"):
         cost = 2 if STORY == "widebulk" else 6
         check("capture distinguishes row and block copy times with no spare outputs",
-              any(row[36] == 0 and row[38] > 0 and row[39] == cost and row[40] >= 0 for row in samples), samples[:1])
+              any(row[36] == 0 and row[38] >= 18 and row[39] == (cost * 8 + row[38] // 2) // row[38]
+                  and row[40] >= 0 for row in samples), samples[:1])
+        check("aligned block copies compare eight samples per method, then use the faster inline path",
+              len(Textures.bulk_copies) == 16 and any(row[55:59] == (8, cost * 8, 8, 0) for row in samples),
+              (len(Textures.bulk_copies), samples[-1:]))
+        check("record the packed and bulk costs excluding two allocation frames per path",
+              any(row[59:68] == (16, 32, 0, 0, 0, 16, cost * 7, 0 if STORY == "widebulk" else 96,
+                                  int(STORY == "widerow")) for row in samples), samples[-1:])
     else:
         check("capture distinguishes slow borrowed uploads and subsequent block copies",
               any(row[37] > 0 and row[47] >= 17 for row in samples) and any(row[38] > 0 for row in samples), samples[:2])
+        check("distinguish a slow direct trial from a sustained slowdown",
+              any(row[62] == 16 and row[67] == (4 if STORY == "wideslow" else 5)
+                  and row[68] > 0 and row[69] == (-1 if STORY == "wideslow" else 36)
+                  and row[70:72] == (1, 0) for row in samples), samples[-1:])
 
 
 widerow = wideslow = widelate = widebulk
@@ -1622,7 +1773,7 @@ def arm(seconds):
     if abs(seconds) == 60:
         check("a live picture still waits for Start",
               now_is("testState", "testRemaining", "testElapsed") == (1, 60, 0), props)
-        check_overlay("Start replaces the FPS strip at top right", 0, 144, 64)
+        check_overlay("Start at top left and the FPS strip at top right", 144, 288, 64)
         return
     check("only full live video starts recording",
           now_is("testState", "testHidden") == (2, int(seconds < 0)), props)
@@ -1633,13 +1784,13 @@ def arm(seconds):
 
 def record_rows(seconds):
     data = open(real(HOME + "data\\fps-1.bin"), "rb").read()
-    assert len(data) == 32 + 121 * 48 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
+    assert len(data) == 32 + 121 * 72 * 4 + 4 and zlib.crc32(data[:-4]) == struct.unpack_from("<I", data, len(data) - 4)[0]
     magic, seq, duration, hidden, n, intervals, p95, p99 = struct.unpack_from("<6Iii", data)
-    check("CP13 header, CRC and 48-column layout match the displayed summary",
-          (magic, seq, duration, hidden) == (0x33315043, 1, abs(seconds), int(seconds < 0))
+    check("CP14 header, CRC and 72-column layout match the displayed summary",
+          (magic, seq, duration, hidden) == (0x34315043, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and intervals > 0
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
-    return list(struct.iter_unpack("<48i", data[32:32 + n * 48 * 4]))
+    return list(struct.iter_unpack("<72i", data[32:32 + n * 72 * 4]))
 
 
 def start_manual(hidden):
@@ -1647,13 +1798,13 @@ def start_manual(hidden):
     # contact independently, but the CarPlay view did not receive a press.
     Car.touches.clear()
     fingers = len(Car.fingers)
-    Car.touch(7, (688, 88), (688, 88)); advance(15)
+    Car.touch(7, (82, 88), (82, 88)); advance(15)
     press(6, 1); started = now; advance(250)
     check("Start is consumed without an iPhone tap",
           len(Car.fingers) == fingers and not Car.touches, (Car.fingers, Car.touches))
     check("capture starts at zero on click",
           now_is("testState", "testElapsed", "testHidden") == (2, 0, int(hidden)), props)
-    check_overlay("elapsed time at top left, optional FPS at top right", 88, 0 if hidden else 288, 48)
+    check_overlay("elapsed time at top left, optional FPS at top right", 88, 0 if hidden else 288)
     return started
 
 
@@ -1666,12 +1817,14 @@ def recordmanual():
     check("a long wait and invalid commands produce no recording",
           now_is("testState", "testElapsed", "testRemaining", "resultSamples") == (1, 0, 60, 0)
           and not any(n.startswith("fps-") for n in os.listdir(real(HOME + "data"))), props)
-    check_overlay("Start stays visible while waiting", 0, 144, 64)
+    check_overlay("Start and FPS stay visible while waiting", 144, 288, 64)
+    check("the live FPS count updates before Start", props["videoFps"] > 0, props)
     # Keep dragging even after the first point rolls out of the 60-event queue.
-    Car.touch(1, *[(690 - 4 * i, 87 + 5 * i) for i in range(100)]); advance(1200)
+    Car.touch(1, *[(82 + 4 * i, 87 + 5 * i) for i in range(100)]); advance(1200)
     check("dragging off Start does not swipe the phone or start a test",
           not Car.touches and not Car.fingers and props["testState"] == 1, (Car.fingers, Car.touches))
-    check("touches just outside Start still reach the phone", tap(613, 88) and tap(690, 120), Car.touches)
+    check("touches just outside Start and on the FPS badge still reach the phone",
+          tap(154, 88) and tap(82, 120) and tap(688, 88), Car.touches)
     started = start_manual(False)
     advance(900)
     check("the timer advances from the button press", props["testElapsed"] == 1, props)
@@ -1709,7 +1862,7 @@ def recordhidden():
           until(lambda: props["live"] == 2 and props["pictureHeight"] == 856, 6000)
           and props["testState"] == 1, props)
     advance(350)
-    check_overlay("Start returns after reconnect even with hidden FPS", 0, 144, 64)
+    check_overlay("both Start and preview FPS return with hidden recording FPS", 144, 288, 64)
     start_manual(True); advance(2200)
     check("the elapsed timer is independent of hidden FPS", props["testElapsed"] == 2, props)
     Car.unplug(); advance(1500)
@@ -1745,6 +1898,11 @@ def recording():
     samples = record_rows(-30)
     check("captured pitch, slice height, buffers, minimum and spares",
           any(row[32:37] == (768, 864, 6, 4, 2) for row in samples), samples[:1])
+    check("an already sufficient output pool stays unchanged",
+          all(row[48:51] == (6, 0, 0) for row in samples), samples[:1])
+    check("the full-resolution row and direct trials are preserved in later samples",
+          any(row[59] == row[62] == 16 and row[64] == row[67] == 0 and row[68:72] == (-1, -1, 1, 0)
+              for row in samples), samples[-1:])
     check("wide direct frames, zero-cost mocked upload, no copies or unsupported CPU estimate",
           any(row[37] == row[31] > 0 and row[38:41] == (0, -1, -1)
               and row[45:48] == (0, 0, 0) for row in samples), samples[1:3])
@@ -1763,6 +1921,8 @@ def recordpartial():
     Car.unplug(); advance(1500)
     check("early unplug saves partial result with a gap",
           now_is("testState", "resultPartial", "resultGaps", "testError") == (0, 1, 1, 0), props)
+    check("missing diagnostic windows also omit all CP14 metrics",
+          any(row[0] > 2500 and row[48:] == (-1,) * 24 for row in record_rows(120)))
     export_qr()
 
 
@@ -1772,26 +1932,36 @@ def recordrecover():
     struct.pack_into("<I", block, 32, 1000)
     for col in (6, 18, 31): struct.pack_into("<I", block, 32 + col * 4, 30)
     put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
-    if STORY == "recordrecover13":
+    if STORY in ("recordrecover13", "recordrecover14"):
         block.extend(bytes(121 * 16 * 4))
         struct.pack_into("<8I", block, 0, 0x33315043, 2, 60, 0, 1, 29, 42, 43)
         struct.pack_into("<16i", block, 32 + 32 * 4, 768, 864, 6, 4, 2, 0, 0, -1, 8, 17, 34, 0, 0, 0, 0, -1)
         put(HOME + "data\\fps-0.bin", block + struct.pack("<I", zlib.crc32(block)))
+        if STORY == "recordrecover14":
+            block.extend(bytes(121 * 24 * 4))
+            struct.pack_into("<8I", block, 0, 0x34315043, 3, 60, 0, 1, 29, 42, 45)
+            struct.pack_into("<I", block, 32 + 13 * 4, 8)
+            struct.pack_into("<II", block, 32 + 18 * 4, 30, 10)
+            struct.pack_into("<16i", block, 32 + 32 * 4, 768, 864, 3, 3, 0, 0, 0, -1, 8, 17, 34, 0, 0, 0, 0, -1)
+            struct.pack_into("<24i", block, 32 + 48 * 4, 3, 5, 3, 0, 35, 280, 4, 8, 71, 8, 67, 16, 128, 176,
+                             0, 0, 16, 161, 208, 1, 1120, -1, 1, 1)
+            put(HOME + "data\\fps-1.bin", block + struct.pack("<I", zlib.crc32(block)))
     else:
         put(HOME + "data\\fps-0.bin", block + bytes(4))
     start(); place(4); advance(1000)
-    check("restore the latest valid CP12 or CP13 recording",
+    check("restore the latest valid CP12, CP13 or CP14 recording",
           now_is("resultSamples", "resultAvg10", "resultP99", "resultPartial") ==
-          (1, 300, 43 if STORY == "recordrecover13" else 36, 1), props)
+          (1, 300, {"recordrecover": 36, "recordrecover13": 43, "recordrecover14": 45}[STORY], 1), props)
     export_qr()
-    if STORY == "recordrecover":
-        # Exact QR from the 0.1.12 release for this same synthetic slot.
+    if STORY != "recordrecover14":
+        # Exact QR from each older release for the same synthetic slot.
         digest = hashlib.sha256(open(os.path.join(UNIT, "pages", "01.png"), "rb").read()).hexdigest()
-        check("legacy result still exports the original CP12 QR",
-              digest == "01fa485207badfd739a27fc40fc148a29aaa1c2fb624f66d6d47d11b9545a40d", digest)
+        expected = {"recordrecover": "01fa485207badfd739a27fc40fc148a29aaa1c2fb624f66d6d47d11b9545a40d",
+                    "recordrecover13": "8f45ae61cf60627c6d4c4eddd97c0402a46112fbfb5250a9f474e42988bab4f7"}
+        check("legacy result still exports the original QR", digest == expected[STORY], digest)
 
 
-recordrecover13 = recordrecover
+recordrecover13 = recordrecover14 = recordrecover
 
 
 def recorderror():
@@ -2275,6 +2445,7 @@ broken = [hex(a) for a, n in sizes.items() if bytes(uc.mem_read(a + n, 16)) != b
 check("no write behind a block of memory", not broken, broken)
 errors = [x for x in the_log().splitlines() if "ERROR" in x or " there is no " in x]
 if STORY == "texturefallback": errors = [x for x in errors if "[screen] single texture pair fallback" not in x]
+if STORY == "bufalloc": errors = [x for x in errors if "[video] buffer 4 of port 1: 80001000" not in x]
 if VERBOSE: print(the_log())
 check("no errors in the log but those expected", STORY in ("broken", "silent", "busy", "nothing", "gone", "stale", "other", "closed", "refused") or not errors, errors)
 sys.exit(1 if fails else 0)

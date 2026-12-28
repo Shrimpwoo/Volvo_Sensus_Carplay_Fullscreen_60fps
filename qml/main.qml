@@ -251,7 +251,7 @@ Item {
                     y: 86; width: parent.width; wrapMode: Text.WordWrap
                     color: tests.armed ? "#91efb3" : T.text2; font.pixelSize: 24
                     text: {
-                        if (tests.armed && plane.testDuration === 60) return "60 s armed. Connect, then tap Start at top right."
+                        if (tests.armed && plane.testDuration === 60) return "60 s armed. Connect, then tap Start at top left."
                         if (tests.armed) return "Ready for " + plane.testDuration + " s. Connect the iPhone to start."
                         if (plane.testState === 2) return "Recording · " + plane.testRemaining + " s left"
                         if (plane.testState === 3) return "Saving test results…"
@@ -259,7 +259,7 @@ Item {
                         if (plane.testState === 5) return "Loading the last test…"
                         if (plane.videoFps < -1 || plane.testError === 4) return "FPS testing is unavailable on this display."
                         if (!plane.large || plane.checkingSize) return "Restore full screen before arming the test."
-                        return tests.seconds === 60 ? "Connect after arming, then tap Start at top right."
+                        return tests.seconds === 60 ? "Connect after arming, then tap Start at top left."
                                                    : "Starts on the next full-screen CarPlay connection."
                     }
                 }
@@ -442,7 +442,7 @@ Item {
         }
         Rectangle {
             objectName: "fpsBadge"
-            visible: box.covered && plane.videoFps >= -1 && !plane.testHidden && !box.waitingForStart
+            visible: box.covered && plane.videoFps >= -1 && (box.waitingForStart || !plane.testHidden)
             anchors.top: parent.top; anchors.right: parent.right
             width: 288; height: 48
             color: "#0c1411"
@@ -496,7 +496,7 @@ Item {
         Rectangle {
             objectName: "testStart"
             visible: box.waitingForStart
-            anchors.top: parent.top; anchors.right: parent.right
+            anchors.top: parent.top; anchors.left: parent.left
             width: 144; height: 64; color: "#0c1411"
             Rectangle {
                 anchors.fill: parent; anchors.margins: 4; radius: 9

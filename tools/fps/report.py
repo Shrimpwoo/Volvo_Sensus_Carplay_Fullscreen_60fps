@@ -3,7 +3,7 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import FIELDS, REASONS, VERSIONS
+from fps_schema import BUFFER_RESULTS, FIELDS, REASONS, ROUNDS, STOPS, TRIAL_FIELDS, VERSIONS
 
 _FIELDS = ["end_ms", *FIELDS]
 _DASH = "—"
@@ -70,9 +70,114 @@ def _transfer_summary(rows):
             '</p><p class="muted interactive">유효 구간에 기록된 값입니다. 복사는 CP, 직접 업로드는 UP의 구간 평균을 각 방식의 장수로 가중했습니다. 서로 다른 작업을 측정하므로 시간만으로 우열을 판단하기 어렵습니다.</p></div>')
 
 
+def _unit(value, suffix=""):
+    return f"{value:,}{suffix}" if value >= 0 else _DASH
+
+
+def _lookup(labels, index):
+    return labels[index] if 0 <= index < len(labels) else _DASH
+
+
+def _per_frame(total, count):
+    return f"{total / count:.1f}ms" if total >= 0 and count > 0 else _DASH
+
+
+def _copy_summary(rows):
+    def total(name):
+        values = [r[name] for r in rows if r[name] >= 0]
+        return sum(values) if values else -1
+
+    paired = [r for r in rows if r["all_copy_ms"] >= 0 and r["all_copies"] >= 0]
+    avg = _per_frame(sum(r["all_copy_ms"] for r in paired), sum(r["all_copies"] for r in paired))
+    return (f'<p class="copy-summary"><b>CPU 복사</b> &nbsp; 완료 {_unit(total("all_copies"), "장")} '
+            f'· 합계 {_unit(total("all_copy_ms"), "ms")} · 장당 {avg} '
+            f'· 업로드와 겹친 복사 {_unit(total("overlap_copies"), "장")} '
+            f'· 도중 중단 {_unit(total("aborted"), "장")}</p>')
+
+
+def _trial_table(r):
+    # Each value is cumulative within its trial. A repeated value in a later
+    # sample describes the same work and must never be added a second time.
+    methods = [
+        ("행별 복사", "trial_row_n", "trial_row_cp", "trial_row_up"),
+        ("직접 업로드", "trial_direct_n", None, "trial_direct_up"),
+        ("블록 복사", "trial_bulk_n", "trial_bulk_cp", "trial_bulk_up"),
+        ("블록 시험 A · fast", "fast_n", "fast_total_ms", None),
+        ("블록 시험 B · large", "large_n", "large_total_ms", None),
+    ]
+    body = []
+    for label, key, cp, up in methods:
+        n = r[key]
+        copy = r[cp] if cp else -1
+        upload = r[up] if up else -1
+        body.append(f'<tr><th scope="row">{label}</th><td>{_unit(n)}</td>'
+                    f'<td>{_unit(copy, "ms")}</td><td>{_per_frame(copy, n)}</td>'
+                    f'<td>{_unit(upload, "ms")}</td><td>{_per_frame(upload, n)}</td></tr>')
+    return ('<div class="scroll"><table aria-label="전송 시험 누적 표본과 시간">'
+            '<thead><tr><th>방식</th><th>표본 수</th><th>CP 합계</th><th>장당 CP</th>'
+            '<th>UP 합계</th><th>장당 UP</th></tr></thead><tbody>' + "".join(body) + '</tbody></table></div>')
+
+
+def _trial_history(rows):
+    """Return snapshots when diagnostics change, indexed to the main timeline."""
+    diagnostics = [*TRIAL_FIELDS[:3], *TRIAL_FIELDS[7:]]
+    keys = [*diagnostics, "buffers", "min_buffers", "spare"]
+    events = []
+    prev = None
+    for index, row in enumerate(rows):
+        if row["fps"] < 0 or row["span_ms"] <= 0:
+            continue
+        if all(row[k] < 0 for k in diagnostics):
+            continue
+        current = tuple(row[k] for k in keys)
+        if current != prev:
+            events.append((index, row))
+            prev = current
+    return events
+
+
+def _trial_section(rows):
+    events = _trial_history(rows)
+    if not events:
+        return ""
+    items = []
+    for index, r in events:
+        # The display time is an observation boundary, not a stop timestamp.
+        moment = _seconds(r["end_ms"])
+        title = _lookup(ROUNDS, r["trial_round"])
+        stop = _lookup(STOPS, r["trial_stop"])
+        decision = ""
+        if r["trial_stop"] > 0:
+            when = {0: "기록 중 중단", 1: "기록 시작 전 중단"}.get(r["trial_before"], "중단 시점 미상")
+            decision = f'<span class="decision">{when}</span>'
+        details = []
+        if r["stop_ms"] >= 0:
+            details.append(f'해당 시험 예열 시작 후 {_unit(r["stop_ms"], "ms")}에 중단')
+        if r["watch_up"] >= 0:
+            details.append(f'중단 판단에 사용한 평균 UP {_unit(r["watch_up"], "ms")}')
+        requested = "없음" if r["requested_buffers"] == 0 else _unit(r["requested_buffers"], "개")
+        setup = (f'기본 {_unit(r["default_buffers"], "개")} · 요청 {requested} · '
+                 f'실제 {_unit(r["buffers"], "개")} · 최소 {_unit(r["min_buffers"], "개")} · '
+                 f'설정상 여유 {_unit(r["spare"], "개")}')
+        result = _lookup(BUFFER_RESULTS, r["buffer_result"])
+        items.append(
+            f'<article class="event" data-at="{index}"><div class="row">'
+            f'<h3>{title} {decision}</h3><button class="jump" type="button">{moment}<span class="interactive"> 구간 보기</span></button></div>'
+            f'<p>{stop}</p><p class="muted">{" · ".join(details)}</p>'
+            f'<p class="foot"><b>출력 버퍼 · {result}</b><br>{setup}</p>{_trial_table(r)}</article>')
+    return (
+        '<section id="trials"><h2>전송 시험과 중단 사유</h2>'
+        '<p class="muted">버퍼 설정이나 시험 수치가 바뀔 때만 표시합니다. 각 표의 표본 수와 시간은 해당 시점까지의 누적값입니다. 표끼리 더하지 마세요.</p>'
+        '<p class="foot">구간 버튼은 이 상태를 처음 확인한 구간의 종료 시각입니다. 중단 시간은 해당 시험의 예열 시작부터 잰 값입니다. 측정 시작 전에 끝난 시험도 표시될 수 있습니다.</p>'
+        + "".join(items) +
+        '<p class="foot">시험 중단은 해당 전송 방식을 쓰지 않기로 한 결정입니다. 영상 재생은 다른 방식으로 이어질 수 있습니다. '
+        '블록 시험 A와 B는 초기 복사 구현을 비교한 표본입니다. 전송 방식별 표본 수와 장면이 다를 수 있으므로 실차 FPS 변화는 같은 동작을 반복한 기록으로 비교하세요.</p></section>')
+
+
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    extended = meta.get("version") == VERSIONS["CP13"]
+    trials = meta.get("version") == VERSIONS["CP14"]
+    extended = trials or meta.get("version") == VERSIONS["CP13"]
     data = [{key: int(row.get(key, -1)) for key in _FIELDS} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and r["span_ms"] > 0]
     low = [r for r in valid if r["fps"] < 20]
@@ -92,6 +197,8 @@ def render(meta, rows):
         return "&gt;2500" if value >= 2501 else str(value)
 
     notes = []
+    if trials and meta.get("requested_s") == 60:
+        notes.append("60초 기록의 시간축은 Start를 누른 시점부터입니다. 그 전에 끝난 전송 시험은 아래에 따로 표시됩니다.")
     if meta.get("partial"):
         notes.append("일부만 기록된 세션입니다.")
     if gap_ms:
@@ -114,6 +221,9 @@ def render(meta, rows):
         comparison=_compare([("전체", valid), ("20 FPS 미만", low), ("30 FPS 이상", high)]),
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
+        copy_summary=_copy_summary(valid) if trials and valid else "",
+        trial_section=_trial_section(data) if trials else "", trials=json.dumps(trials),
+        buffer_results=json.dumps(BUFFER_RESULTS), rounds=json.dumps(ROUNDS), stops=json.dumps(STOPS),
         # Only whitelisted integer fields are embedded. No original QR payload,
         # file path or arbitrary text from the input is evaluated as script.
         records=json.dumps(data, separators=(",", ":")), elapsed_ms=elapsed,
@@ -156,6 +266,14 @@ button:hover,select:hover{background:var(--tint)}
 .foot{margin-top:12px;font-size:13px;color:var(--quiet)}
 .transfer{margin-top:12px;font-size:14px;border-top:1px solid var(--rule);padding-top:10px}
 .transfer p+p{margin-top:4px}
+.copy-summary{font-size:14px;margin-top:5px}
+.event{margin:15px 0;padding:16px;border-radius:10px;border:1px solid var(--rule)}
+.event.selected{border-color:var(--green)}
+.event h3{font-size:16px}
+.event p:empty{display:none}
+.decision{display:inline-block;background:var(--warn);color:var(--amber);font-size:13px;padding:1px 8px;border-radius:6px}
+.jump{font-size:13px;color:var(--green);font-weight:bold}
+#trialLink{margin-top:12px;font-size:13px}
 .extra-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr));gap:8px;margin-top:12px}
 .extra-grid div{background:var(--bg);padding:10px 12px;border-radius:8px;font-size:13px}
 .extra-grid b{display:block;margin-bottom:4px}
@@ -205,8 +323,10 @@ footer{text-align:center;margin:12px}
  section{break-inside:avoid;padding:10px;margin:0 0 10px;border-radius:5px}
  .metrics{grid-template-columns:repeat(4,1fr);gap:6px}.big,.metrics>div:last-child .big{font-size:16pt}
  button,.controls,section:last-of-type,.cursor,.focus,.interactive{display:none}
- .plot{height:77px}.chart,.foot,.scroll,.notice,.transfer{margin-top:6px}
- .transfer{font-size:9pt;padding-top:4px}
+ .plot{height:70px}.chart,.foot,.scroll,.notice,.transfer{margin-top:6px}
+ .transfer,.copy-summary{font-size:9pt;padding-top:4px}
+ #trials{break-before:page;break-inside:auto}.event{break-inside:avoid;padding:10px}
+ .jump{display:block;background:none;border:0;font-size:9pt;padding:0}
  .scroll{overflow:visible}table{font-size:8.5pt}thead{font-size:8pt}td,th{padding:3px 2px}
  .foot,footer,.muted,small{font-size:9pt;line-height:1.4}
 }
@@ -232,6 +352,7 @@ footer{text-align:center;margin:12px}
  $note
  <p class="foot">평균 FPS는 새 영상이 포함된 Qt 버퍼 교환 횟수를 유효 시간으로 나눈 값입니다. P95와 P99는 이런 교환 사이의 간격을 짧은 순으로 나열했을 때 95%, 99% 지점에 있는 근삿값입니다. 입력이 뜸한 시간도 포함됩니다. 패널의 물리적 주사율은 별도입니다.</p>
  $transfer_summary
+ $copy_summary
 </section>
 <section id="series" $hidden>
  <noscript><p>시간 그래프와 구간별 수치를 확인하려면 자바스크립트를 지원하는 브라우저에서 열어 주세요.</p></noscript>
@@ -246,7 +367,9 @@ footer{text-align:center;margin:12px}
  <div class="focus">
   <div class="row"><output id="sample" for="scrub" aria-live="polite"></output><small>— 표시는 측정값 없음</small></div>
   <p id="gap" class="notice" hidden>이 구간은 유효한 측정값이 없습니다. 그래프에서 사선으로 표시합니다.</p>
-  <div id="detail"><div id="groups"></div><p id="extras" class="muted"></p><p id="path" class="foot"></p><div id="extended" hidden></div></div>
+  <div id="detail"><div id="groups"></div><p id="extras" class="muted"></p><p id="path" class="foot"></p><div id="extended" hidden></div>
+   <button type="button" id="trialLink" hidden>이 구간의 시험 표본 보기</button>
+  </div>
  </div>
 </section>
 <section>
@@ -261,6 +384,7 @@ footer{text-align:center;margin:12px}
  <p class="foot">업로드 시간이 기록된 구간 중 UP이 20ms 미만인 시간은 $short, 30ms 이상인 시간은 $long입니다. FPS 외의 평균은 값이 있는 구간의 길이로 가중했습니다. 20~29 FPS는 전체 행에만 포함됩니다.</p>
  <p class="foot">정지 화면에서는 새 영상이 줄어 FPS도 낮아질 수 있습니다. 같은 장면을 연속 스크롤한 구간끼리 비교하세요. 한 구간의 수치만으로 끊김의 원인을 확정할 수 없습니다.</p>
 </section>
+$trial_section
 <section>
  <details><summary>계측 용어와 해석</summary>
   <p><b>IN · DEC · BUF</b>는 차례로 앱이 읽은 H.264 영상, 디코더가 반환한 영상, 그리기 스레드에 제공한 영상의 초당 수입니다. <b>IN!</b>은 디코더 대기열 여유가 부족해 입력을 잠시 멈춘 경우입니다. IN은 아이폰의 실제 송신률과 다를 수 있습니다.</p>
@@ -268,7 +392,8 @@ footer{text-align:center;margin:12px}
   <p><b>Q</b>는 알림이 GUI에 도착할 때까지, <b>WAIT</b>는 첫 갱신 요청부터 그리기 시작까지의 시간입니다. <b>UP</b>은 텍스처 준비와 업로드, <b>DRAW</b>는 나머지 그리기 작업, <b>SWP</b>는 그리기 종료부터 교환 신호까지입니다. 측정이 겹치거나 서로 다른 프레임을 사용하므로 이 시간을 더하면 안 됩니다.</p>
   <p><b>AGE</b>는 디코딩 후 복사 시작 또는 직접 업로드할 영상을 가져올 때까지, <b>CP</b>는 실제 출력에 사용한 복사본의 평균 복사 시간입니다. <b>Y · UV</b>는 밝기와 색상 텍스처의 업로드 시간입니다. 전송 상태 아래 숫자는 준비된 텍스처 쌍 수입니다.</p>
   <p><b>SKIP · REPL</b>은 복사 전 생략과 그리기 전 교체 횟수입니다. <b>BEAT</b>는 Qt 보조 타이머의 최대 간격, <b>CPU · WALL</b>은 같은 업로드 표본의 렌더 스레드 실행 시간과 실제 경과 시간입니다. GPU 사용률은 포함되지 않습니다.</p>
-  <p><b>0.1.13의 최대 간격</b>은 입력 또는 새 영상 교환 사이의 시간입니다. 간격이 끝나는 구간에 기록되며 구간 길이보다 길 수 있습니다. 두 그래프의 값은 같은 영상 한 장의 처리 지연을 뜻하지 않습니다. 출력 버퍼 여유는 설정 개수에서 최소 개수를 뺀 값입니다. 실제 빈 버퍼 수와 다를 수 있습니다.</p>
+  <p><b>0.1.13 이후의 최대 간격</b>은 입력 또는 새 영상 교환 사이의 시간입니다. 간격이 끝나는 구간에 기록되며 구간 길이보다 길 수 있습니다. 두 그래프의 값은 같은 영상 한 장의 처리 지연을 뜻하지 않습니다. 출력 버퍼 여유는 설정 개수에서 최소 개수를 뺀 값입니다. 실제 빈 버퍼 수와 다를 수 있습니다.</p>
+  <p><b>0.1.14의 CPU 복사</b>에는 완료 뒤 다른 영상으로 교체된 복사본도 포함합니다. 도중에 중단한 복사는 별도로 셉니다. 업로드와 겹친 복사는 완료 건수에 포함되며 겹친 시간과 CPU 사용률을 나타내지 않습니다. 장당 시간은 복사 장수와 소요 시간이 모두 기록된 구간에서 계산합니다.</p>
   <p>0은 실제 횟수가 없거나 시간이 반올림된 결과입니다. 유효 표본이 없으면 — 로 표시합니다. 긴 공백을 가로질러 값을 보간하지 않습니다.</p>
  </details>
 </section>
@@ -290,6 +415,9 @@ if (rows.length) {
   scrub.max=rows.length-1;
   scrub.disabled=rows.length===1;
   const extended=$extended;
+  const trials=$trials;
+  const events=[...document.querySelectorAll(".event")];
+  const buffers=$buffer_results,rounds=$rounds,stops=$stops;
   const paths=$reasons;
   const meanings=[
     "전송 상태 수집 대기", "패딩이 있는 영상을 직접 읽을 행 간격 기능이 없음",
@@ -367,6 +495,17 @@ if (rows.length) {
       ["직접 업로드와 평균 UP",unit(r.direct,"장")+" · "+ms(r.direct_ms),"그중 패딩 포함 "+unit(r.wide_direct,"장")],
       ["측정 및 전송 기능","스레드 CPU 계측 "+support(r.cpu_state),"GL 행 간격 지정 "+support(r.unpack_rows)]
     ];
+    if(trials){
+      const request=r.requested_buffers===0?"없음":unit(r.requested_buffers,"개");
+      const avg=r.all_copies>0 && r.all_copy_ms>=0?(r.all_copy_ms/r.all_copies).toFixed(1)+"ms":"—";
+      const pre=r.trial_before===1?"기록 시작 전 중단 · ":"";
+      info.push(
+        ["버퍼 설정 결과","기본 "+unit(r.default_buffers,"개")+" · 요청 "+request,buffers[r.buffer_result]||"—"],
+        ["완료한 CPU 복사",unit(r.all_copies,"장")+" · 합계 "+ms(r.all_copy_ms)+" · 장당 "+avg,
+         "업로드와 겹침 "+unit(r.overlap_copies,"장")+" · 도중 중단 "+unit(r.aborted,"장")],
+        ["전송 시험",rounds[r.trial_round]||"—",pre+(stops[r.trial_stop]||"—")]
+      );
+    }
     block.innerHTML=info.map(([title,a,b])=>"<div><b>"+title+"</b>"+a+"<br>"+b+"</div>").join("");
   }
   function select(i) {
@@ -384,6 +523,11 @@ if (rows.length) {
     });
     byId("gap").hidden=valid(r);
     byId("detail").hidden=!valid(r);
+    events.forEach((e,j)=>e.classList.toggle("selected",valid(r)&&i>=+e.dataset.at&&
+      (j+1===events.length||i<+events[j+1].dataset.at)));
+    const selected=document.querySelector(".event.selected");
+    byId("trialLink").hidden=!selected;
+    byId("trialLink").onclick=()=>selected?.scrollIntoView({block:"center"});
     if(!valid(r))return;
     const mode=r.direct>0?"DIR":paths[r.reason]||"—";
     byId("groups").innerHTML=groups.map(([title,unit,names,keys])=>{
@@ -402,6 +546,11 @@ if (rows.length) {
     byId("path").textContent=mode+" · "+(r.direct>0?"이 구간에 디코더 버퍼에서 직접 업로드한 프레임이 있습니다.":meanings[r.reason]||"전송 상태 미기록");
     if(extended)showExtended(r);
   }
+  for(const e of events) e.querySelector(".jump").onclick=()=>{
+    select(+e.dataset.at);
+    scrub.focus({preventScroll:true});
+    byId("sample").scrollIntoView({block:"center"});
+  };
   scrub.oninput=()=>select(+scrub.value);
   byId("prev").onclick=()=>select(+scrub.value-1);
   byId("next").onclick=()=>select(+scrub.value+1);

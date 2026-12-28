@@ -6,17 +6,20 @@
 #include "fps_test.h"
 #include "test_qr.h"
 
-enum { ROWS = 121, ORIGINAL = 32, CHUNK = 370, CP12 = 0x32315043u, CP13 = 0x33315043u };
+enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, CHUNK = 370,
+       CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
   union {
     struct { int row[ROWS][ORIGINAL]; u32 checksum; } old;
+    struct { int row[ROWS][FIELDS13]; u32 checksum; } previous;
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
-enum { CP12_BYTES = 32 + ROWS * ORIGINAL * 4 + 4 };
+enum { CP12_BYTES = 32 + ROWS * ORIGINAL * 4 + 4, CP13_BYTES = 32 + ROWS * FIELDS13 * 4 + 4 };
 typedef char size_check[sizeof(recording) == 32 + ROWS * FPS_FIELDS * 4 + 4 &&
+                        __builtin_offsetof(recording, data.previous.checksum) == CP13_BYTES - 4 &&
                         __builtin_offsetof(recording, data.old.checksum) == CP12_BYTES - 4 ? 1 : -1];
 
 static fps_view ui, result;
@@ -24,7 +27,8 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-static u8 wire[20 + ROWS * (6 + FPS_FIELDS * 4)];
+static u8 wire[20 + ROWS * (9 + FPS_FIELDS * 4)];
+typedef char page_limit[sizeof wire <= 99 * CHUNK ? 1 : -1];
 static u32 length, packet_id;
 
 static u32 crc32_data(const void *p, u32 n)
@@ -59,6 +63,13 @@ static int write_file(const wchar_t *name, const void *bytes, u32 n)
 static int duration_ok(int sec) { return sec == 30 || sec == 60 || sec == 120; }
 static const wchar_t *slot_name(u32 seq) { return seq & 1 ? L"fps-1.bin" : L"fps-0.bin"; }
 
+static const int *row_at(const recording *r, u32 i)
+{
+  if (r->magic == CP12) return r->data.old.row[i];
+  if (r->magic == CP13) return r->data.previous.row[i];
+  return r->data.current.row[i];
+}
+
 /* Never overwrite the latest successful save before the replacement is complete. */
 static void read_slot(u32 index)
 {
@@ -67,17 +78,19 @@ static void read_slot(u32 index)
   HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0);
   if (f == INVALID_HANDLE_VALUE) return;
   DWORD done = 0, bytes = GetFileSize(f, 0);
-  int old = bytes == CP12_BYTES;
-  int ok = (old || bytes == sizeof session) && ReadFile(f, &session, bytes, &done, 0);
+  u32 expected = bytes == CP12_BYTES ? CP12 : bytes == CP13_BYTES ? CP13 : bytes == sizeof session ? CP14 : 0;
+  int ok = expected && ReadFile(f, &session, bytes, &done, 0);
   CloseHandle(f);
-  if (!ok || done != bytes || session.magic != (old ? CP12 : CP13) || !session.n || session.n > ROWS ||
+  if (!ok || done != bytes || session.magic != expected || !session.n || session.n > ROWS ||
       !duration_ok(session.seconds) || session.hidden > 1 || (session.sequence & 1) != index ||
       session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
-      (old ? session.data.old.checksum : session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
+      (expected == CP12 ? session.data.old.checksum : expected == CP13 ? session.data.previous.checksum :
+       session.data.current.checksum) != crc32_data(&session, bytes - 4)) return;
+  int fields = expected == CP12 ? ORIGINAL : expected == CP13 ? FIELDS13 : FPS_FIELDS;
   for (u32 i = 0; i < session.n; ++i) {
-    const int *v = old ? session.data.old.row[i] : session.data.current.row[i];
+    const int *v = row_at(&session, i);
     if (v[0] < 1 || v[0] > 3600000 || v[31] > 1000 || (v[0] > 2500) != (v[6] == -1)) return;
-    for (int j = 1; j < (old ? ORIGINAL : FPS_FIELDS); ++j)
+    for (int j = 1; j < fields; ++j)
       if (v[j] < -1 || v[j] > 1000000) return;
   }
   saved = session;
@@ -93,7 +106,7 @@ static void put_changes(const int *v, int *last, int fields)
 {
   u32 mask = 0;
   for (int j = 0; j < fields; ++j) if (v[j] != last[j]) mask |= 1u << j;
-  if (fields == ORIGINAL) put32(mask); else put16(mask);
+  for (int i = 0; i < fields; i += 8) wire[length++] = (u8)(mask >> i);
   for (int j = 0; j < fields; ++j) if (mask & (1u << j)) {
     int d = v[j] - last[j];
     last[j] = v[j];
@@ -103,8 +116,8 @@ static void put_changes(const int *v, int *last, int fields)
   }
 }
 
-/* Keep the original format when exporting a valid CP12 slot. New recordings
- * append a group of 16 diagnostics to each original 32-field group. */
+/* Keep earlier slots in their original format. CP14 appends a 24-field
+ * group after the CP12 and CP13 groups, with its own little-endian mask. */
 static void describe(void)
 {
   memset(&result, 0, sizeof result);
@@ -127,7 +140,7 @@ static void describe(void)
   put32(saved.sequence);
   int last[FPS_FIELDS] = {0};
   for (u32 i = 0; i < saved.n; ++i) {
-    const int *v = saved.magic == CP12 ? saved.data.old.row[i] : saved.data.current.row[i];
+    const int *v = row_at(&saved, i);
     int span = v[0], fps = v[6];
     result.elapsed += span;
     if (fps < 0) ++result.gaps;
@@ -140,7 +153,8 @@ static void describe(void)
       if (fps >= 30) result.high_ms += span;
     }
     put_changes(v, last, ORIGINAL);
-    if (saved.magic == CP13) put_changes(v + ORIGINAL, last + ORIGINAL, FPS_FIELDS - ORIGINAL);
+    if (saved.magic != CP12) put_changes(v + ORIGINAL, last + ORIGINAL, FIELDS13 - ORIGINAL);
+    if (saved.magic == CP14) put_changes(v + FIELDS13, last + FIELDS13, FPS_FIELDS - FIELDS13);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -156,7 +170,8 @@ static int export_page(int page)
   if (page < 1 || page > result.pages) return 0;
   u32 first = (page - 1) * CHUNK, end = first + CHUNK;
   if (end > length) end = length;
-  const char *prefix = saved.magic == CP12 ? "CP12:%08x:%02d:%02d:" : "CP13:%08x:%02d:%02d:";
+  const char *prefix = saved.magic == CP12 ? "CP12:%08x:%02d:%02d:" :
+                       saved.magic == CP13 ? "CP13:%08x:%02d:%02d:" : "CP14:%08x:%02d:%02d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -255,7 +270,7 @@ int fps_begin(int start_pressed)
 {
   if (ui.state != FPS_ARMED || (ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = CP13;
+  session.magic = CP14;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;

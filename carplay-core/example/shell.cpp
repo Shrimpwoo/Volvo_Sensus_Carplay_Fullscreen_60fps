@@ -7,6 +7,7 @@
  * meta-object written out by hand below (what moc would generate for a class with a signal and ten slots). */
 #include "view.h"
 #include "fps_test.h"
+#include "ab_mouse.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
@@ -159,9 +160,11 @@ public:
 
   /* MouseArea still owns the gesture. When the GUI is delivering movement
    * ahead of a queued picture or timer, use that turn for the newest buffer.
-   * Never accept the event, read its coordinates, or post another signal. */
+   * In B only, compare unpressed moves with two fixed hover targets. */
   bool eventFilter(QObject *watched, QEvent *e) override
   {
+    if (eventType && !pressed && probeMode == PROBE_AB && probeActive() && !changing &&
+        watched == view->object() && eventType(e) == QEvent::MouseMove) abMouse.hover(e);
     if (eventType && pressed && !changing && allowed && shown && last.layoutState == 4 &&
         watched == view->object() && (fps_status()->state == FPS_ACTIVE || seen != video_buffered())) {
       QEvent::Type type = eventType(e);
@@ -381,13 +384,40 @@ public:
            fps_status()->duration == (probeMode == PROBE_VISIT ? FPS_VISIT_SECONDS : FPS_PROBE_SECONDS);
   }
 
+  AbMouse abMouse;
+  int abCache[15] = {};
+
+  static int sendLocal(void *ctx, int type, int x, int y)
+  {
+    ViewShell *self = static_cast<ViewShell *>(ctx);
+    int ox = self->windowBox[0] ? self->windowBox[0](self->view->window()) : 0;
+    int oy = self->windowBox[1] ? self->windowBox[1](self->view->window()) : 0;
+    return self->abMouse.deliver(self->view->object(), type, x, y, ox, oy);
+  }
+
+  void publishAB(const int *ab)
+  {
+    static const char *const names[] = {
+        "abQtStatus", "abQtSent", "abQtUp", "abQtDown", "abQtMove", "abQtRelease", "abQtForwarded",
+        "abCeStatus", "abCeSent", "abCeUp", "abCeDown", "abCeMove", "abCeRelease", "abCeForwarded", "abCeHover" };
+    static const int indices[] = {0,1,2,3,4,5,8,16,17,18,19,20,21,24,27};
+    for (int i = 0; i < 15; ++i) updateProperty(names[i], ab[indices[i]], abCache[i]);
+  }
+
   void probeBeat(unsigned now, int stop = 0)
   {
     if (!probeActive()) return;
     if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
-    carplay_probe_tick(now, stop);
     int p[24];
-    carplay_probe_snapshot(p, 0);
+    if (probeMode == PROBE_AB) {
+      carplay_ab_tick(now, stop, abMouse.ready() ? sendLocal : 0, this);
+      int ab[32];
+      carplay_probe_snapshot(p, ab);
+      publishAB(ab);
+    } else {
+      carplay_probe_tick(now, stop);
+      carplay_probe_snapshot(p, 0);
+    }
     updateProperty("probeReason", p[2], probeReason);
     updateProperty("probeState", p[1], probeState);
   }
@@ -396,7 +426,7 @@ public:
    * ten-second probes' recording and recovery semantics unchanged. */
   void finishStoppedVisit(unsigned now)
   {
-    if (probeMode != PROBE_VISIT || !probeActive() || probeState != 6) return;
+    if ((probeMode != PROBE_VISIT && probeMode != PROBE_AB) || !probeActive() || probeState != 6) return;
     unsigned dt = now - sampleTime;
     if (!dt) dt = 1;
     readSample(now, dt <= 2500 ? dt : 0, dt);
@@ -417,6 +447,7 @@ public:
         updateProperty("probeReason", 0, probeReason);
         updateProperty("probeState", 0, probeState);
       }
+      if (v->state == FPS_IDLE && v->probe_mode == PROBE_AB) publishAB(v->ab);
       set("resultProbeMode", v->probe_mode);
       set("resultProbeState", v->probe_state);
       set("resultProbeReason", v->probe_reason);
@@ -484,7 +515,7 @@ public:
   {
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
-    if (what != 3 && what != 9 && what != 11 && what != 12) LOG("[view] command %d, %d", what, v);
+    if (what != 3 && what != 9 && what != 11 && what != 12 && what != 13) LOG("[view] command %d, %d", what, v);
     if (what == 1 && v == 1) {
       carplay_resize();                                /* worker checks the disconnected state again */
       lastRestore = carplay_restore_status();
@@ -504,6 +535,10 @@ public:
         released = true;
         touchEnd = GetTickCount();
       }
+    }
+    else if (what == 13 && v > 0 && v <= 1024*1024 && probeMode == PROBE_AB && probeActive() &&
+             !pressed && !changing && allowed && shown && localPoint(v - 1, false)) {
+      carplay_ab_hover((v - 1) & 1023, (v - 1) >> 10);
     }
     else if (what == 12 && probeMode == PROBE_VISIT && probeActive() && pressed) {
       carplay_probe_direction(v);
@@ -531,7 +566,7 @@ public:
              carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       preflight();
     }
-    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN || v == PROBE_VISIT) && hasProbe && last.layoutState == 4 &&
+    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN || v == PROBE_VISIT || v == PROBE_AB) && hasProbe && last.layoutState == 4 &&
              !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       /* Separate reservation from the ordinary duration and Start commands.
        * The local hold-to-start is required once more on the connected map. */
@@ -542,6 +577,7 @@ public:
         probe_info d;
         carplay_probe_preflight(&id, &d);
         readDisplay(id, &d, 0, beforeDisplay);
+        if (v == PROBE_AB) abMouse.load();
         armReason = d.reason;
         profile = 0;
         hudMode = 0;
@@ -562,7 +598,7 @@ public:
       publishTest();
     }
     else if (((what == 6 && !probeMode) || (what == 9 && probeMode && !pressed && hasProbe)) &&
-             (v == 1 || (what == 9 && probeMode != 2 && v > 1 && localPoint(v - 2, true))) &&
+             (v == 1 || (what == 9 && probeMode != 2 && probeMode != PROBE_AB && v > 1 && localPoint(v - 2, true))) &&
              hasStart && counting && allowed && shown && !changing &&
              last.layoutState == 4 && carplay_link == LINK_PHONE && carplay_live == LIVE_YES &&
              carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() &&
@@ -572,6 +608,7 @@ public:
       pressed = released = false;
       if (probeMode) {
         probe_identity id = probeIdentity();
+        if (probeMode == PROBE_AB) fps_begin_ab();
         probeSyncId = false;
         carplay_probe_begin(probeMode, testStarted, &id, armReason);
         readDisplay(id, 0, 0, liveDisplay, probeMode == 2 ? 0 : livePath);
@@ -836,7 +873,7 @@ private:
       values[134] = (int)s.sync_gt16; values[135] = (int)s.sync_gt40;
       for (int i = 0; i < 16; ++i) values[136 + i] = (int)s.gap[i];
       if (probeActive()) {
-        carplay_probe_snapshot(values + 152, probeMode == PROBE_VISIT ? values + 248 : 0);
+        carplay_probe_snapshot(values + 152, (probeMode == PROBE_VISIT || probeMode == PROBE_AB) ? values + 248 : 0);
         if (probeMode == PROBE_VISIT) {
           values[262] = s.after_n;
           values[263] = s.sync_body;

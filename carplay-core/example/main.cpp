@@ -4,6 +4,7 @@
  * the HMI (shell.cpp) and gets the phone's picture from the core (core/carplay_core.h).
  * The start-up is SPAppstore's, which runs on a car. */
 #include "view.h"
+QGuiApplication *app_instance;
 #include "args.h"
 
 void operator delete(void *) noexcept {}                 /* nothing here is ever freed */
@@ -39,7 +40,7 @@ extern "C" int ihu_main(void)
 
   /* Qt objects live for the whole process: allocated generously, never freed */
   qInstallMessageHandler(on_qt_message);
-  new (ihu_alloc(1024)) QGuiApplication(args.argc, args.argv, 0x050100);
+  app_instance = new (ihu_alloc(1024)) QGuiApplication(args.argc, args.argv, 0x050100);
   QQuickView *view = new (ihu_alloc(1024)) QQuickView(0);
   LOG("[view] Qt is up");
   view->setResizeMode(QQuickView::SizeRootObjectToView);

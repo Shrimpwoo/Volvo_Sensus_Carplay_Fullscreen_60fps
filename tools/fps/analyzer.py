@@ -1,4 +1,4 @@
-"""Offline decoder for CarPlay Full 0.1.12 through 0.1.25 diagnostic QR pages."""
+"""Offline decoder for CarPlay Full 0.1.12 through 0.1.26 diagnostic QR pages."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ from fps_schema import VERSIONS
 from record import PREFIXES, Pages, export, parse_page, read_file, scan_image
 
 APP = "Sensus FPS Analyzer"
-VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP25"]
+VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP26"]
 FORMATS_TEXT = "·".join(reversed(VERSIONS))
 FROZEN = getattr(sys, "frozen", False)
 DEFAULT_DIR = (Path(sys.executable).parent if FROZEN else Path.cwd()) / "measurements"
@@ -93,7 +93,8 @@ def gui(target, hz=4):
         for i in range(count):
             progress.create_rectangle(i*width, 0, (i+1)*width-2, 7, outline="",
                                       fill="#63e4bf" if i+1 in pages.parts else "#314354")
-        details["text"] = ("24초 통합 진단을 읽었습니다. 단계별 입력과 Qt 동기화 구간을 확인하세요." if ready and pages.fmt == "CP25" else
+        details["text"] = ("10초 A/B 시험을 읽었습니다. Qt와 SendInput의 입력과 전달 결과를 비교하세요." if ready and pages.fmt == "CP26" else
+                           "24초 통합 진단을 읽었습니다. 단계별 입력과 Qt 동기화 구간을 확인하세요." if ready and pages.fmt == "CP25" else
                            "10초 진단을 읽었습니다. 보고서에서 좌표 변환과 창 조회, 터치 전달 결과를 확인하세요." if ready and pages.fmt == "CP24" else
                            "연결 전후의 화면 크기와 창 검사 결과를 보고서에서 비교하세요." if ready and pages.fmt == "CP23" else
                            "10초 터치 시험을 읽었습니다. 사전 검사와 입력 시도 내역을 확인하세요." if ready and pages.fmt == "CP22" else

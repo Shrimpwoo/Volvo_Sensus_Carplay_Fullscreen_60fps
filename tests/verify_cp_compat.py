@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.24
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.25
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -120,6 +120,17 @@ def compare_timings(html, valid, fmt):
         elif last["probe_mode"] == 3:
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
+        elif last["probe_mode"] == 5:
+            require(fmt == "CP26" and 'id="ab"' in html and "10초 A/B 시험" in html, "Missing A/B summary")
+            require("SendInput 미시도" not in html and "One visit" not in html and 'id="visit"' not in html,
+                    "Legacy probe status leaked into the A/B comparison")
+            for keys in (("sent", "up"), ("down_n", "move_n", "release_n", "cancel_n"),
+                         ("contacts", "forwarded"), ("zero_n", "nonzero_n"), ("hover_sent", "hover_seen")):
+                cells = "".join("<td>" + " / ".join(str(last[p + key]) for key in keys) + "</td>"
+                                for p in ("qt_", "ce_"))
+                require(cells in html, "Missing A/B comparison " + keys[0])
+            require(f'<td>{last["qt_accepted"]}건</td><td>{last["ce_accepted"]}건</td>' in html,
+                    "Missing A/B API return totals")
         elif last["probe_mode"] == 4:
             require(fmt == "CP25" and 'id="visit"' in html and "24초 통합 진단 · One visit" in html,
                     "Missing One visit summary")
@@ -147,7 +158,7 @@ def compare_timings(html, valid, fmt):
         if fmt == "CP21" and last["probe_reason"] == 2 and last["probe_mode"] == 2:
             require("SendInput 미시도" in html and "해상도와 창 소유권을 검사하지 않았습니다" in html,
                     "Legacy preflight must not imply rejection or a geometry mismatch")
-        if fmt in ("CP24", "CP25"):
+        if fmt in ("CP24", "CP25", "CP26"):
             require('id="coordinates"' in html and 'id="verdict"' in html and
                     '아이폰 수신 여부는 미확인' in html, "CP24 coordinate diagnosis")
             if last["probe_mode"] == 2:
@@ -160,7 +171,7 @@ def compare_timings(html, valid, fmt):
                 if last["coord_flags"] & 256:
                     require(f'왕복 변환 {last["coord_round_trips"]}/{mapped}점 일치' in html, "Round trips")
                 require(("첫 지도 누름" in html) == (last["probe_mode"] in (1, 4)), "Manual point only")
-        if fmt in ("CP23", "CP24", "CP25"):
+        if fmt in ("CP23", "CP24", "CP25", "CP26"):
             require('id="display"' in html and "연결 전후 화면과 창 비교" in html, "Display comparison")
             if last["live_target_flags"] & 16:
                 require(f'{last["live_path_matches"]}/21점 일치' in html, "Path match count")
@@ -218,10 +229,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.24 analyzer covers all prior formats. Check CP25 against
+        # The 0.1.25 analyzer covers all prior formats. Check CP26 against
         # the original ARM slot and an independent encoder instead.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP25":
+        if pages.fmt != "CP26":
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -231,7 +242,7 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP25":
+        if pages.fmt != "CP26":
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
         if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
@@ -278,7 +289,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25, 26)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

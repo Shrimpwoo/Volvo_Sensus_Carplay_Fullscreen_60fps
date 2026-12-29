@@ -3,10 +3,10 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        COORD_FIELDS, CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, CP23_FIELDS, CP24_FIELDS,
+from fps_schema import (AB_METHODS, AB_STATUS, BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES,
+                        COORD_FIELDS, DIRECT_ONLY, FORMATS,
                         DISPLAY_SOURCES, VISIT_COUNTS, VISIT_DIRS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts,
-                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, MAPPED_FIELDS, RAW_FIELDS,
+                        EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, MAPPED_FIELDS, RAW_FIELDS,
                         PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
@@ -298,6 +298,9 @@ def _probe_dependencies(rows):
              f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>')
     if r["probe_mode"] == 3:
         gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
+    elif r["probe_mode"] == 5:
+        gates = ('<p>화면 크기의 통과 여부는 기존 Auto single drag의 기준입니다. A/B 시험은 앱 창과 '
+                 '소유 스레드, 앱 내부 크기를 따로 확인합니다. B의 누름 전 위치 확인 결과는 위 표에 있습니다.</p>')
     return (
         '<div class="transfer"><h3>자동 입력 사전 검사</h3>'
         f'<p>화면 크기 {geometry} · 창 확인 경로 {PROBE_ROUTES[r["probe_route"]]}{conflict}</p>'
@@ -359,7 +362,9 @@ def _display_summary(rows):
     metrics = [(r[s + "_metrics_w"], r[s + "_metrics_h"]) for r, s in readings]
     if before[0] != live[0][0]:
         reasons.append(f'연결 전후 GetSystemMetrics 변화 · {before[0]} → {live[0][0]}.')
-    if (1, 1) in metrics:
+    if rows[-1]["probe_mode"] == 5:
+        reasons.append("화면 크기와 경로 조회는 참고 정보입니다. 각 방식의 실제 전송 여부는 위 A/B 표에서 확인하세요.")
+    elif (1, 1) in metrics:
         reasons.append("GetSystemMetrics가 1 × 1을 보고한 시점에는 자동 드래그의 768 × 1024 조건을 충족하지 않습니다.")
     elif any(size != (768, 1024) for size in metrics):
         reasons.append("GetSystemMetrics로 768 × 1024를 확인하지 못한 시점이 있습니다.")
@@ -518,16 +523,23 @@ def _coordinate_summary(rows):
     elif r["raw_own"] == r["mapped_own"] == 21:
         interpretation = "두 경로 모두 21곳에서 앱 창을 확인했습니다."
     else:
-        interpretation = "앱 창이 아닌 지점의 창 종류와 실제 누른 지점의 결과를 비교하세요."
+        interpretation = ("앱 창과 일치하지 않은 지점의 창 종류를 확인하세요." if r["probe_mode"] == 5 else
+                          "앱 창이 아닌 지점의 창 종류와 실제 누른 지점의 결과를 비교하세요.")
     if r["mapped_child"] or r["raw_child"]:
         interpretation += " 자식 창은 앱 창 자체와 구분해 집계합니다."
     bins = []
     for label, a, b in zip(_HITS[1:], RAW_FIELDS, MAPPED_FIELDS):
         bins.append(f'<tr><th scope="row">{label}</th><td>{r[a] if raw else _DASH}</td>'
                     f'<td>{r[b] if mapped else _DASH}</td></tr>')
-    points = _coordinate_point(r, "start", "시작 버튼")
-    if r["probe_mode"] in (1, 4):
-        points += _coordinate_point(r, "manual", "첫 지도 누름")
+    point_table = ""
+    if r["probe_mode"] != 5:
+        points = _coordinate_point(r, "start", "시작 버튼")
+        if r["probe_mode"] in (1, 4):
+            points += _coordinate_point(r, "manual", "첫 지도 누름")
+        point_table = (
+            '<div class="scroll"><table aria-label="실제 누름 지점의 창과 좌표 왕복 확인">'
+            '<thead><tr><th>관측 지점</th><th>원래 좌표</th><th>화면 변환</th><th>변환 후</th><th>왕복</th></tr></thead>'
+            f'<tbody>{points}</tbody></table></div>')
     history = ""
     readings = []
     for sample in rows:
@@ -553,9 +565,7 @@ def _coordinate_summary(rows):
         f'{history}<p class="foot">원래 좌표는 경로의 각 지점을 그대로 사용합니다. 변환 후에는 앱 내부 좌표를 화면 좌표로 바꿔 조회합니다. '
         '왕복 일치는 변환 후 조회한 점 중 역변환으로 원래 좌표를 얻은 수입니다. '
         '변환 결과나 자식 창 일치는 자동 입력 허용 조건에 쓰지 않습니다.</p>'
-        '<div class="scroll"><table aria-label="실제 누름 지점의 창과 좌표 왕복 확인">'
-        '<thead><tr><th>관측 지점</th><th>원래 좌표</th><th>화면 변환</th><th>변환 후</th><th>왕복</th></tr></thead>'
-        f'<tbody>{points}</tbody></table></div>'
+        f'{point_table}'
         '<p class="foot">창 없음(NULL)은 조회했지만 창이 반환되지 않은 경우입니다. 조회 안 됨은 결과가 없음을 뜻합니다. '
         '실제 누른 위치의 좌표와 창 핸들은 저장하지 않습니다.</p>'
         f'<p class="foot">{apis}</p></div>')
@@ -670,10 +680,55 @@ def _visit_gaps(data):
         '<p class="foot interactive">표본별 최장 공백의 종료 시각을 누르면 해당 표본의 세부 기록을 볼 수 있습니다.</p></section>')
 
 
-def _probe_summary(rows, incomplete, cp23=False, visit=False):
+def _ab_summary(r):
+    """Compare the two final snapshots without inferring delivery to the phone."""
+    labels = ("상태", "시작 / 종료", "누르기 전 이동 시도 / 확인", "누름·이동 시도 / 해제 수락", "API 수락",
+              "Qt 누름 / 이동 / 해제 / 취소", "DiPO 접촉 / 전달 호출", "DiPO 반환 0 / 그 외", "관측 결과")
+
+    def method(p):
+        status, sent, up = (r[p + k] for k in ("status", "sent", "up"))
+        down, move, release, cancel = (r[p + k] for k in ("down_n", "move_n", "release_n", "cancel_n"))
+        if not sent:
+            evidence = "누름 시도 없음"
+        elif not down:
+            evidence = "Qt 누름 미관측"
+        elif cancel or not release:
+            evidence = "취소 또는 해제 확인 필요"
+        elif not move:
+            evidence = "Qt 이동 미관측"
+        elif not r[p + "forwarded"]:
+            evidence = "Qt 이동 관측 · DiPO 호출 없음"
+        else:
+            evidence = "Qt 이동과 DiPO 호출 관측"
+        times = " / ".join(_seconds(r[p + k]) if r[p + k] else _DASH for k in ("start_ms", "end_ms"))
+        return (f"{status} · {AB_STATUS[status]}", times, f'{r[p + "hover_sent"]} / {r[p + "hover_seen"]}',
+                f"{sent} / {up}", f'{r[p + "accepted"]}건', f"{down} / {move} / {release} / {cancel}",
+                f'{r[p + "contacts"]} / {r[p + "forwarded"]}', f'{r[p + "zero_n"]} / {r[p + "nonzero_n"]}', evidence)
+
+    body = "".join(f'<tr><th scope="row">{label}</th><td>{qt}</td><td>{ce}</td></tr>'
+                   for label, qt, ce in zip(labels, *(method(p) for p in AB_METHODS)))
+    return (
+        '<div id="ab" class="transfer"><div class="scroll"><table aria-label="Qt와 SendInput 방식별 입력 관측">'
+        '<thead><tr><th>확인 항목</th><th>A · Qt · 2초 왼쪽</th><th>B · SendInput · 6초 오른쪽</th></tr></thead>'
+        f'<tbody>{body}</tbody></table></div>'
+        '<p class="foot">열 제목의 시각과 방향은 예정된 동작입니다. Qt 이벤트는 발생 시각, DiPO는 접촉 시작 시각이 '
+        '6초 전이면 A, 이후면 B에 집계합니다. 다른 접촉이나 늦게 도착한 이벤트가 섞일 수 있습니다.</p>'
+        '<p class="foot">누름과 이동은 거절된 시도도 포함합니다. 해제 수락은 1이면 확인, 0이면 미확인입니다. '
+        'API 수락은 누르기 전 이동과 해제까지 포함해 Qt 이벤트 전달 함수가 true를 반환한 횟수 또는 Windows CE가 입력을 '
+        '수락한 횟수입니다. B는 누르기 전 이동 두 건을 모두 확인해야 누름을 시도합니다.</p>'
+        '<p id="verdict" class="notice">실제 지도 이동을 화면에서 확인하세요. 전송 종료, Qt 이벤트와 DiPO 호출이 '
+        '모두 기록돼도 아이폰 수신 여부는 미확인입니다. 두 방향에서 관찰한 반응을 각각 대조하세요.</p></div>')
+
+
+def _probe_summary(rows, incomplete, fmt):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
+    ab, visit = fmt == "CP26", fmt == "CP25"
+    cp23 = "live_mask" in FORMATS[fmt]
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
+        if ab:
+            return ('<section id="probe"><h2>10초 A/B 시험 · Qt와 SendInput</h2>'
+                    '<p class="notice">유효한 표본이 없어 두 방식의 입력 기록을 비교할 수 없습니다.</p></section>')
         if visit:
             return ('<section id="probe"><h2>24초 통합 진단 · One visit</h2>'
                     '<p class="notice">유효한 표본이 없어 단계별 입력과 화면 반응을 판단할 수 없습니다.</p></section>')
@@ -690,13 +745,15 @@ def _probe_summary(rows, incomplete, cp23=False, visit=False):
     heading = "10초 화면 진단 · Screen check" if screen else "10초 터치 시험 · " + mode
     if visit:
         heading = "24초 통합 진단 · One visit"
+    if ab:
+        heading = "10초 A/B 시험 · Qt와 SendInput"
     title = f'<section id="probe"><h2>{heading}</h2>'
-    sent = _probe_input(r)
+    sent = "" if ab else _probe_input(r)
     if auto:
         release = "수락" if r["probe_up"] else "미확인" if r["probe_sent"] else "해당 없음"
         sent += f' · 입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
     start, end = r["probe_start_ms"], r["probe_end_ms"]
-    timing = "" if screen else f' · 드래그 시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
+    timing = "" if screen or ab else f' · 드래그 시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
     if visit:
         timing = f' · 첫 누름 {_seconds(start) if start else _DASH} · 마지막 해제 또는 취소 {_seconds(end) if end else _DASH}'
     confirmed = [label for bit, label in enumerate(PROBE_CAPS) if caps & (1 << bit)]
@@ -711,6 +768,8 @@ def _probe_summary(rows, incomplete, cp23=False, visit=False):
         warnings.append("기록이 일부만 남았거나 최종 상태가 확인되지 않았습니다.")
     if state >= 5 or reason:
         explanation = PROBE_REASONS[reason]
+        if ab and reason == 10:
+            explanation = "입력 해제 실패"
         if r.get("probe_checks", 0) & 256 and reason == 15:
             explanation = "CE와 Qt 스레드 식별 결과 충돌"
         warnings.append(f'사유 {reason} · {explanation}.')
@@ -732,11 +791,15 @@ def _probe_summary(rows, incomplete, cp23=False, visit=False):
     if not screen and not cp24:
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
+    if ab:
+        diagnosis = _ab_summary(r)
+        totals = '<h3>시험 전체 관측값</h3>'
+    else:
+        diagnosis = (_visit_summary(rows) if visit else "") + (_coordinate_verdict(rows) if cp24 else "")
+        totals = f'<p><b>운영체제</b> · {sent}</p>'
     return (
         f'{title}<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])}{timing}</p>'
-        f'{_visit_summary(rows) if visit else ""}'
-        f'{_coordinate_verdict(rows) if cp24 else ""}'
-        f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
+        f'{diagnosis}<div class="transfer">{totals}'
         f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
         f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
         f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
@@ -963,21 +1026,14 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp25 = meta.get("version") == VERSIONS["CP25"]
-    cp24 = cp25 or meta.get("version") == VERSIONS["CP24"]
-    cp23 = cp24 or meta.get("version") == VERSIONS["CP23"]
-    cp22 = cp23 or meta.get("version") == VERSIONS["CP22"]
-    cp21 = cp22 or meta.get("version") == VERSIONS["CP21"]
-    cp20 = cp21 or meta.get("version") == VERSIONS["CP20"]
-    cp19 = cp20 or meta.get("version") == VERSIONS["CP19"]
-    cp18 = cp19 or meta.get("version") == VERSIONS["CP18"]
-    direct_mode = cp18 or meta.get("version") == VERSIONS["CP17"]
-    egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
-    trials = egl or meta.get("version") == VERSIONS["CP14"]
-    extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp25 else CP24_FIELDS if cp24 else CP23_FIELDS if cp23 else CP22_FIELDS if cp22 else
-                          CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
-                          CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
+    fmt = next((code for code, version in VERSIONS.items() if version == meta.get("version")), None)
+    schema = FORMATS.get(fmt, ())
+    cp25, cp21 = fmt == "CP25", "probe_mode" in schema
+    cp20, cp19, cp18 = "profile" in schema, "update_n" in schema, "egl_cached" in schema
+    direct_mode = cp18 or fmt == "CP17"
+    egl, trials, extended = "egl_shared" in schema, "trial_stop" in schema, "pitch" in schema
+    # Older charts already include the CP17 columns, padded with -1.
+    fields = ["end_ms", *(schema if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
     valid = [r for r in data if r["fps"] >= 0 and 0 < r["span_ms"] <= 2500]
     low = [r for r in valid if r["fps"] < 20]
@@ -1009,16 +1065,13 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP25 · 0.1.25" if cp25 else "CP24 · 0.1.24" if cp24 else "CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
-                "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
-                "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
-                "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
+        version=f"{fmt} · {VERSIONS[fmt]}" if egl else
                 "CP14 · 0.1.14 / 0.1.15" if trials else escape(str(meta.get("version", _DASH))),
         session=escape(str(meta.get("id", _DASH))),
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
         note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
-        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0, cp23, cp25) if cp21 else "",
+        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0, fmt) if cp21 else "",
         average=_mean(valid, "fps"), duration=_seconds(ms), count=len(valid),
         low_share=_percent(_duration(low), ms), low_time=_seconds(_duration(low)),
         high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),

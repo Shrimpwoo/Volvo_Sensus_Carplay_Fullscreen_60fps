@@ -1018,6 +1018,131 @@ check("the first page reminds drivers to preserve the border", "border" in part(
 check_qr("qrNext", 2); check_qr("qrNext", 3)
 check("review before leaving", "Last page" in part("qrGuide").property("text"))
 look("One visit - QR")
+
+# CP26. Automatic A/B is an explicit choice. The separate Auto trial
+# remains unavailable on the unit's 1 × 1 metrics.
+tap("testBack"); tap("probeEntry")
+did("A/B setup starts with the existing read-only check", (10, 1))
+preflight(3, flags=30, route=2, size=(1, 1))
+check("A/B appears first but never defaults to automatic motion",
+      part("probeAB").x() < part("probeVisit").x() and panel.property("probeChoice") == 4)
+tap("probeParked"); tap("probeAB"); tap("probeArm")
+did("switching to A/B cannot reuse another selection's consent")
+check("A/B calls out two separate steps, hands off, and the hover condition",
+      not probe_arm.isEnabled() and panel.property("probeChoice") == 5 and not part("probeInfo").isVisible()
+      and "automatic" in probe_text("Result") and "hover" in probe_text("Outcome")
+      and "2 s" in probe_text("PlanA") and "240 px left" in probe_text("PlanA")
+      and "6 s" in probe_text("PlanB") and "SendInput" in probe_text("PlanB") and "right" in probe_text("PlanB")
+      and "Hands off" in probe_text("Guide") and "STOP" in probe_text("Guide"))
+tap("probeParked"); look("AB - setup")
+check("parked A/B remains an option with 1 by 1 metrics", probe_arm.isEnabled() and probe_arm.property("label") == "Arm A/B test")
+tap("probeAuto"); tap("probeParked"); tap("probeArm")
+check("the original Auto check stays blocked", not probe_arm.isEnabled() and "Auto blocked" in probe_text("Result"))
+tap("probeAB"); tap("probeParked"); tap("testBack"); tap("probeEntry")
+check("back clears A/B and consent", panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
+preflight(3, flags=30, route=2, size=(1, 1))
+tap("probeAB"); tap("probeParked"); tap("probeArm")
+did("A/B arms only after fresh confirmation", (10, 1), (8, 5))
+tell(testDuration=10, probeMode=5, testElapsed=0, probeState=0, probeReason=0, testState=1)
+check("A/B armed state explains the hold and allows cancellation",
+      "A/B test" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
+tap("testBack")
+check("the disconnected screen names the armed test", "A/B test armed" in says())
+tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
+wait(550); look("AB - hold")
+check("the live map requires a deliberate local start",
+      action.isVisible() and "Parked" in probe_text("Phase") and not any(i.isVisible() for i in (badge, start, timer)))
+tap("probeAction"); hold_down(); wait(1300)
+did("neither connecting nor holding sends input")
+hold_up(); did("A/B starts on release without a point report", (9, 1))
+tell(testState=2, probeState=1)
+ab_timer = part("probeABTimer")
+ab_badge = part("probeBadge")
+
+
+def check_ab_cue(title, seconds):
+    check(title + " fits with hands off and STOP",
+          title in probe_text("Phase") and ab_timer.isVisible() and probe_text("ABTimer") == "Hands off · %d s left" % seconds
+          and part("probeActionLabel").property("text") == "STOP" and all(
+              ab_badge.boundingRect().contains(item.mapRectToItem(ab_badge, item.boundingRect())) for item in (phase, ab_timer)),
+          (probe_text("Phase"), probe_text("ABTimer")))
+
+
+check_ab_cue("A · Qt left in 2 s", 10)
+tell(testElapsed=2, probeState=2, abQtStatus=2)
+check_ab_cue("A · Qt left", 8)
+QTest.mouseMove(view, QPoint(504, 484))
+did("no hover report during the Qt drag")
+tell(testElapsed=3, probeState=3, abQtStatus=3)
+check_ab_cue("A · Qt left · Watch map", 7)
+look("AB - Qt")
+tell(testElapsed=4)
+check_ab_cue("B · CE right in 2 s", 6)
+QTest.mouseMove(view, hold_point)
+tell(testElapsed=6, abCeStatus=1)
+check_ab_cue("B · CE · Checking hover", 4)
+look("AB - hover")
+QTest.mouseMove(view, QPoint(264, 484))
+did("only aiming reports the hover in full window pixels", (13, 1 + 264 + 1024 * 484))
+tell(abCeStatus=2, probeState=2)
+check_ab_cue("B · CE right", 4)
+QTest.mouseMove(view, QPoint(300, 484))
+tap("touch"); did("map input after aiming uses only down and up", (3, 1), (3, 0))
+tell(testElapsed=9, abCeStatus=3, probeState=3)
+check_ab_cue("B · CE right · Watch map", 1)
+look("AB - CE")
+hold_down(); did("STOP immediately interrupts A/B", (9, 0))
+hold_up(); did("STOP cannot start another trial")
+tell(probeState=6, probeReason=6)
+check("aborted A/B hides the live cue", "Stopped (6)" in probe_text("Phase") and not ab_timer.isVisible())
+tell(abCeStatus=1)
+QTest.mouseMove(view, QPoint(264, 484))
+did("an aborted test cannot report any more hover points")
+tell(abCeStatus=3)
+tell(probeMode=0, testState=3)
+check("saving A/B waits for disk status", notice.isVisible() and "Saving" in notice.property("text"))
+tell(testState=0)
+check("an earlier One visit result cannot report A/B saved", "Check results" in notice.property("text"))
+tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=9300, resultSamples=9,
+     abQtSent=21, abQtUp=1, abQtDown=1, abQtMove=20, abQtRelease=1, abQtForwarded=22,
+     abCeSent=21, abCeUp=1, abCeDown=1, abCeMove=18, abCeRelease=1, abCeForwarded=20, abCeHover=2)
+check("a partial A/B result has the unplug cue", "Partial saved" in notice.property("text"))
+tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1, resultProbeAttempts=-1)
+tap("fpsTest"); look("AB - stopped")
+check("stopped A/B preserves counts and the reason",
+      "A/B test" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail")
+      and "A · Qt" in probe_text("Outcome") and "B · CE" in probe_text("Outcome") and qr.isEnabled())
+tell(resultProbeState=4, resultProbeReason=0, resultPartial=0, resultSamples=10, resultMs=10000)
+tap("probeInfo"); look("AB - comparison")
+check("the A/B table is independent of prior input and display readings",
+      part("probeABDetails").isVisible() and not any(part("probe" + key).isVisible()
+      for key in ("Checks", "Display", "Switch", "Path", "Counts", "Info")))
+check("Qt and CE evidence stays separate", [probe_text("ABQt%d" % i) for i in range(8)]
+      == ["Events sent", "—", "21 / 21", "Yes", "1", "20", "1", "22"] and
+      [probe_text("ABCe%d" % i) for i in range(8)] == ["Events sent", "2", "21 / 21", "Yes", "1", "18", "1", "20"])
+tell(abCeStatus=6, abCeSent=0, abCeUp=0, abCeDown=0, abCeMove=0, abCeRelease=0, abCeForwarded=0)
+look("AB - no hover match")
+check("unconfirmed hover leaves the drag unmeasured",
+      probe_text("ABCe0") == "No hover match" and probe_text("ABCe1") == "2"
+      and all(probe_text("ABCe%d" % i) == "—" for i in range(2, 8)))
+tell(abCeStatus=8, abCeHover=0, abCeDown=1)
+check("an unexpected press remains visible before a skipped drag",
+      probe_text("ABCe0") == "Interrupted" and probe_text("ABCe4") == "1"
+      and all(probe_text("ABCe%d" % i) == "—" for i in (1, 2, 3, 5, 6, 7)))
+tell(abQtStatus=10, abQtSent=1, abQtDown=0, abQtMove=0, abQtRelease=0, abQtForwarded=0, abCeStatus=9,
+     abCeSent=9, abCeHover=2, resultProbeState=6, resultProbeReason=10)
+check("missing local press and failed release are distinct",
+      probe_text("ABQt0") == "No Qt press" and probe_text("ABQt4") == "0"
+      and probe_text("ABCe0") == "Release failed" and probe_text("ABCe3") == "No")
+tap("testBack"); look("AB - result")
+check("release failure makes no assumption about retries", probe_text("ResultDetail").startswith("Release failed"))
+tell(resultProbeState=4, resultProbeReason=0, abCeStatus=6, abCeSent=0, abCeDown=0)
+check("results leave map motion to observation and preserve the QR",
+      "visually" in probe_text("ResultDetail") and "all QR" in part("testWarning").property("text"))
+did("reviewing A/B never sends more input")
+check_qr("testQr", 1)
+tap("testBack"); tell(resultProbeMode=0)
+check("an ordinary result cannot reuse the A/B summary", not part("probeResult").isVisible() and part("resultTimes").isVisible())
 view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

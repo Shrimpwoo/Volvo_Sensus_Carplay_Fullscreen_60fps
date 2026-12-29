@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.25",
-      "versionCode": 27,
-      "summary": "IHU 3.2. One visit combines 5 manual swipes in 24 s and one CP25 QR set. Parked only. Close Lysview. Rollback in Versions.",
+      "version": "0.1.26",
+      "versionCode": 28,
+      "summary": "IHU 3.2. Parked A/B test, Qt left then CE SendInput right after two hover checks. 10 s, one CP26 result. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.25.zip",
-      "size": 143939,
-      "sha256": "91dfb0aea740e6db58ef4fa35e30f4bf94e49d02df959c914efd2da354fc4526",
+      "url": "packages/0x000000DB-0.1.26.zip",
+      "size": 149098,
+      "sha256": "596dc19c7c94f177fd543eb5d58414556b1c8503a165713ece723c16a1e3cc76",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.25",
+          "versionCode": 27,
+          "url": "packages/0x000000DB-0.1.25.zip",
+          "size": 143939,
+          "sha256": "91dfb0aea740e6db58ef4fa35e30f4bf94e49d02df959c914efd2da354fc4526",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.24",
           "versionCode": 26,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.14.zip",
           "size": 96220,
           "sha256": "e75e9a88af0e1795ca1d00da7a88fb5ca47666cc140241724b358d07fa6c627a",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.13",
-          "versionCode": 15,
-          "url": "packages/0x000000DB-0.1.13.zip",
-          "size": 93375,
-          "sha256": "0168749eacb19ec7b15bd4af367520b1cc0c75ea44721a667df4fc1bc776eeb0",
           "ihu": [
             "3.2"
           ]

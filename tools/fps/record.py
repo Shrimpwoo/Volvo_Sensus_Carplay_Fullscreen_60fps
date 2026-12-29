@@ -8,7 +8,8 @@ import re
 import struct
 import zlib
 
-from fps_schema import (BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS, COORD_FIELDS, CP17_FLAGS, DISPLAY_SOURCES,
+from fps_schema import (AB_FIELDS, AB_METHODS, AB_STATUS, BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS,
+                        COORD_FIELDS, CP17_FLAGS, DISPLAY_SOURCES,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
                         MANUAL_FIELDS, MAPPED_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
                         PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
@@ -217,10 +218,40 @@ def validate_visit_transition(prev, row):
     require(all(prev[k] <= row[k] for k in ROUTE_COUNTS))
 
 
+def validate_ab(row):
+    """CP26 counts dispatch, local Qt events and DiPO observations separately."""
+    require(not any(row[k] for k in START_FIELDS + MANUAL_FIELDS + ["probe_start_ms", "probe_end_ms"]))
+    require(all(row[k] >= 0 for k in AB_FIELDS))
+    for p in AB_METHODS:
+        sent, up = row[p + "sent"], row[p + "up"]
+        hover, seen = row[p + "hover_sent"], row[p + "hover_seen"]
+        start, end = row[p + "start_ms"], row[p + "end_ms"]
+        status = row[p + "status"]
+        require(status < len(AB_STATUS) and (p == "qt_" or status != 10))
+        require(sent <= 21 and up <= 1 and seen <= hover <= (0 if p == "qt_" else 2))
+        require(p == "qt_" or not sent or seen == 2)
+        require(not up or sent)
+        require(status != 3 or (sent == 21 and up == 1))
+        require(row[p + "accepted"] <= sent + up + hover)
+        require(row[p + "zero_n"] + row[p + "nonzero_n"] == row[p + "forwarded"])
+        require(not end or start <= end)
+
+
+def validate_ab_transition(prev, row):
+    # A failed release can supersede the reason the drag stopped.
+    for p in AB_METHODS:
+        old, new = prev[p + "status"], row[p + "status"]
+        require(new >= old if old < 3 else new in (old, 9))
+    require(all(prev[k] <= row[k] for k in AB_FIELDS if not k.endswith("_status")))
+
+
 def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
-    if fmt == "CP25":
+    if fmt == "CP26":
+        require(row["probe_mode"] == 5)
+        validate_ab(row)
+    elif fmt == "CP25":
         require(row["probe_mode"] == 4 and row["probe_state"] in (2, 3, 4, 6))
         validate_visit(row)
     else:
@@ -243,10 +274,10 @@ def validate_probe(row, fmt):
         require(not ups or sent > up)
         # Only UP can be retried. A failed DOWN or MOVE ends the drag.
         require(0 <= rejected - (ups - up) <= 1)
-    if fmt in ("CP23", "CP24", "CP25"):
+    if "live_mask" in row:
         validate_display(row, BEFORE_FIELDS)
         validate_display(row, LIVE_FIELDS)
-    if fmt in ("CP24", "CP25"):
+    if "coord_flags" in row:
         validate_coordinates(row)
 
 
@@ -365,14 +396,16 @@ class Pages:
                         require(row["probe_mode"] == last_probe["probe_mode"], "기록 중 터치 시험 방식이 바뀌었습니다.")
                         require(all(row[k] >= last_probe[k] for k in PROBE_COUNTERS if k in row),
                                 "터치 시험의 누적 횟수가 감소했습니다.")
-                        if self.fmt in ("CP23", "CP24", "CP25"):
+                        if "live_mask" in row:
                             require(all(row[k] == last_probe[k] for k in BEFORE_FIELDS),
                                     "연결 전에 기록한 화면 정보가 바뀌었습니다.")
                             require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
                         if self.fmt == "CP25":
                             validate_visit_transition(last_probe, row)
-                        if self.fmt in ("CP24", "CP25"):
-                            fixed = COORD_FIELDS[:21] if row["probe_mode"] == 1 else START_FIELDS
+                        elif self.fmt == "CP26":
+                            validate_ab_transition(last_probe, row)
+                        if "coord_flags" in row:
+                            fixed = COORD_FIELDS[:21] if row["probe_mode"] in (1, 5) else START_FIELDS
                             require(all(row[k] == last_probe[k] for k in fixed),
                                     "시험 시작 시점의 좌표 진단 결과가 바뀌었습니다.")
                             if last_probe["manual_flags"]:
@@ -452,7 +485,7 @@ def read_file(name, hz=4):
     if path.suffix.lower() in VIDEO_EXTENSIONS:
         return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP25 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP25 and CP26 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

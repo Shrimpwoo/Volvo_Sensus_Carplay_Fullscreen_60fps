@@ -58,6 +58,7 @@ load_cases("egl")
 load_cases("decoder")
 load_cases("route")
 load_cases("visit")
+load_cases("ab")
 load_cases("probe")
 NEW_CONNECT_STORIES = ("connect_three_four", "connect_initial_four", "connect_timeout", "connect_cancel",
                        "connect_replug", "connect_overlay", "connect_idle", "recordmixed14")
@@ -100,9 +101,9 @@ with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
     qml = page.read()
     INT_PROPS = set(re.findall(r"^\s*property\s+int\s+(\w+)\b", qml, re.M))
     FPS_PROPS = {name for name in INT_PROPS if name.endswith("Fps")}
-    TIMING_DEFAULTS = {name: int(default) for name, default in
+    QML_DEFAULTS = {name: int(default) for name, default in
                        re.findall(r"^\s*property\s+int\s+(\w+):\s*(-?\d+)\b", qml, re.M)
-                       if name in TIMING_KEYS}
+                       if name in TIMING_KEYS or name.startswith(("abQt", "abCe"))}
 HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
@@ -241,14 +242,21 @@ def pause(why, until_, on=None, then=None):
 def call(fn, *args):
     """a function of the program on the first thread, which waits in exec()"""
     global in_call, current
+    # A synchronous Qt sendEvent can call the filter and QML command slot
+    # before returning. Keep those calls below the caller's live ARM frame.
+    outer = uc.context_save() if in_call else None
     before, current = current, gui
-    uc.context_restore(gui.ctx)
+    if outer is None: uc.context_restore(gui.ctx)
     for r, v in zip(R, args): uc.reg_write(r, v & 0xFFFFFFFF)
     uc.reg_write(UC_ARM_REG_LR, BACK | 1)
-    in_call = 1
-    uc.emu_start(fn, BACK)
-    in_call = 0; current = before
-    return uc.reg_read(R[0])
+    in_call += 1
+    try:
+        uc.emu_start(fn, BACK)
+        return uc.reg_read(R[0])
+    finally:
+        in_call -= 1
+        current = before
+        if outer is not None: uc.context_restore(outer)
 
 
 # ---- the stand-ins ----
@@ -324,11 +332,14 @@ class PictureSignal:
             emit("came()")
 
     @classmethod
-    def event(cls, kind):
+    def event(cls, kind, event=None):
         # QObject::eventFilter immediately precedes timerEvent in the Qt 5.1 vtable.
         receiver = cls.filters[cls.view]
-        event = SCRATCH + 160
-        w32(event, kind)
+        if event is None:
+            event = SCRATCH + 160
+            w32(event, kind)
+        else:
+            assert u32(event) == kind
         assert not call(u32(u32(receiver) + 20), receiver, cls.view, event), "event swallowed before it reached QML"
 
 
@@ -649,7 +660,7 @@ def on_call(_uc, at, _size, _):
             else: assert files[arg(0)].lower() == ProbeInput.qt[symbol]
         elif symbol in ProbeInput.path:
             assert files[arg(0)].lower() == "coredll.dll" and current is gui and Car.phone()
-            assert STORY in (*SCREEN_CASES, *MANUAL_CASES, *VISIT_CASES), "Auto must not resolve additional CE APIs"
+            assert STORY in PATH_CASES, "Auto must not resolve additional CE APIs"
         elif symbol in ProbeInput.functions or symbol in ProbeInput.display or symbol == "GetCurrentThreadId":
             assert files[arg(0)].lower() == "coredll.dll"
         if symbol in ProbeInput.missing.get(STORY, ()): r = 0
@@ -700,7 +711,7 @@ def on_call(_uc, at, _size, _):
     elif n == "?NotifyTouchEvent@IPI_DiPO@@SA?AW4IPI_RESULT@@EPAKK@Z":
         assert Car.interface, "IPILib without its object: the program would end here"
         Car.name_finger(arg(0), u32(arg(1)), arg(2))
-        if STORY == "probe_visit_nonzero" and len(Car.fingers) == 2: r = 7
+        if STORY in ("probe_visit_nonzero", "probe_ab_nonzero") and len(Car.fingers) == 2: r = 7
     # the decoder
     elif n == "OMX_FreeHandle": dec = Decoder; assert dec.comp == arg(0); assert not any(dec.buffers.values()); dec.freed += 1; dec.use = ""
     elif n == "OMX_GetHandle":
@@ -779,12 +790,14 @@ def on_call(_uc, at, _size, _):
     elif n == "?fromWCharArray@QString@@SA?AV1@PBGH@Z": t = wstr(arg(1), arg(2)); a = alloc(2 * len(t) + 2); wput(a, t); w32(arg(0), a); r = arg(0)
     elif n.startswith("?utf16@"): r = u32(arg(0))
     elif n.startswith("?fromLocalFile"): w32(arg(0), u32(arg(1))); r = arg(0)
+    elif n.startswith("??0QGuiApplication@") and STORY in AB_CASES:
+        PictureSignal.application = r = arg(0)
     elif n.startswith("?setSource"):
         PictureSignal.view = arg(0)
         props["source"] = wstr(u32(arg(1)))
         for key in FPS_PROPS: props[key] = -2 if key == "videoFps" else -1
-        # The direct build never updates uploadMs. Model QML's initial value.
-        props.update(TIMING_DEFAULTS)
+        # The shell skips unchanged values, including zero A/B counters.
+        props.update(QML_DEFAULTS)
     elif n == "??0QVariant@@QAA@H@Z": w32(arg(0), arg(1)); r = arg(0)
     elif n == "??0QVariant@@QAA@ABVQString@@@Z": w32(arg(0), u32(arg(1))); r = arg(0)
     # the unit's network framework
@@ -1969,7 +1982,7 @@ def export_qr():
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
     limit = {"recordrecover21": 173, "recordrecover22": 181, "probe_restore": 230}.get(
-        STORY, 287 if STORY in VISIT_CASES else 254 if STORY in PROBE_CASES else 156)
+        STORY, 287 if STORY in (*VISIT_CASES, *AB_CASES) else 254 if STORY in PROBE_CASES else 156)
     check("a bounded nonempty result is available", 1 <= total <= limit, props)
     for page in range(1, total + 1):
         press(5, page)
@@ -2034,7 +2047,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2255,7 +2268,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
-                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280}
+                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280}
 
 
 def recordrecover16():

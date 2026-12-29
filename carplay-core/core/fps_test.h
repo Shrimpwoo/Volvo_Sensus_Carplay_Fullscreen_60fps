@@ -24,7 +24,7 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * CP25 is the 24 s parked visit. Six sets of stage counts and direction
  * masks (248..259), routing returns (260..261), Qt sync detail (262..267)
  * and two further long swap intervals (268..279). A sample over 2500 ms
- * stores -1 for every metric. 10 s probes still emit CP24. */
+ * stores -1 for every metric. 10 s A/B uses CP26 with two groups of 16 at 248..279. Other 10 s probes emit CP24. */
 enum { FPS_FIELDS = 280 };
 enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10, FPS_VISIT_SECONDS = 24 };
 typedef struct {
@@ -37,6 +37,7 @@ typedef struct {
   int probe_apis, probe_checks, probe_route, probe_width, probe_height;
   int probe_attempts, probe_up_attempts, probe_rejected;
   int display[48]; /* Last valid CP23 pair, zero for earlier formats. */
+  int ab[32];
   int path[24]; /* CP24 counts and classifications. Never used for authorization. */
 } fps_view;
 
@@ -46,6 +47,7 @@ void fps_init(void);
 int fps_poll(void);
 void fps_command(int command, int value, int available);
 int fps_begin(int start_pressed); /* one transition per arm, rejects the wrong trigger */
+void fps_begin_ab(void);
 void fps_capture(const int values[FPS_FIELDS]);
 void fps_finish(void);
 /* Input intervals use the timestamps of the existing ring reads. */

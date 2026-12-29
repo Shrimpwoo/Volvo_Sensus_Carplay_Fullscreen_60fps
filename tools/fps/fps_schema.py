@@ -74,6 +74,18 @@ VISIT_FIELDS = (VISIT_COUNTS + VISIT_DIRS + ROUTE_COUNTS +
                 "after_sync_n sync_body_ms sync_body_max_ms post_sync_ms post_sync_max_ms gap_after_age".split() +
                 [f"gap{rank}_{name}" for rank in (2, 3)
                  for name in ("ms", "end_ms", "inputs", "sync_age", "after_age", "draw_age")])
+# CP26 shares the CP24 prefix and the CP25 wire size. These two independent
+# snapshots replace *all* visit fields, including the per-sample gap details.
+AB_METHODS = ("qt_", "ce_")
+AB_SUFFIXES = (
+    "status sent up down_n move_n release_n cancel_n contacts forwarded zero_n nonzero_n "
+    "hover_sent hover_seen start_ms end_ms accepted"
+).split()
+AB_FIELDS = [prefix + name for prefix in AB_METHODS for name in AB_SUFFIXES]
+AB_STATUS = (
+    "대기", "누르기 전 위치 확인 중", "드래그 중", "전송 종료", "필수 기능 없음", "대상 창 또는 포커스 확인 실패",
+    "누르기 전 위치 미확인", "입력 거절", "중단", "해제 실패", "Qt 누름 미확인",
+)
 
 
 def visit_counts(packed):
@@ -107,11 +119,12 @@ CP21_FIELDS = CP20_FIELDS + PROBE_FIELDS
 CP22_FIELDS = CP21_FIELDS + PROBE_DETAIL_FIELDS
 CP23_FIELDS = CP22_FIELDS + BEFORE_FIELDS + LIVE_FIELDS
 CP24_FIELDS = CP23_FIELDS + COORD_FIELDS
-FIELDS = CP24_FIELDS + VISIT_FIELDS
+CP25_FIELDS = CP24_FIELDS + VISIT_FIELDS
+CP26_FIELDS = CP24_FIELDS + AB_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
            "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": CP23_FIELDS, "CP24": CP24_FIELDS,
-           "CP25": FIELDS}
+           "CP25": CP25_FIELDS, "CP26": CP26_FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

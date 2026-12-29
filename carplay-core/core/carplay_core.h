@@ -128,7 +128,7 @@ typedef struct {
   void *own_window;
 } probe_identity;
 typedef struct { int apis, checks, route, width, height, reason; } probe_info;
-enum { DISPLAY_FIELDS = 24, PATH_FIELDS = 24, PROBE_SCREEN = 3, PROBE_VISIT = 4 };
+enum { DISPLAY_FIELDS = 24, PATH_FIELDS = 24, PROBE_SCREEN = 3, PROBE_VISIT = 4, PROBE_AB = 5 };
 /* Read-only measurements of the app window and the drawing surface.
  * Never feed these observations back into automatic input checks. */
 typedef struct {
@@ -144,8 +144,12 @@ void carplay_probe_preflight(const probe_identity *id, probe_info *info);
 void carplay_probe_begin(int mode, unsigned now, const probe_identity *id, int arm_reason);
 void carplay_probe_note(int event);
 void carplay_probe_tick(unsigned now, int stop_reason);
+/* Only the GUI can dispatch to the local QQuickView. The C scheduler owns the fixed route. */
+typedef int (*ab_dispatch)(void *ctx, int type, int x, int y);
+void carplay_ab_tick(unsigned now, int stop_reason, ab_dispatch send, void *ctx);
+void carplay_ab_hover(int x, int y);
 void carplay_probe_direction(int bit);
-void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 fields */
+void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 or 32 CP26 fields */
 void carplay_probe_finish(void);
 
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */

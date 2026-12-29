@@ -1,4 +1,4 @@
-/* Private to carplay.c. Parked, explicitly armed, one-shot map test.
+/* Private to carplay.c. Parked, explicitly armed, fixed map tests.
  * No programmable target, payload, repeat or fallback input path. Only
  * the GUI can issue DOWN or MOVE. The existing touch thread can issue
  * a safety UP even when GUI delivery stalls. Never call Qt under this lock.
@@ -30,6 +30,15 @@ static struct {
   int (*release_dc)(HWND, HDC);
   BOOL (*rect)(HWND, RECT *);
 } input_api;
+/* CP26. One row per driver. Only observed events populate the Qt and
+ * routing counters. No coordinates or handles enter the recording. */
+enum { AB_WAIT, AB_AIM, AB_DRAG, AB_SENT, AB_MISSING, AB_TARGET, AB_MISS,
+       AB_REJECT, AB_STOP, AB_UP_FAILED, AB_NO_PRESS };
+typedef struct {
+  int status, sent, up, down_n, move_n, release_n, cancel_n, contacts, forwarded;
+  int zero, nonzero, hover_sent, hover_seen, start, end, accepted;
+} ab_result;
+_Static_assert(sizeof(ab_result) == 16 * sizeof(int), "CP26 method");
 static struct {
   int mode, state, reason, caps, sent, up;
   probe_info info;
@@ -38,6 +47,8 @@ static struct {
   u32 origin, first, last, gui, previous, worker_at, contact_tick;
   HWND window, own_window;
   int needs_up;
+  ab_result ab[2];
+  int qt_up, dispatching, hover_x, hover_y;
   int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
 } probe;
 
@@ -346,23 +357,34 @@ static int probe_target(int step)
   return 0;
 }
 
+static void ab_finish(ab_result *a, int status, u32 now)
+{
+  a->status = status;
+  a->end = (int)(now - probe.origin);
+}
+
 /* UP never changes pointer position. A rejected UP receives one release-only
  * retry. A failed DOWN never schedules moves. */
 static int probe_release(u32 now)
 {
   if (!probe.needs_up) return 1;
   probe.needs_up = 0;
-  probe.last = now - probe.origin;
+  int ab = probe.mode == PROBE_AB;
+  if (!ab) probe.last = now - probe.origin;
   probe_input up = { .flags = 4 };
   for (int tries = 0; tries < 2; ++tries) {
-    ++probe.attempts;
-    ++probe.up_attempts;
+    if (!ab) { ++probe.attempts; ++probe.up_attempts; }
     if (input_api.send(1, &up, sizeof up) == 1) {
-      probe.up = 1;
-      ++probe.sent;
+      if (ab) {
+        probe.ab[1].up = 1;
+        ++probe.ab[1].accepted;
+      } else {
+        probe.up = 1;
+        ++probe.sent;
+      }
       return 1;
     }
-    ++probe.rejected;
+    if (!ab) ++probe.rejected;
   }
   return 0;
 }
@@ -372,6 +394,15 @@ static void probe_stop(u32 now, int reason)
   if (probe.state >= P_DONE) return;
   if (!probe_release(now)) reason = P_UP_FAILED;
   probe.reason = reason;
+  if (probe.mode == PROBE_AB) {
+    for (int i = 0; i < 2; ++i) {
+      ab_result *a = probe.ab + i;
+      if (a->status < AB_SENT)
+        ab_finish(a, reason == P_UP_FAILED && i && a->sent ? AB_UP_FAILED : reason == P_FOCUS ? AB_TARGET : AB_STOP, now);
+    }
+    probe.state = P_ABORT;
+    return;
+  }
   probe.state = reason == P_REJECT || reason == P_UP_FAILED ? P_FAILED :
                 reason == P_NO_INPUT || reason == P_NO_CHECK || reason == P_GEOMETRY ||
                 reason == P_NO_FILTER || reason == P_INTERNAL ? P_UNSUPPORTED : P_ABORT;
@@ -420,6 +451,10 @@ static void probe_contact(u32 down)
   lock_in(&probe_lock);
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
+    if (probe.mode == PROBE_AB) {
+      ab_result *a = &probe.ab[down - probe.origin >= 6000];
+      if (++a->contacts > 1 || !a->sent || a->status != AB_DRAG) probe_stop(GetTickCount(), P_EXTRA);
+    }
     visit_count(down, 8);
     probe.contact_tick = down;
     if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN || (probe.mode == 2 && probe.contacts > 1))
@@ -433,6 +468,11 @@ static void probe_forward(u32 down, int result)
   lock_in(&probe_lock);
   if ((int)(down - probe.origin) > 0) {
     ++probe.forwarded;
+    if (probe.mode == PROBE_AB) {
+      ab_result *a = &probe.ab[down - probe.origin >= 6000];
+      ++a->forwarded;
+      if (result) ++a->nonzero; else ++a->zero;
+    }
     visit_count(down, 12);
     if (result) ++probe.route_nonzero;
     else ++probe.route_zero;
@@ -460,7 +500,9 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_re
   __atomic_store_n(&probe_running, 1u, __ATOMIC_RELEASE);
   if (probe_owned(GetTickCount())) probe.caps |= 64;
   /* A failed recheck at arm time can veto Auto, never authorize it. */
-  if (mode == 2 && arm_reason) {
+  if (mode == PROBE_AB) {
+    if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
+  } else if (mode == 2 && arm_reason) {
     probe_stop(now, arm_reason);
   } else if (mode != PROBE_SCREEN && mode != PROBE_VISIT) {
     int target = info.reason ? info.reason : probe_target(-1);
@@ -476,6 +518,17 @@ void carplay_probe_note(int event)
 {
   lock_in(&probe_lock);
   u32 now = GetTickCount();
+  if (probe.mode == PROBE_AB) {
+    int ce = now - probe.origin >= 6000;
+    ab_result *a = &probe.ab[ce];
+    if (event == PROBE_PRESS) {
+      ++a->down_n;
+      if (a->down_n > 1 || a->status != AB_DRAG || !a->sent || (!ce && !probe.dispatching))
+        probe_stop(now, P_EXTRA);
+    } else if (event == PROBE_MOVE) ++a->move_n;
+    else if (event == PROBE_CANCEL) ++a->cancel_n;
+    else ++a->release_n;
+  }
   if (event == PROBE_PRESS) {
     ++probe.down_n;
     probe.held = 1;
@@ -581,6 +634,8 @@ static void probe_step(u32 now)
   ++probe.sent;
 }
 
+#include "touch_ab.h"
+
 void carplay_probe_tick(u32 now, int stop_reason)
 {
   lock_in(&probe_lock);
@@ -600,7 +655,8 @@ void carplay_probe_snapshot(int *v, int *visit)
   v[16] = probe.info.apis; v[17] = probe.info.checks; v[18] = probe.info.route;
   v[19] = probe.info.width; v[20] = probe.info.height;
   v[21] = probe.attempts; v[22] = probe.up_attempts; v[23] = probe.rejected;
-  if (visit) {
+  if (visit && probe.mode == PROBE_AB) memcpy(visit, probe.ab, sizeof probe.ab);
+  else if (visit) {
     for (int i = 0; i < 6; ++i) {
       visit[i] = probe.visit_counts[i];
       visit[i + 6] = probe.visit_dirs[i];

@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import unittest
 import zlib
 
-from fps_schema import (BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, COORD_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
+from fps_schema import (AB_STATUS, BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, COORD_FIELDS, EGL_FIELDS, EXTRA_FIELDS, FORMATS,
                         GAP_FIELDS, LIVE_FIELDS,
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
@@ -35,7 +35,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -92,8 +92,85 @@ PRESS = bytes(19) + bytes.fromhex("c0 0d 02 08 02 02 0c") + bytes(7) + bytes.fro
 HEAD25 = struct.pack("<4s4BIhhI", b"CP25", 1, 1, 24, 1, 4, 100, 150, 1)
 VISIT = BLIND.replace(bytes.fromhex("0b 00 06 06 d6 03"), bytes.fromhex("0b 00 08 06 d6 03")) + COORD
 
+# CP26 uses mode 5 and no manual point readings. Five 2s snapshots. The first
+# drag is seen only by Qt, the second by Qt and DiPO. Bits 15 and 31 are
+# separate API return counts. Each subsequent update repeats unchanged fields.
+HEAD26 = HEAD21.replace(b"CP21", b"CP26")
+AB = (BLIND.replace(bytes.fromhex("0b 00 06 06 d6 03"), bytes.fromhex("0b 00 0a 02 d6 03"))
+      .replace(bytes.fromhex("d0 0f"), bytes.fromhex("a0 1f"), 1)
+      + bytes.fromhex("3f 10 02") + COORD[3:-3])
+STEP_A = (bytes(19) + bytes.fromhex("c2 01 04 02 28 02") + bytes(10)
+          + bytes.fromhex("3f e0 00 00 06 2a 02 02 28 02 a0 1f c0 25 2c"))
+STEP_B = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
+          + bytes.fromhex("00 00 bf ff 06 2a 02 02 28 02 02 04 02 02 04 04 e0 5d 80 64 30"))
+
 
 class Protocol(unittest.TestCase):
+    def test_cp26_ab(self):
+        header = struct.pack("<4s4BIhhI", b"CP26", 1, 0, 10, 5, 24, 100, 150, 1)
+        wire = (header + AB + bytes(4) + STEP_A + bytes(35) + STEP_B +
+                bytes(19) + bytes.fromhex("02 00 02") + bytes(14))
+        key = f"{zlib.crc32(wire):08X}"
+        self.assertLess(CHUNK, len(wire))
+        batch = Sessions()
+        for i in (2, 1, 2):
+            part = base64.b32encode(wire[CHUNK*(i-1):CHUNK*i]).decode().rstrip("=")
+            pages = batch.add(f"CP26:{key}:{i:03}:002:{part}")
+        self.assertFalse(batch.problem(pages))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP26"]), meta["elapsed_ms"]), ("0.1.26", 280, 10000))
+        self.assertEqual(FORMATS["CP26"][:248], FORMATS["CP24"])
+        self.assertEqual(len(set(FORMATS["CP26"])), 280)
+        self.assertEqual([r["qt_status"] for r in rows], [0, 3, 3, 3, 3])
+        self.assertEqual([r["ce_status"] for r in rows], [0, 0, 0, 3, 3])
+        last = rows[-1]
+        self.assertEqual((last["probe_mode"], last["probe_state"], last["probe_attempts"]), (5, 4, 0))
+        self.assertEqual((last["qt_accepted"], last["ce_accepted"]), (22, 24))
+        self.assertEqual((last["qt_start_ms"], last["qt_end_ms"], last["ce_start_ms"], last["ce_end_ms"]),
+                         (2000, 2400, 6000, 6400))
+        with TemporaryDirectory() as tmp:
+            path = export(pages, tmp)
+            html = path.read_text(encoding="utf-8")
+            with path.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as fp:
+                samples = list(csv.DictReader(fp))
+            self.assertEqual(json.loads(path.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            self.assertTrue(all(samples[-1][k] == str(last[k]) for k in FORMATS["CP26"][248:]))
+            self.assertNotIn("visit_counts_0", samples[-1])
+        for label in ("CP26 · 0.1.26", "10초 A/B 시험", "A · Qt · 2초 왼쪽", "B · SendInput · 6초 오른쪽",
+                      "Qt 이동 관측 · DiPO 호출 없음", "Qt 이동과 DiPO 호출 관측", "아이폰 수신 여부는 미확인",
+                      "22건</td><td>24건", "1 / 20 / 1 / 0", "0 / 0</td><td>1 / 2", "6초 / 6.4초",
+                      "새 접촉 1건 · 전달 호출 2회", 'id="coordinates"', 'id="display"', 'id="ab"'):
+            self.assertIn(label, html)
+        for label in ("SendInput 미시도", "One visit", "수동 기준", "첫 지도 누름", "visit_counts_0"):
+            self.assertNotIn(label, html)
+        for status, label in enumerate(AB_STATUS):
+            self.assertIn(f"{status} · {label}", render(meta, [dict(last, qt_status=status)]))
+        self.assertIn("유효한 표본이 없어 두 방식", render(meta, []))
+
+    def test_cp26_reject_cross_format_and_bad_snapshots(self):
+        pages = Pages()
+        pages.add(one_page(HEAD26 + AB + bytes(4)))
+        meta, (row,) = pages.unpack()
+        self.assertIn("일부 기록", render(meta, [row]))
+        for change in (dict(probe_mode=4), dict(probe_state=0), dict(probe_start_ms=1), dict(probe_expected=22),
+                       dict(probe_attempts=1, probe_rejected=1), dict(qt_status=11), dict(qt_status=3),
+                       dict(ce_status=10), dict(qt_hover_sent=1), dict(ce_hover_seen=1), dict(ce_hover_sent=3),
+                       dict(qt_sent=22), dict(ce_up=2), dict(ce_sent=1, ce_hover_sent=2, ce_hover_seen=1),
+                       dict(qt_up=1), dict(ce_accepted=1), dict(qt_down_n=-1),
+                       dict(qt_forwarded=1), dict(ce_nonzero_n=1), dict(ce_start_ms=6200, ce_end_ms=6100)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**row, **change}, "CP26")
+        two = HEAD26[:7] + bytes([2]) + HEAD26[8:]
+        first = two + AB + bytes.fromhex("03 00 00 00 04 02")  # in progress, 1 DOWN
+        for wire in (HEAD26 + AB + bytes(3), HEAD26 + VISIT + bytes(4), HEAD24 + AB,
+                     HEAD25 + AB + bytes(4), HEAD26[:6] + bytes([24]) + HEAD26[7:] + AB + bytes(4),
+                     first + bytes(31) + bytes.fromhex("02 00 00 00 01"),  # count decreases
+                     first + bytes(31) + bytes.fromhex("01 00 00 00 03")):  # state rolls back
+            with self.subTest(wire=wire[-10:]), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(wire))
+                pages.unpack()
+
     def test_cp25_one_visit(self):
         # Hand-encoded CP25. Three gaps in one sample, the last two have
         # no sync callbacks. An encoded age of one means zero milliseconds.
@@ -568,7 +645,7 @@ class Protocol(unittest.TestCase):
 
     def test_probe_transport_limit(self):
         for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
-                                 ("CP25", 106016, 287)):
+                                 ("CP25", 106016, 287), ("CP26", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -1281,9 +1358,14 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
     def test_mix_photo_and_clip(self):
+        self.check_mix_photo_and_clip("recording")
+        if (ROOT / "probe_ab_success/pages").is_dir():
+            self.check_mix_photo_and_clip("probe_ab_success")
+
+    def check_mix_photo_and_clip(self, scenario):
         import av
         from PIL import Image
-        shots = sorted((ROOT / "recording/pages").glob("*.png"))
+        shots = sorted((ROOT / scenario / "pages").glob("*.png"))
         self.assertGreater(len(shots), 1)
         with TemporaryDirectory() as tmp:
             video = Path(tmp) / "pages.mov"
@@ -1302,10 +1384,10 @@ class RoundTrip(unittest.TestCase):
                     pages = batch.add(code)
             self.assertFalse(batch.problem(pages))
             self.assertGreaterEqual(batch.duplicates[pages.key], 1)
-            self.assertEqual(pages.unpack(), self.check_record("recording"))
+            self.assertEqual(pages.unpack(), self.check_record(scenario))
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25, 26)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1315,8 +1397,11 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 visit = name.startswith("probe_visit_") or name == "recordrecover25"
+                ab = name.startswith("probe_ab_") or name == "recordrecover26"
                 self.assertEqual(meta["requested_s"], 24 if visit else 10)
-                if visit:
+                if ab:
+                    self.assertEqual(meta["version"], "0.1.26")
+                elif visit:
                     self.assertEqual(meta["version"], "0.1.25")
                 elif name.startswith("recordrecover"):
                     self.assertEqual(meta["version"], "0.1." + name[-2:])
@@ -1335,14 +1420,35 @@ class RoundTrip(unittest.TestCase):
                         self.assertIn("SendInput 미시도 · 호출 0회", html)
                     else:
                         self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
+                    if ab:
+                        self.assertEqual((last["probe_mode"], last["probe_attempts"]), (5, 0))
+                        self.assertIn("10초 A/B 시험", html)
+                        self.assertNotIn("SendInput 미시도", html)
+                        for p in ("qt_", "ce_"):
+                            self.assertIn(AB_STATUS[last[p + "status"]], html)
+                        if name == "probe_ab_success":
+                            self.assertEqual((last["qt_status"], last["ce_status"]), (3, 3))
+                            self.assertEqual(last["qt_forwarded"], 0)
+                            self.assertGreater(last["ce_forwarded"], 0)
+                            self.assertIn("Qt 이동 관측 · DiPO 호출 없음", html)
+                            self.assertIn("Qt 이동과 DiPO 호출 관측", html)
+                        elif name == "probe_ab_ce_no_press":
+                            self.assertEqual((last["ce_accepted"], last["ce_down_n"]), (24, 0))
+                            self.assertIn("Qt 누름 미관측", html)
+                        elif name in ("probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover"):
+                            self.assertEqual((last["ce_status"], last["ce_sent"], last["ce_up"]), (6, 0, 0))
+                            self.assertIn("누름 시도 없음", html)
+                        elif name == "probe_ab_reject_up":
+                            self.assertEqual((last["ce_status"], last["ce_up"]), (9, 0))
+                            self.assertIn("해제 실패", html)
                     if visit:
                         self.assertEqual((last["probe_mode"], last["probe_attempts"]), (4, 0))
                         self.assertIn("24초 통합 진단", html)
                         self.assertIn("SendInput 미시도 · 호출 0회", html)
                         self.assertIn("왼쪽 짧게 2회", html)
-                    if meta["version"] in ("0.1.23", "0.1.24", "0.1.25"):
+                    if "live_mask" in last:
                         self.assertIn("연결 전후 화면과 창 비교", html)
-                    if meta["version"] in ("0.1.24", "0.1.25"):
+                    if "coord_flags" in last:
                         self.assertIn('id="coordinates"', html)
                         self.assertIn("아이폰 수신 여부는 미확인", html)
                         if name == "probe_screen_1x1":

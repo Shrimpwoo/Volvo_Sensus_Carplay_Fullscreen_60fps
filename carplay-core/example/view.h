@@ -12,6 +12,7 @@ inline void *operator new(unsigned int, void *p) { return p; }
 extern const QMetaObject *const qobject_meta_import __asm__("__imp_?staticMetaObject@QObject@@2UQMetaObject@@B");
 
 /* shell.cpp */
+extern QGuiApplication *app_instance;
 class ViewShell;
 ViewShell *shell_start(QQuickView *view);            /* before the QML is loaded */
 void shell_qml_loaded(ViewShell *shell);             /* after it */

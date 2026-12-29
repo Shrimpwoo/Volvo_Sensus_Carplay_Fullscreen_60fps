@@ -14,7 +14,8 @@ from fps_schema import (BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS, COORD_FIE
                         GAP_FIELDS, LIVE_FIELDS,
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
-from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row
+from analyzer import Sessions
+from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row, validate_visit_transition
 from report import _path_evidence, _route_summary, _unassigned, render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
@@ -34,7 +35,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -88,7 +89,101 @@ MANUAL = BLIND.replace(bytes.fromhex("0b 00 06 06 d6 03"), bytes.fromhex("0b 00 
 PRESS = bytes(19) + bytes.fromhex("c0 0d 02 08 02 02 0c") + bytes(7) + bytes.fromhex("00 00 e0 0e 0a 08")
 
 
+HEAD25 = struct.pack("<4s4BIhhI", b"CP25", 1, 1, 24, 1, 4, 100, 150, 1)
+VISIT = BLIND.replace(bytes.fromhex("0b 00 06 06 d6 03"), bytes.fromhex("0b 00 08 06 d6 03")) + COORD
+
+
 class Protocol(unittest.TestCase):
+    def test_cp25_one_visit(self):
+        # Hand-encoded CP25. Three gaps in one sample, the last two have
+        # no sync callbacks. An encoded age of one means zero milliseconds.
+        three = VISIT.replace(bytes.fromhex("ac 02 02 00 00"), bytes.fromhex("ac 02 06 00 00"))
+        detail = bytes.fromhex(
+            "00 c0 7f 9e 02 02 02 04 04 1a "  # n=1, before/after 1ms, after/draw 2ms
+            "84 02 d8 09 04 02 "        # gap2=130ms, end=620ms
+            "dc 01 90 03 02 02")       # gap3=110ms, end=200ms
+        pages = Pages()
+        pages.add(one_page(HEAD25 + three + detail))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], len(FORMATS["CP25"])), ("0.1.25", 280))
+        self.assertEqual(FORMATS["CP25"][:248], FORMATS["CP24"])
+        row, = rows
+        self.assertEqual((row["probe_mode"], row["gap_after_age"], row["gap3_draw_age"]), (4, 13, 1))
+        with TemporaryDirectory() as tmp:
+            html = export(pages, tmp).read_text(encoding="utf-8")
+            for label in ("24초 통합 진단 · One visit", 'id="visit"', "일부 기록", "기록 없음",
+                          "왼쪽 짧게 2회", "SendInput 미시도 · 호출 0회", "새 접촉 0건 · 전달 호출 0회",
+                          "동기화 종료 표식 확인 1장 / 시작 표식 확인 1장", "상세 기록 3건 · 나머지 0건",
+                          "1ms / 2ms</td><td>10ms", "130ms", "110ms", "—</td><td>0ms"):
+                self.assertIn(label, html)
+            self.assertNotIn("Drag left once", html)
+        for change in (dict(probe_mode=1), dict(probe_state=1), dict(probe_attempts=1, probe_rejected=1),
+                       dict(probe_sent=1), dict(probe_expected=22), dict(after_sync_n=2), dict(sync_body_ms=3),
+                       dict(post_sync_max_ms=5), dict(gap_after_age=15), dict(gap_after_age=10),
+                       dict(gap2_ms=151), dict(gap2_end_ms=129), dict(gap2_ms=109), dict(gap3_ms=100),
+                       dict(gap3_ms=0), dict(gap2_sync_age=1, gap2_draw_age=2), dict(gap2_after_age=1),
+                       dict(gap3_draw_age=0), dict(swap_long=2), dict(visit_counts_0=65536),
+                       dict(visit_dirs_0=1), dict(visit_dirs_0=32), dict(route_zero_n=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**row, **change}, "CP25")
+        for wire in (HEAD25 + MANUAL + bytes(4), HEAD24 + VISIT, HEAD25 + VISIT + bytes(3),
+                     HEAD25[:6] + bytes([10]) + HEAD25[7:] + VISIT + bytes(4)):
+            with self.assertRaises(ValueError):
+                bad = Pages()
+                bad.add(one_page(wire))
+                bad.unpack()
+
+    def test_cp25_phases_and_counters(self):
+        pages = Pages()
+        # New contact in phase 0. Six routing calls, split between 0 and nonzero returns.
+        extra = bytes.fromhex("41 30 00 00 a2 84 03 02 02 0a")
+        two = HEAD25[:7] + bytes([2]) + HEAD25[8:]
+        pages.add(one_page(two + VISIT + bytes(4) + PRESS + extra))
+        meta, rows = pages.unpack()
+        sample = rows[-1]
+        self.assertEqual((sample["visit_counts_0"], sample["visit_dirs_0"]), (0x6111, 1))
+        html = render(meta, rows)
+        self.assertIn("0은 1회, 0 이외는 5회", html)
+        self.assertIn("동기화 종료 표식과 연결된 영상이 없어", html)
+        self.assertIn("첫 지도 누름", html)
+        self.assertNotIn("10초 터치 시험", html)
+        # One press in 4–8s releases in 8–12s. Counts stay in separate bins.
+        crossing = dict(sample, end_ms=8300, visit_counts_0=0, visit_dirs_0=0,
+                        visit_counts_1=0x6101, visit_dirs_1=17, visit_counts_2=16)
+        validate_row(crossing, "CP25")
+        html = render(meta, [crossing])
+        self.assertIn("경계·해제 확인", html)
+        self.assertIn("왼쪽 · 짧음·불명확", html)
+        self.assertIn("전체가 이 단계에 속하는 유효 표본 없음", html)
+        saturated = dict(sample, end_ms=4000, visit_counts_0=0x611f, probe_down_n=17)
+        validate_row(saturated, "CP25")
+        self.assertIn("15+ / 1", render(meta, [saturated]))
+        with self.assertRaises(ValueError):
+            validate_row(dict(saturated, probe_down_n=14), "CP25")
+        for change in (dict(visit_dirs_0=2), dict(visit_counts_0=0x6201), dict(route_nonzero_n=4)):
+            with self.assertRaises(ValueError):
+                validate_visit_transition(sample, {**sample, **change})
+
+    def test_mixed_session_intake(self):
+        batch = Sessions()
+        visit = one_page(HEAD25 + VISIT + bytes(4))
+        manual = one_page(HEAD24 + MANUAL)
+        complete = batch.add(visit)
+        other = batch.add(manual)
+        batch.add(visit)
+        self.assertEqual(batch.duplicates[complete.key], 1)
+        self.assertEqual(len(batch.groups), 2)
+        self.assertFalse(batch.problem(complete))
+        batch.add(altered(visit))
+        self.assertIn("서로 다릅니다", batch.problem(complete))
+        self.assertFalse(batch.problem(other))
+        damaged = Sessions()
+        self.assertIn("검사값", damaged.problem(damaged.add(altered(visit))))
+        # Missing input can be completed without clearing a different session.
+        partial = batch.add("CP25:11223344:001:002:" + base64.b32encode(bytes(CHUNK)).decode())
+        self.assertEqual(batch.problem(partial), "누락된 페이지 2")
+        self.assertFalse(batch.problem(other))
+
     def test_cp24_frozen_and_unavailable_lookups(self):
         head = struct.pack("<4s4BIhhI", b"CP24", 1, 1, 10, 1, 14, 100, 150, 1)
         pages = Pages()
@@ -472,7 +567,8 @@ class Protocol(unittest.TestCase):
                 pages.unpack()
 
     def test_probe_transport_limit(self):
-        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254)):
+        for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
+                                 ("CP25", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -492,7 +588,7 @@ class Protocol(unittest.TestCase):
                 pages.add(text)
             self.assertFalse(pages.missing)
             self.assertEqual(len(pages.parts), total)
-            path.write_bytes(bytes(160 * 1024 + 1))
+            path.write_bytes(bytes(180 * 1024 + 1))
             with self.assertRaises(ValueError):
                 read_file(path)
         for text in (page(total, last + 1), page(1, CHUNK).replace(f":{total}:", f":{total + 1}:"),
@@ -1184,8 +1280,32 @@ class RoundTrip(unittest.TestCase):
         self.assertIn("터치 중 첫 요청 → 동기화</th><td>7회</td><td>15ms</td><td>2.1ms", html)
         self.assertIn("터치 중 동기화 → 그리기</th><td>7회</td><td>10ms</td><td>1.4ms", html)
 
+    def test_mix_photo_and_clip(self):
+        import av
+        from PIL import Image
+        shots = sorted((ROOT / "recording/pages").glob("*.png"))
+        self.assertGreater(len(shots), 1)
+        with TemporaryDirectory() as tmp:
+            video = Path(tmp) / "pages.mov"
+            with Image.open(shots[0]) as image, av.open(str(video), "w") as movie:
+                stream = movie.add_stream("mpeg4", rate=8)
+                stream.width, stream.height = image.size
+                stream.pix_fmt = "yuv420p"
+                for _ in range(4):
+                    for packet in stream.encode(av.VideoFrame.from_image(image)):
+                        movie.mux(packet)
+                for packet in stream.encode():
+                    movie.mux(packet)
+            batch = Sessions()
+            for path in [*shots[1:], video]:
+                for code in read_file(path):
+                    pages = batch.add(code)
+            self.assertFalse(batch.problem(pages))
+            self.assertGreaterEqual(batch.duplicates[pages.key], 1)
+            self.assertEqual(pages.unpack(), self.check_record("recording"))
+
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1194,8 +1314,11 @@ class RoundTrip(unittest.TestCase):
         for name in recordings:
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
-                self.assertEqual(meta["requested_s"], 10)
-                if name.startswith("recordrecover"):
+                visit = name.startswith("probe_visit_") or name == "recordrecover25"
+                self.assertEqual(meta["requested_s"], 24 if visit else 10)
+                if visit:
+                    self.assertEqual(meta["version"], "0.1.25")
+                elif name.startswith("recordrecover"):
                     self.assertEqual(meta["version"], "0.1." + name[-2:])
                 elif "SENSUS_TEST_ROOT" in os.environ:
                     self.assertIn(meta["version"], ("0.1.21", "0.1.22", "0.1.23", "0.1.24"))
@@ -1212,9 +1335,14 @@ class RoundTrip(unittest.TestCase):
                         self.assertIn("SendInput 미시도 · 호출 0회", html)
                     else:
                         self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
-                    if meta["version"] in ("0.1.23", "0.1.24"):
+                    if visit:
+                        self.assertEqual((last["probe_mode"], last["probe_attempts"]), (4, 0))
+                        self.assertIn("24초 통합 진단", html)
+                        self.assertIn("SendInput 미시도 · 호출 0회", html)
+                        self.assertIn("왼쪽 짧게 2회", html)
+                    if meta["version"] in ("0.1.23", "0.1.24", "0.1.25"):
                         self.assertIn("연결 전후 화면과 창 비교", html)
-                    if meta["version"] == "0.1.24":
+                    if meta["version"] in ("0.1.24", "0.1.25"):
                         self.assertIn('id="coordinates"', html)
                         self.assertIn("아이폰 수신 여부는 미확인", html)
                         if name == "probe_screen_1x1":

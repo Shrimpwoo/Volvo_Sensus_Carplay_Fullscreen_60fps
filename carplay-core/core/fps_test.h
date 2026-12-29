@@ -21,15 +21,18 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * CP23 adds two display snapshots, taken at arm (176..199) and on
  * connected video (200..223). CP24 adds a path comparison, window
  * categories and local press checks (224..247), without touch coordinates.
- * Only 10 s probes use CP21 and later
- * extensions. Windows longer than 2500 ms store -1 for every metric. */
-enum { FPS_FIELDS = 248 };
-enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10 }; /* Both wait for Start. */
+ * CP25 is the 24 s parked visit. Six sets of stage counts and direction
+ * masks (248..259), routing returns (260..261), Qt sync detail (262..267)
+ * and two further long swap intervals (268..279). A sample over 2500 ms
+ * stores -1 for every metric. 10 s probes still emit CP24. */
+enum { FPS_FIELDS = 280 };
+enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10, FPS_VISIT_SECONDS = 24 };
 typedef struct {
   int state, duration, remaining, hidden, error, ready;
   int elapsed, samples, avg10, low, high, p95, p99, low_ms, high_ms, gaps, pages, partial;
   int probe_mode, probe_state, probe_reason; /* Last valid probe snapshot, otherwise zero. */
   int probe_sent, probe_up;
+  int probe_down, probe_release, probe_contacts, probe_forwarded, probe_nonzero;
   /* CP22 diagnostics. CP21 summaries use -1 for these eight unavailable fields. */
   int probe_apis, probe_checks, probe_route, probe_width, probe_height;
   int probe_attempts, probe_up_attempts, probe_rejected;

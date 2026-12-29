@@ -74,6 +74,7 @@ enum { REQUEST_SIGNAL = 1, REQUEST_MOVE, REQUEST_TIMER };
 int screen_requested(int touching, unsigned source, int slow_retry);
 void screen_beat(unsigned tick);
 void screen_sync(void);                                 /* optional direct beforeSynchronizing callback */
+void screen_after_sync(void);                          /* optional direct afterSynchronizing callback */
 void screen_swapped(void);                             /* drawing thread, direct frameSwapped signal */
 typedef struct {
   unsigned swaps, waits, wait, upload, submit, swap;
@@ -88,6 +89,8 @@ typedef struct {
   unsigned touch_sync_n, touch_sync_ms, touch_render_ms;
   unsigned by_source[3][2], sync_gt16, sync_gt40;
   unsigned gap[16];                                    /* longest >100 ms interval in this window */
+  unsigned after_n, sync_body, sync_body_max, post_sync, post_sync_max;
+  unsigned gap_after_age, extra_gaps[2][6];            /* CP25. Encoded ages are ms + 1. */
   unsigned max_swap_ms, swap_long, unpack_rows;        /* ~0u = no interval / no query */
   int trial[13];                                      /* latest transfer comparison, including pre-Start results */
 } screen_timing;
@@ -125,7 +128,7 @@ typedef struct {
   void *own_window;
 } probe_identity;
 typedef struct { int apis, checks, route, width, height, reason; } probe_info;
-enum { DISPLAY_FIELDS = 24, PATH_FIELDS = 24, PROBE_SCREEN = 3 };
+enum { DISPLAY_FIELDS = 24, PATH_FIELDS = 24, PROBE_SCREEN = 3, PROBE_VISIT = 4 };
 /* Read-only measurements of the app window and the drawing surface.
  * Never feed these observations back into automatic input checks. */
 typedef struct {
@@ -141,7 +144,8 @@ void carplay_probe_preflight(const probe_identity *id, probe_info *info);
 void carplay_probe_begin(int mode, unsigned now, const probe_identity *id, int arm_reason);
 void carplay_probe_note(int event);
 void carplay_probe_tick(unsigned now, int stop_reason);
-void carplay_probe_snapshot(int *fields);             /* CP22, 24 fields */
+void carplay_probe_direction(int bit);
+void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 fields */
 void carplay_probe_finish(void);
 
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */

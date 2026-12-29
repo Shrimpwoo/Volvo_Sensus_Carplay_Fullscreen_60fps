@@ -1,3 +1,4 @@
 Pillow==13.0.0
 pillow-heif==1.9.0
 zxing-cpp==3.2.2
+av==16.1.0

@@ -12,7 +12,8 @@ from fps_schema import (BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS, COORD_
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
                         MANUAL_FIELDS, MAPPED_FIELDS, PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
                         PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
-                        START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS)
+                        ROUTE_COUNTS, START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS, VISIT_COUNTS, VISIT_DIRS,
+                        VISIT_FIELDS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts)
 from report import render
 
 HEADER = struct.Struct("<4s4BIhhI")
@@ -169,14 +170,62 @@ def validate_coordinates(row):
         require(not point & 4 or flags & 4)
         require(not original or point & 1)
         require(bool(converted) == bool(original and point & 2))
-    require(not row["manual_flags"] or (row["probe_mode"] == 1 and row["probe_down_n"]))
+    require(not row["manual_flags"] or (row["probe_mode"] in (1, 4) and row["probe_down_n"]))
+
+
+def validate_visit(row):
+    """Check CP25 event-time bins and the order of markers from the same swap."""
+    require(all(row[k] >= 0 for k in VISIT_FIELDS))
+    require(all(row[k] <= 65535 for k in VISIT_COUNTS))
+    require(all(row[k] <= 31 for k in VISIT_DIRS))
+    counts = [visit_counts(row[key]) for key in VISIT_COUNTS]
+    for i, key in enumerate(("probe_down_n", "probe_release_n", "probe_contacts", "probe_forwarded")):
+        bins = [stage[i] for stage in counts]
+        require(sum(bins) <= row[key] and (15 in bins or sum(bins) == row[key]))
+    for stage, key in zip(counts, VISIT_DIRS):
+        require(not row[key] or stage[0] > 0)
+    require(sum(row[k] for k in ROUTE_COUNTS) == row["probe_forwarded"])
+
+    n = row["after_sync_n"]
+    require(n <= row["sync_n"])
+    for prefix in ("sync_body", "post_sync"):
+        total, peak = row[prefix + "_ms"], row[prefix + "_max_ms"]
+        require(peak <= total <= n * peak and peak <= row["render_max_ms"])
+    require(row["sync_body_ms"] + row["post_sync_ms"] <= row["render_ms"])
+
+    # Legacy ages have presence flags. CP25 stores age + 1 (0 means missing).
+    if row["gap_after_age"]:
+        require(row["gap_flags"] & 4 and row["gap_draw_ms"] <= row["gap_after_age"] - 1 <= row["gap_sync_ms"])
+    longest = row["gap_ms"]
+    for rank in (2, 3):
+        length, end, inputs, sync, after, draw = (
+            row[f"gap{rank}_{name}"] for name in ("ms", "end_ms", "inputs", "sync_age", "after_age", "draw_age"))
+        if row["swap_long"] < rank:
+            require(not (length or end or inputs or sync or after or draw))
+            continue
+        require(100 < length <= longest and end >= length and draw > 0)
+        require(not sync or sync >= draw)
+        require(not after or sync >= after >= draw)
+        longest = length
+
+
+def validate_visit_transition(prev, row):
+    # Packed integers can increase while an individual counter decreases.
+    for key in VISIT_COUNTS:
+        require(all(a <= b for a, b in zip(visit_counts(prev[key]), visit_counts(row[key]))))
+    require(all(prev[k] & row[k] == prev[k] for k in VISIT_DIRS))
+    require(all(prev[k] <= row[k] for k in ROUTE_COUNTS))
 
 
 def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
-    require(row["probe_mode"] in (1, 2) or
-            (fmt in ("CP23", "CP24") and row["probe_mode"] == 3 and row["probe_state"] in (3, 4, 6)))
+    if fmt == "CP25":
+        require(row["probe_mode"] == 4 and row["probe_state"] in (2, 3, 4, 6))
+        validate_visit(row)
+    else:
+        require(row["probe_mode"] in (1, 2) or
+                (fmt in ("CP23", "CP24") and row["probe_mode"] == 3 and row["probe_state"] in (3, 4, 6)))
     require(1 <= row["probe_state"] < len(PROBE_STATES))
     require(row["probe_reason"] < len(PROBE_REASONS) and row["probe_caps"] < 1 << len(PROBE_CAPS))
     require(row["probe_sent"] <= 32 and row["probe_up"] <= 1 and row["probe_active"] <= 1)
@@ -194,10 +243,10 @@ def validate_probe(row, fmt):
         require(not ups or sent > up)
         # Only UP can be retried. A failed DOWN or MOVE ends the drag.
         require(0 <= rejected - (ups - up) <= 1)
-    if fmt in ("CP23", "CP24"):
+    if fmt in ("CP23", "CP24", "CP25"):
         validate_display(row, BEFORE_FIELDS)
         validate_display(row, LIVE_FIELDS)
-    if fmt == "CP24":
+    if fmt in ("CP24", "CP25"):
         validate_coordinates(row)
 
 
@@ -271,7 +320,9 @@ class Pages:
         return [k for k in range(1, self.total + 1) if k not in self.parts]
 
     def add(self, text):
-        fmt, key, n, total, data = parse_page(text)
+        self.add_page(*parse_page(text))
+
+    def add_page(self, fmt, key, n, total, data):
         require(not self.key or (self.fmt, self.key, self.total) == (fmt, key, total),
                 "다른 테스트의 QR입니다. 한 번에 한 세션만 선택하세요.")
         require(self.parts.get(n, data) == data, f"{n}번 페이지가 서로 다릅니다. 초기화하고 다시 읽으세요.")
@@ -286,7 +337,9 @@ class Pages:
         require(f"{zlib.crc32(data):08X}" == self.key, "검사값이 일치하지 않습니다. 초기화 후 다시 읽으세요.")
         signature, version, flags, seconds, n, intervals, p95, p99, seq = HEADER.unpack_from(data)
         require(signature == self.fmt.encode("ascii") and version == 1 and not flags & ~3)
-        require(seconds in ((10,) if "probe_mode" in FORMATS[self.fmt] else (30, 60, 120)) and 1 <= n <= 121)
+        seconds_allowed = ((VISIT_PHASE_MS * len(VISIT_PHASES) // 1000,) if self.fmt == "CP25" else
+                           (10,) if "probe_mode" in FORMATS[self.fmt] else (30, 60, 120))
+        require(seconds in seconds_allowed and 1 <= n <= 121)
         require((intervals == 0 and p95 == p99 == -1) or (intervals > 0 and 0 <= p95 <= p99 <= 2501))
 
         fields = FORMATS[self.fmt]
@@ -294,7 +347,7 @@ class Pages:
         pos, end, last, rows = HEADER.size, 0, [0] * len(fields), []
         for _ in range(n):
             for start, width in ((0, 4), (32, 2), (48, 3), (72, 1), (80, 2), (96, 2),
-                                 (112, 3), (136, 2), (152, 2), (168, 1), (176, 3), (200, 3), (224, 3)):
+                                 (112, 3), (136, 2), (152, 2), (168, 1), (176, 3), (200, 3), (224, 3), (248, 4)):
                 if start == len(fields):
                     break
                 pos = read_group(data, pos, last, start, width)
@@ -312,11 +365,13 @@ class Pages:
                         require(row["probe_mode"] == last_probe["probe_mode"], "기록 중 터치 시험 방식이 바뀌었습니다.")
                         require(all(row[k] >= last_probe[k] for k in PROBE_COUNTERS if k in row),
                                 "터치 시험의 누적 횟수가 감소했습니다.")
-                        if self.fmt in ("CP23", "CP24"):
+                        if self.fmt in ("CP23", "CP24", "CP25"):
                             require(all(row[k] == last_probe[k] for k in BEFORE_FIELDS),
                                     "연결 전에 기록한 화면 정보가 바뀌었습니다.")
                             require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
-                        if self.fmt == "CP24":
+                        if self.fmt == "CP25":
+                            validate_visit_transition(last_probe, row)
+                        if self.fmt in ("CP24", "CP25"):
                             fixed = COORD_FIELDS[:21] if row["probe_mode"] == 1 else START_FIELDS
                             require(all(row[k] == last_probe[k] for k in fixed),
                                     "시험 시작 시점의 좌표 진단 결과가 바뀌었습니다.")
@@ -356,11 +411,49 @@ def scan_image(image):
     raise ValueError("QR을 찾지 못했습니다. 흰 여백까지 포함해 선명하게 촬영하세요.")
 
 
-def read_file(name):
+VIDEO_EXTENSIONS = (".mp4", ".mov", ".m4v")
+
+
+def scan_clip(path, hz=4):
+    """Decode only the local movie stream. Sample by presentation time, not frame index."""
+    try:
+        import av
+    except ImportError as exc:
+        raise ValueError("동영상을 읽으려면 분석기 전용 PyAV 모듈이 필요합니다.") from exc
+    require(1 <= hz <= 30, "영상 검사 속도는 초당 1~30장입니다.")
+    require(path.is_file(), "영상 파일을 찾지 못했습니다.")
+    hits = []
+    # Supply our own file handle, pin the MOV demuxer and disable external media references.
+    options = {"protocol_whitelist": "file", "enable_drefs": "0", "use_absolute_path": "0"}
+    with path.open("rb") as source, av.open(source, format="mov", options=options) as movie:
+        require(movie.streams.video, "동영상 트랙을 찾지 못했습니다.")
+        stream = movie.streams.video[0]
+        rate = float(stream.average_rate or 30)
+        next_time = None
+        for i, frame in enumerate(movie.decode(stream)):
+            t = frame.time if frame.time is not None else i / max(1, rate)
+            if next_time is not None and t < next_time - 1e-6:
+                continue
+            next_time = t + 1 / hz
+            require(frame.width * frame.height <= 65000000, "영상 해상도가 너무 큽니다.")
+            scale = min(1, 2400 / max(frame.width, frame.height))
+            image = frame.to_image(width=max(1, round(frame.width * scale)),
+                                   height=max(1, round(frame.height * scale)))
+            try:
+                hits.extend(scan_image(image))
+            except ValueError:
+                continue
+    require(hits, "영상에서 QR을 찾지 못했습니다. 페이지가 선명한 사진도 함께 선택하세요.")
+    return hits
+
+
+def read_file(name, hz=4):
     path = Path(name)
+    if path.suffix.lower() in VIDEO_EXTENSIONS:
+        return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP24 can use 254 lines of 614 characters plus CRLF and a UTF-8 BOM.
-        require(path.stat().st_size <= 160 * 1024, "텍스트 파일이 너무 큽니다.")
+        # CP25 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image
     if path.suffix.lower() in (".heic", ".heif"):

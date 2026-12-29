@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.24",
-      "versionCode": 26,
-      "summary": "IHU 3.2. Parked Screen check compares window targets and Start. CP24. Close Lysview. Rollback in Versions.",
+      "version": "0.1.25",
+      "versionCode": 27,
+      "summary": "IHU 3.2. One visit combines 5 manual swipes in 24 s and one CP25 QR set. Parked only. Close Lysview. Rollback in Versions.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.24.zip",
-      "size": 140222,
-      "sha256": "6020d7cb533c5e35386b4041475f5413ee707c6a98b10e3a81528f01e8727c1c",
+      "url": "packages/0x000000DB-0.1.25.zip",
+      "size": 143939,
+      "sha256": "91dfb0aea740e6db58ef4fa35e30f4bf94e49d02df959c914efd2da354fc4526",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.24",
+          "versionCode": 26,
+          "url": "packages/0x000000DB-0.1.24.zip",
+          "size": 140222,
+          "sha256": "6020d7cb533c5e35386b4041475f5413ee707c6a98b10e3a81528f01e8727c1c",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.23",
           "versionCode": 25,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.13.zip",
           "size": 93375,
           "sha256": "0168749eacb19ec7b15bd4af367520b1cc0c75ea44721a667df4fc1bc776eeb0",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.12",
-          "versionCode": 13,
-          "url": "packages/0x000000DB-0.1.12.zip",
-          "size": 89353,
-          "sha256": "2c0ae1be617bff40fbd607f27557498b281821d01ca0b9b70bbd8b13c59b4ae3",
           "ihu": [
             "3.2"
           ]

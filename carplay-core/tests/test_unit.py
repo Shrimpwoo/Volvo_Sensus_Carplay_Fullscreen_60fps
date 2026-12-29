@@ -57,6 +57,7 @@ def load_cases(name):
 load_cases("egl")
 load_cases("decoder")
 load_cases("route")
+load_cases("visit")
 load_cases("probe")
 NEW_CONNECT_STORIES = ("connect_three_four", "connect_initial_four", "connect_timeout", "connect_cancel",
                        "connect_replug", "connect_overlay", "connect_idle", "recordmixed14")
@@ -301,6 +302,8 @@ class PictureSignal:
     """The GUI timer can still run while an earlier queued picture signal is delayed."""
     delay = 77 if STORY == "latecallback" else 0
     update_ms, render_ms = (2, 5) if STORY == "route_qttiming" else (0, 0)
+    # Pairs of Qt synchronization and post-sync durations for the next draws.
+    split_costs = []
     view = None
     filters = {}
     due = None
@@ -646,7 +649,7 @@ def on_call(_uc, at, _size, _):
             else: assert files[arg(0)].lower() == ProbeInput.qt[symbol]
         elif symbol in ProbeInput.path:
             assert files[arg(0)].lower() == "coredll.dll" and current is gui and Car.phone()
-            assert STORY in (*SCREEN_CASES, *MANUAL_CASES), "Auto must not resolve additional CE APIs"
+            assert STORY in (*SCREEN_CASES, *MANUAL_CASES, *VISIT_CASES), "Auto must not resolve additional CE APIs"
         elif symbol in ProbeInput.functions or symbol in ProbeInput.display or symbol == "GetCurrentThreadId":
             assert files[arg(0)].lower() == "coredll.dll"
         if symbol in ProbeInput.missing.get(STORY, ()): r = 0
@@ -697,6 +700,7 @@ def on_call(_uc, at, _size, _):
     elif n == "?NotifyTouchEvent@IPI_DiPO@@SA?AW4IPI_RESULT@@EPAKK@Z":
         assert Car.interface, "IPILib without its object: the program would end here"
         Car.name_finger(arg(0), u32(arg(1)), arg(2))
+        if STORY == "probe_visit_nonzero" and len(Car.fingers) == 2: r = 7
     # the decoder
     elif n == "OMX_FreeHandle": dec = Decoder; assert dec.comp == arg(0); assert not any(dec.buffers.values()); dec.freed += 1; dec.use = ""
     elif n == "OMX_GetHandle":
@@ -799,7 +803,8 @@ def on_call(_uc, at, _size, _):
     elif n.startswith("?connect@"):
         signal = cstr(arg(2))[1:]
         connected = not ((STORY == "noswapsignal" and signal == "frameSwapped()") or
-                         (STORY == "route_nosyncsignal" and signal == "beforeSynchronizing()"))
+                         (STORY == "route_nosyncsignal" and signal == "beforeSynchronizing()") or
+                         (STORY == "probe_visit_no_after" and signal == "afterSynchronizing()"))
         if connected: links[signal] = (arg(3), cstr(arg(4))[1:], arg(5))
         w32(arg(0), int(connected)); r = arg(0)
     elif n.startswith("?startTimer"): timers[len(timers) + 1] = [arg(1), now + arg(1), arg(0)]; r = len(timers)
@@ -1176,7 +1181,11 @@ def advance(ms):
             updates = 0
             if "beforeSynchronizing()" in links:
                 emit("beforeSynchronizing()")
-                now += PictureSignal.render_ms
+            sync, draw = PictureSignal.split_costs.pop(0) if PictureSignal.split_costs else (0, PictureSignal.render_ms)
+            now += sync
+            if "afterSynchronizing()" in links:
+                emit("afterSynchronizing()")
+            now += draw
             emit("afterRendering()")
             if "frameSwapped()" in links and (STORY != "missingswaps" or len(fresh_frames()) % 2 == 0):
                 emit("frameSwapped()")
@@ -1960,7 +1969,7 @@ def export_qr():
     os.makedirs(out, exist_ok=True)
     total = props["resultPages"]
     limit = {"recordrecover21": 173, "recordrecover22": 181, "probe_restore": 230}.get(
-        STORY, 254 if STORY in PROBE_CASES else 156)
+        STORY, 287 if STORY in VISIT_CASES else 254 if STORY in PROBE_CASES else 156)
     check("a bounded nonempty result is available", 1 <= total <= limit, props)
     for page in range(1, total + 1):
         press(5, page)
@@ -2025,7 +2034,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2246,7 +2255,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
-                b"CP22": 176, b"CP23": 224, b"CP24": 248}
+                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280}
 
 
 def recordrecover16():

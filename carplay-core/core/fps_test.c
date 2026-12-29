@@ -8,11 +8,11 @@
 
 enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, FIELDS18 = 96,
        FIELDS19 = 112, GAP_START = 136, FIELDS20 = 152, FIELDS21 = 168, FIELDS22 = 176,
-       FIELDS23 = 224, CHUNK = 370,
+       FIELDS23 = 224, FIELDS24 = 248, CHUNK = 370,
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
        CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u, CP23 = 0x33325043u,
-       CP24 = 0x34325043u };
+       CP24 = 0x34325043u, CP25 = 0x35325043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -27,11 +27,13 @@ typedef struct {
     struct { int row[ROWS][FIELDS21]; u32 checksum; } cp21;
     struct { int row[ROWS][FIELDS22]; u32 checksum; } cp22;
     struct { int row[ROWS][FIELDS23]; u32 checksum; } cp23;
+    struct { int row[ROWS][FIELDS24]; u32 checksum; } cp24;
     struct { int row[ROWS][FPS_FIELDS]; u32 checksum; } current;
   } data;
 } recording;
 #define SLOT_BYTES(fields) (32u + ROWS * (fields) * 4u + 4u)
 typedef char size_check[sizeof(recording) == SLOT_BYTES(FPS_FIELDS) &&
+                        __builtin_offsetof(recording, data.cp24.checksum) == SLOT_BYTES(FIELDS24) - 4 &&
                         __builtin_offsetof(recording, data.cp23.checksum) == SLOT_BYTES(FIELDS23) - 4 &&
                         __builtin_offsetof(recording, data.cp22.checksum) == SLOT_BYTES(FIELDS22) - 4 &&
                         __builtin_offsetof(recording, data.cp21.checksum) == SLOT_BYTES(FIELDS21) - 4 &&
@@ -48,7 +50,7 @@ static recording session, saved;
 static u32 job, sequence;
 static int requested_page, disk_error;
 static HANDLE trigger;
-/* CP24 masks occupy 31 bytes per row. Only the duration delta can need
+/* CP25 masks occupy 35 bytes per row. Only the duration delta can need
  * four bytes. All other values stay in [-1, 1000000], so their largest
  * zig-zag delta is 2000002, below 2^21 (three LEB128 bytes). */
 #define WIRE_BYTES(fields) (20 + ROWS * ((fields) / 8 + 4 + ((fields) - 1) * 3))
@@ -61,10 +63,11 @@ _Static_assert(WIRE_BYTES(FIELDS22) <= 181 * CHUNK, "CP22 page limit");
 _Static_assert(FIELDS22 + 2 * DISPLAY_FIELDS == FIELDS23 &&
                sizeof result.display == 2 * DISPLAY_FIELDS * sizeof(int), "CP23 field count");
 _Static_assert(WIRE_BYTES(FIELDS23) <= 230 * CHUNK, "CP23 page limit");
-_Static_assert(FIELDS23 + PATH_FIELDS == FPS_FIELDS &&
+_Static_assert(FIELDS23 + PATH_FIELDS == FIELDS24 &&
                sizeof result.path == PATH_FIELDS * sizeof(int), "CP24 field count");
-_Static_assert(sizeof wire <= 254 * CHUNK, "CP24 page limit");
-enum { QR_CHARS = sizeof("CP24:FFFFFFFF:254:254:") - 1 + (CHUNK * 8 + 4) / 5 };
+_Static_assert(WIRE_BYTES(FIELDS24) <= 254 * CHUNK, "CP24 page limit");
+_Static_assert(FPS_FIELDS == FIELDS24 + 32 && sizeof wire <= 287 * CHUNK, "CP25 page limit");
+enum { QR_CHARS = sizeof("CP25:FFFFFFFF:287:287:") - 1 + (CHUNK * 8 + 4) / 5 };
 _Static_assert(QR_CHARS <= 620, "prefix and unpadded Base32 must fit test_qr_png");
 static u32 length, packet_id;
 
@@ -113,7 +116,8 @@ static int field_count(u32 magic)
   if (magic == CP21) return FIELDS21;
   if (magic == CP22) return FIELDS22;
   if (magic == CP23) return FIELDS23;
-  if (magic == CP24) return FPS_FIELDS;
+  if (magic == CP24) return FIELDS24;
+  if (magic == CP25) return FPS_FIELDS;
   return 0;
 }
 
@@ -129,6 +133,7 @@ static const int *row_at(const recording *r, u32 i)
   if (r->magic == CP21) return r->data.cp21.row[i];
   if (r->magic == CP22) return r->data.cp22.row[i];
   if (r->magic == CP23) return r->data.cp23.row[i];
+  if (r->magic == CP24) return r->data.cp24.row[i];
   return r->data.current.row[i];
 }
 
@@ -193,10 +198,13 @@ static int gap_ok(const int *v)
 
 /* The probe records totals since Start. A duration-only gap carries no
  * snapshot, so compare successive valid rows even when they straddle a gap. */
-static int probe_ok(const int *v, const int *prev, int screen_check)
+static int probe_ok(const int *v, const int *prev, int fields)
 {
   int mode = v[152];
-  if (mode < 1 || mode > (screen_check ? PROBE_SCREEN : 2) || v[153] < 1 || v[153] > 7 ||
+  if (fields == FPS_FIELDS) {
+    if (mode != PROBE_VISIT || (v[153] != 2 && v[153] != 3 && v[153] != 4 && v[153] != 6)) return 0;
+  } else if (mode < 1 || mode > (fields >= FIELDS23 ? PROBE_SCREEN : 2)) return 0;
+  if (v[153] < 1 || v[153] > 7 ||
       v[154] > 15 || v[155] > 255 || v[156] > 32 || v[157] > 1 ||
       v[166] > 1 || v[167] != (mode == 2 ? 22 : 0)) return 0;
   if (mode != 2 && (v[156] || v[157])) return 0;
@@ -298,13 +306,50 @@ static int path_ok(const int *v, const int *prev)
   if (mapped > raw || (mapped && !(flags & 2)) || !!(flags & 128) != (mapped == 21) ||
       !!(flags & 256) != (mapped && (flags & 4)) || p[17] > (flags & 256 ? mapped : 0)) return 0;
   if (!point_ok(p + 18, apis, flags) || !point_ok(p + 21, apis, flags) ||
-      (p[21] && (mode != 1 || !v[158]))) return 0;
+      (p[21] && ((mode != 1 && mode != PROBE_VISIT) || !v[158]))) return 0;
   if (prev) {
-    /* Only Screen check repeats the path. Start and the first manual
+    /* Screen check and visit repeat the path. Start and the first manual
      * press are latched, including across a duration-only gap. */
     const int *old = prev + FIELDS23;
-    for (int j = mode == PROBE_SCREEN ? 18 : 0; j < (old[21] ? PATH_FIELDS : 21); ++j)
+    for (int j = (mode == PROBE_SCREEN || mode == PROBE_VISIT) ? 18 : 0; j < (old[21] ? PATH_FIELDS : 21); ++j)
       if (old[j] != p[j]) return 0;
+  }
+  return 1;
+}
+
+/* Per-stage counts are four unsigned nibbles. A value of 15 is a
+ * lower bound. Totals, routing returns and masks are cumulative. */
+static int visit_ok(const int *v, const int *prev)
+{
+  static const int totals[] = {158, 160, 162, 163};
+  int sum[4] = {0}, saturated[4] = {0};
+  for (int i = 0; i < 6; ++i) {
+    int counts = v[248+i], dirs = v[254+i];
+    if (counts > 65535 || dirs > 31 || (dirs && !(counts & 15))) return 0;
+    if (prev && (prev[254+i] & ~dirs)) return 0;
+    for (int j = 0; j < 4; ++j) {
+      int n = (counts >> (4*j)) & 15;
+      if (prev && n < ((prev[248+i] >> (4*j)) & 15)) return 0;
+      sum[j] += n;
+      saturated[j] |= n == 15;
+    }
+  }
+  for (int j = 0; j < 4; ++j)
+    if (saturated[j] ? sum[j] > v[totals[j]] : sum[j] != v[totals[j]]) return 0;
+  if (v[260] + v[261] != v[163] || (prev && (v[260] < prev[260] || v[261] < prev[261]))) return 0;
+  if (v[262] > v[104] || v[263] + v[265] > v[107] || v[264] > v[108] || v[266] > v[108] ||
+      !timing_ok(v[262], v+263) || !timing_ok(v[262], v+265)) return 0;
+  if (v[267] && (!(v[137] & 4) || v[267]-1 < v[147] || v[267]-1 > v[146])) return 0;
+  int longest = v[136];
+  for (int rank = 2; rank <= 3; ++rank) {
+    const int *g = v + 268 + (rank-2)*6;
+    if (v[44] < rank) {
+      for (int j = 0; j < 6; ++j) if (g[j]) return 0;
+    } else {
+      if (g[0] <= 100 || g[0] > longest || g[1] < g[0] || !g[5] ||
+          (g[3] && g[3] < g[5]) || (g[4] && (g[4] > g[3] || g[4] < g[5]))) return 0;
+      longest = g[0];
+    }
   }
   return 1;
 }
@@ -323,7 +368,8 @@ static void read_slot(u32 index)
   u32 magic = session.magic;
   int fields = field_count(magic);
   if (!fields || bytes != SLOT_BYTES(fields) || !session.n || session.n > ROWS ||
-      (fields >= FIELDS21 ? session.seconds != FPS_PROBE_SECONDS : !normal_duration(session.seconds)) ||
+      (magic == CP25 ? session.seconds != FPS_VISIT_SECONDS :
+       fields >= FIELDS21 ? session.seconds != FPS_PROBE_SECONDS : !normal_duration(session.seconds)) ||
       session.hidden > 1 || (session.sequence & 1) != index ||
       session.sequence <= sequence || session.p95 < -1 || session.p99 < session.p95 || session.p99 > 2501 ||
       (magic == CP12 ? session.data.cp12.checksum : magic == CP13 ? session.data.cp13.checksum :
@@ -331,11 +377,14 @@ static void read_slot(u32 index)
        magic == CP18 ? session.data.cp18.checksum : magic == CP19 ? session.data.cp19.checksum :
        magic == CP20 ? session.data.cp20.checksum : magic == CP21 ? session.data.cp21.checksum :
        magic == CP22 ? session.data.cp22.checksum : magic == CP23 ? session.data.cp23.checksum :
-       session.data.current.checksum) !=
+       magic == CP24 ? session.data.cp24.checksum : session.data.current.checksum) !=
           crc32_data(&session, bytes - 4)) return;
   const int *first = 0, *previous = 0;
+  u32 span = 0;
   for (u32 i = 0; i < session.n; ++i) {
     const int *v = row_at(&session, i);
+    if (span >= session.seconds * 1000) return;
+    span += (u32)v[0];
     if (v[0] < 1 || v[0] > 3600000 || v[31] > 1000 || (v[0] > 2500) != (v[6] == -1)) return;
     for (int j = 1; j < fields; ++j)
       if (v[j] < -1 || v[j] > 1000000) return;
@@ -355,10 +404,11 @@ static void read_slot(u32 index)
     if (fields >= FIELDS19 && !schedule_ok(v)) return;
     if (!first) first = v;
     if (fields >= FIELDS20 && (v[112] != first[112] || !profile_ok(v) || !gap_ok(v))) return;
-    if (fields >= FIELDS21 && !probe_ok(v, previous, fields >= FIELDS23)) return;
+    if (fields >= FIELDS21 && !probe_ok(v, previous, fields)) return;
     if (fields >= FIELDS22 && !diagnostics_ok(v, previous)) return;
     if (fields >= FIELDS23 && !displays_ok(v, previous)) return;
-    if (magic == CP24 && !path_ok(v, previous)) return;
+    if (fields >= FIELDS24 && !path_ok(v, previous)) return;
+    if (magic == CP25 && !visit_ok(v, previous)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
     previous = v;
   }
@@ -435,7 +485,12 @@ static void describe(void)
         result.probe_up_attempts = fields >= FIELDS22 ? v[174] : -1;
         result.probe_rejected = fields >= FIELDS22 ? v[175] : -1;
         if (fields >= FIELDS23) memcpy(result.display, v + FIELDS22, sizeof result.display);
-        if (saved.magic == CP24) memcpy(result.path, v + FIELDS23, sizeof result.path);
+        result.probe_down = v[158];
+        result.probe_release = v[160];
+        result.probe_contacts = v[162];
+        result.probe_forwarded = v[163];
+        result.probe_nonzero = saved.magic == CP25 ? v[261] : -1;
+        if (fields >= FIELDS24) memcpy(result.path, v + FIELDS23, sizeof result.path);
       }
     }
     put_changes(v, last, ORIGINAL);
@@ -453,7 +508,8 @@ static void describe(void)
     if (fields >= FIELDS23)
       for (int j = FIELDS22; j < FIELDS23; j += DISPLAY_FIELDS)
         put_changes(v + j, last + j, DISPLAY_FIELDS);
-    if (saved.magic == CP24) put_changes(v + FIELDS23, last + FIELDS23, PATH_FIELDS);
+    if (fields >= FIELDS24) put_changes(v + FIELDS23, last + FIELDS23, PATH_FIELDS);
+    if (saved.magic == CP25) put_changes(v + FIELDS24, last + FIELDS24, FPS_FIELDS - FIELDS24);
   }
   result.avg10 = ms ? (int)((swaps * 10000 + ms / 2) / ms) : -1;
   result.partial = (u32)result.elapsed < saved.seconds * 1000;
@@ -479,7 +535,8 @@ static int export_page(int page)
                        saved.magic == CP20 ? "CP20:%08x:%03d:%03d:" :
                        saved.magic == CP21 ? "CP21:%08x:%03d:%03d:" :
                        saved.magic == CP22 ? "CP22:%08x:%03d:%03d:" :
-                       saved.magic == CP23 ? "CP23:%08x:%03d:%03d:" : "CP24:%08x:%03d:%03d:";
+                       saved.magic == CP23 ? "CP23:%08x:%03d:%03d:" :
+                       saved.magic == CP24 ? "CP24:%08x:%03d:%03d:" : "CP25:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -514,6 +571,7 @@ static DWORD worker(void *unused)
       u32 bytes = SLOT_BYTES(field_count(session.magic));
       u32 checksum = crc32_data(&session, bytes - 4);
       if (session.magic == CP20) session.data.cp20.checksum = checksum;
+      else if (session.magic == CP24) session.data.cp24.checksum = checksum;
       else session.data.current.checksum = checksum;
       saved = session;
       disk_error = !write_file(slot_name(session.sequence), &session, bytes);
@@ -569,7 +627,7 @@ void fps_command(int command, int value, int available)
     requested_page = value;
     launch(FPS_QR);
   } else if (command == 4 && (normal_duration(value) || value == -30 || value == -60 || value == -120 ||
-                              value == FPS_PROBE_SECONDS || value == -FPS_PROBE_SECONDS)) {
+                              value == FPS_VISIT_SECONDS || value == FPS_PROBE_SECONDS || value == -FPS_PROBE_SECONDS)) {
     if (!available || !trigger) { ui.error = 4; return; }
     ui.error = disk_error;
     ui.hidden = value < 0;
@@ -581,10 +639,10 @@ void fps_command(int command, int value, int available)
 static int elapsed;
 int fps_begin(int start_pressed)
 {
-  int probe = ui.duration == FPS_PROBE_SECONDS;
+  int probe = ui.duration == FPS_PROBE_SECONDS || ui.duration == FPS_VISIT_SECONDS;
   if (ui.state != FPS_ARMED || (probe || ui.duration == FPS_MANUAL_SECONDS) != !!start_pressed) return 0;
   memset(&session, 0, sizeof session);
-  session.magic = probe ? CP24 : CP20;
+  session.magic = ui.duration == FPS_VISIT_SECONDS ? CP25 : probe ? CP24 : CP20;
   session.seconds = ui.duration;
   session.hidden = ui.hidden;
   elapsed = 0;
@@ -598,7 +656,8 @@ void fps_capture(const int values[FPS_FIELDS])
 {
   if (ui.state != FPS_ACTIVE || values[0] <= 0 || session.n >= ROWS) return;
   int fields = field_count(session.magic);
-  int *v = session.magic == CP20 ? session.data.cp20.row[session.n] : session.data.current.row[session.n];
+  int *v = session.magic == CP20 ? session.data.cp20.row[session.n] :
+           session.magic == CP24 ? session.data.cp24.row[session.n] : session.data.current.row[session.n];
   ++session.n;
   v[0] = values[0] > 3600000 ? 3600000 : values[0];
   for (int i = 1; i < fields; ++i) {

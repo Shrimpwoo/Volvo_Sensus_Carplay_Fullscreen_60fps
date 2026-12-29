@@ -574,7 +574,7 @@ int screen_start_contact(u32 now, u32 down)
 static struct {
   u32 ready, end, wait, upload, submit, age, copy, y, uv, pairs;
   int waited, touching, direct, cpu, wide;
-  u32 synced, to_sync;
+  u32 synced, to_sync, paired, to_after;
   u32 path, stream, testable, route, number, received, decoded, valid, measurement, submitted;
   u32 published, drawn;
   update_request origin;
@@ -610,13 +610,24 @@ int screen_requested(int touching, u32 source, int slow_retry)
 /* Both callbacks run directly on the scene graph thread. Require the same
  * request at both edges. A later request cannot explain time already spent
  * synchronizing. Missing signals leave the original WAIT series intact. */
-static u32 sync_request, sync_tick;
+static u32 sync_request, sync_tick, after_request, after_tick;
 void screen_sync(void)
 {
   lock_in(&request_lock);
   sync_request = outstanding.id;
+  after_request = 0;
   lock_out(&request_lock);
   if (sync_request) sync_tick = GetTickCount();
+}
+
+/* A missing signal leaves the legacy sync-to-draw interval intact.
+ * Both Qt signals and draw are direct calls on the same rendering thread. */
+void screen_after_sync(void)
+{
+  if (sync_request && !after_request) {
+    after_tick = GetTickCount();
+    after_request = sync_request;
+  }
 }
 
 static u32 average(u32 total, u32 count) { return count ? (total + count / 2) / count : 0; }
@@ -649,13 +660,36 @@ void screen_egl_cost(int operation, u32 start, u32 elapsed)
 }
 #endif
 
-/* One bounded, same-swap snapshot per sample. Ages run backwards from
+/* The primary record retains all CP20 fields. CP25 also keeps two
+ * smaller records ranked by duration. Encoded ages reserve zero for
+ * unavailable signals. Keep the first sample on ties. */
+static void extra_gap(u32 ms, u32 end, u32 inputs, u32 sync, u32 after, u32 draw)
+{
+  u32 *row = times.extra_gaps[1];
+  if (ms <= row[0]) return;
+  if (ms > times.extra_gaps[0][0]) {
+    memcpy(row, times.extra_gaps[0], sizeof times.extra_gaps[0]);
+    row = times.extra_gaps[0];
+  }
+  row[0] = ms; row[1] = end; row[2] = inputs;
+  row[3] = sync; row[4] = after; row[5] = draw;
+}
+
+/* Ages run backwards from
  * the closing fresh swap, so 0 ms is meaningful even at tick rollover.
  * The latest buffer may have been published AFTER the original request. */
 static void describe_gap(u32 now, u32 delta, u32 inputs, u32 longest)
 {
   u32 *d = times.gap;
+  u32 after = pending.paired ? now - (pending.origin.first + pending.to_after) + 1 : 0;
+  if (delta <= d[0]) {
+    u32 sync = pending.synced ? now - (pending.origin.first + pending.to_sync) + 1 : 0;
+    extra_gap(delta, now - began, inputs, sync, after, now - pending.drawn + 1);
+    return;
+  }
+  if (d[0]) extra_gap(d[0], d[15], d[5], (d[1] & 4) ? d[10] + 1 : 0, times.gap_after_age, d[11] + 1);
   memset(d, 0, sizeof times.gap);
+  times.gap_after_age = 0;
   d[0] = delta;
   d[4] = longest;
   d[5] = inputs;
@@ -678,6 +712,7 @@ static void describe_gap(u32 now, u32 delta, u32 inputs, u32 longest)
     if (pending.synced) {
       d[1] |= 4u;
       d[10] = request - pending.to_sync;
+      times.gap_after_age = after;
     }
   }
   u32 age = now - __atomic_load_n(&heartbeat, __ATOMIC_RELAXED);
@@ -695,7 +730,7 @@ static void fps_swap_tick(u32 now)
     if (delta > times.max_swap_ms) times.max_swap_ms = delta;
     if (delta > 100) {
       ++times.swap_long;
-      if (delta > times.gap[0]) describe_gap(now, delta, inputs, longest);
+      describe_gap(now, delta, inputs, longest);
     }
     ++gaps.bins[delta > 2500 ? 2501 : delta];
     ++gaps.count;
@@ -806,6 +841,14 @@ void screen_swapped(void)
   if (pending.synced) {
     u32 before = pending.to_sync, after = pending.wait - before;
     ++times.sync_n;
+    if (pending.paired) {
+      u32 body = pending.to_after - pending.to_sync, post = pending.wait - pending.to_after;
+      ++times.after_n;
+      times.sync_body += body;
+      times.post_sync += post;
+      if (body > times.sync_body_max) times.sync_body_max = body;
+      if (post > times.post_sync_max) times.post_sync_max = post;
+    }
     if (before > 16) ++times.sync_gt16;
     if (before > 40) ++times.sync_gt40;
     times.sync_ms += before;
@@ -1197,6 +1240,9 @@ restore:
     pending.waited = request.id && pending.wait < 1000;
     pending.to_sync = sync_tick - request.first;
     pending.synced = same_request && pending.waited && pending.to_sync <= pending.wait;
+    pending.to_after = after_tick - request.first;
+    pending.paired = pending.synced && request.id == after_request &&
+                     pending.to_sync <= pending.to_after && pending.to_after <= pending.wait;
     pending.upload = upload_ms;
     pending.submit = end - t - upload_ms;
   }

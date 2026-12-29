@@ -4,57 +4,59 @@
  * From SPAppstore, view/shell.cpp, by way of SensusAuto and SensusMirror. The sequence follows sls13n's sensus-sdk.
  *
  * Built with ihu/toolchain.py and no Qt headers, so the object that receives Qt signals has its
- * meta-object written out by hand below (what moc would generate for a class with a signal and nine slots). */
+ * meta-object written out by hand below (what moc would generate for a class with a signal and ten slots). */
 #include "view.h"
 #include "fps_test.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
 static const struct {
-  QByteArrayData data[12];
-  char chars[88];
+  QByteArrayData data[13];
+  char chars[100];
 } shell_strings = {
   { /* offset = where the text starts, counted from its own entry */
-    { -1, 9, 0, 12 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
-    { -1, 6, 0, 12 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
-    { -1, 0, 0, 12 * 16 - 2 * 16 + 17 },      /* 2 "" */
-    { -1, 5, 0, 12 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
-    { -1, 7, 0, 12 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
-    { -1, 6, 0, 12 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
-    { -1, 9, 0, 12 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
-    { -1, 6, 0, 12 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
-    { -1, 4, 0, 12 * 16 - 8 * 16 + 56 },      /* 8 "came" */
-    { -1, 9, 0, 12 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
-    { -1, 9, 0, 12 * 16 - 10 * 16 + 71 },     /* 10 "onRelease" */
-    { -1, 6, 0, 12 * 16 - 11 * 16 + 81 },     /* 11 "onSync" */
+    { -1, 9, 0, 13 * 16 - 0 * 16 + 0 },       /* 0 "ViewShell" */
+    { -1, 6, 0, 13 * 16 - 1 * 16 + 10 },      /* 1 "onWill" */
+    { -1, 0, 0, 13 * 16 - 2 * 16 + 17 },      /* 2 "" */
+    { -1, 5, 0, 13 * 16 - 3 * 16 + 18 },      /* 3 "onDid" */
+    { -1, 7, 0, 13 * 16 - 4 * 16 + 24 },      /* 4 "onFrame" */
+    { -1, 6, 0, 13 * 16 - 5 * 16 + 32 },      /* 5 "onFull" */
+    { -1, 9, 0, 13 * 16 - 6 * 16 + 39 },      /* 6 "onCommand" */
+    { -1, 6, 0, 13 * 16 - 7 * 16 + 49 },      /* 7 "onDraw" */
+    { -1, 4, 0, 13 * 16 - 8 * 16 + 56 },      /* 8 "came" */
+    { -1, 9, 0, 13 * 16 - 9 * 16 + 61 },      /* 9 "onPicture" */
+    { -1, 9, 0, 13 * 16 - 10 * 16 + 71 },     /* 10 "onRelease" */
+    { -1, 6, 0, 13 * 16 - 11 * 16 + 81 },     /* 11 "onSync" */
+    { -1, 11, 0, 13 * 16 - 12 * 16 + 88 },    /* 12 "onAfterSync" */
   },
-  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture\0onRelease\0onSync"
+  "ViewShell\0onWill\0\0onDid\0onFrame\0onFull\0onCommand\0onDraw\0came\0onPicture\0onRelease\0onSync\0onAfterSync"
 };
 
 static const unsigned shell_data[] = {
   7,        /* revision */
   0,        /* class name */
   0, 0,     /* class info */
-  10, 14,   /* methods: count, offset */
+  11, 14,   /* methods: count, offset */
   0, 0,     /* properties */
   0, 0,     /* enums */
   0, 0,     /* constructors */
   0,        /* flags */
   1,        /* signal count */
   /* the signal, which has to be first: name, argc, parameters, tag, flags (public signal) */
-  8, 0, 64, 2, 0x06,
+  8, 0, 69, 2, 0x06,
   /* slots: the same, flags (public slot) */
-  1, 0, 65, 2, 0x0a,
-  3, 0, 66, 2, 0x0a,
-  4, 0, 67, 2, 0x0a,
-  5, 0, 68, 2, 0x0a,
-  6, 0, 69, 2, 0x0a,
-  7, 0, 70, 2, 0x0a,
-  9, 0, 71, 2, 0x0a,
-  10, 0, 72, 2, 0x0a,
-  11, 0, 73, 2, 0x0a,
+  1, 0, 70, 2, 0x0a,
+  3, 0, 71, 2, 0x0a,
+  4, 0, 72, 2, 0x0a,
+  5, 0, 73, 2, 0x0a,
+  6, 0, 74, 2, 0x0a,
+  7, 0, 75, 2, 0x0a,
+  9, 0, 76, 2, 0x0a,
+  10, 0, 77, 2, 0x0a,
+  11, 0, 78, 2, 0x0a,
+  12, 0, 79, 2, 0x0a,
   /* parameters: return type only (QMetaType::Void) */
-  43, 43, 43, 43, 43, 43, 43, 43, 43, 43,
+  43, 43, 43, 43, 43, 43, 43, 43, 43, 43, 43,
   0
 };
 
@@ -118,8 +120,8 @@ public:
     id = QObject::qt_metacall(c, id, a);
     if (id < 0) return id;
     if (c == QMetaObject::InvokeMetaMethod) {
-      if (id < 10) shell_static_metacall(this, c, id, a);
-      id -= 10;
+      if (id < 11) shell_static_metacall(this, c, id, a);
+      id -= 11;
     }
     return id;
   }
@@ -369,12 +371,14 @@ public:
   bool manualTest(int state) const
   {
     const fps_view *v = fps_status();
-    return (v->duration == FPS_MANUAL_SECONDS || v->duration == FPS_PROBE_SECONDS) && v->state == state;
+    return (v->duration == FPS_MANUAL_SECONDS || v->duration == FPS_PROBE_SECONDS ||
+            v->duration == FPS_VISIT_SECONDS) && v->state == state;
   }
 
   bool probeActive() const
   {
-    return probeMode && fps_status()->state == FPS_ACTIVE && fps_status()->duration == FPS_PROBE_SECONDS;
+    return probeMode && fps_status()->state == FPS_ACTIVE &&
+           fps_status()->duration == (probeMode == PROBE_VISIT ? FPS_VISIT_SECONDS : FPS_PROBE_SECONDS);
   }
 
   void probeBeat(unsigned now, int stop = 0)
@@ -383,9 +387,21 @@ public:
     if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
     carplay_probe_tick(now, stop);
     int p[24];
-    carplay_probe_snapshot(p);
+    carplay_probe_snapshot(p, 0);
     updateProperty("probeReason", p[2], probeReason);
     updateProperty("probeState", p[1], probeState);
+  }
+
+  /* Preserve the last interval even on an early STOP. Leave the other
+   * ten-second probes' recording and recovery semantics unchanged. */
+  void finishStoppedVisit(unsigned now)
+  {
+    if (probeMode != PROBE_VISIT || !probeActive() || probeState != 6) return;
+    unsigned dt = now - sampleTime;
+    if (!dt) dt = 1;
+    readSample(now, dt <= 2500 ? dt : 0, dt);
+    fps_finish();
+    publishTest();
   }
 
   void publishTest()
@@ -406,6 +422,11 @@ public:
       set("resultProbeReason", v->probe_reason);
       set("resultProbeSent", v->probe_sent);
       set("resultProbeUp", v->probe_up);
+      set("resultProbeDown", v->probe_down);
+      set("resultProbeRelease", v->probe_release);
+      set("resultProbeContacts", v->probe_contacts);
+      set("resultProbeForwarded", v->probe_forwarded);
+      set("resultProbeNonzero", v->probe_nonzero);
       set("resultProbeApis", v->probe_apis);
       set("resultProbeChecks", v->probe_checks);
       set("resultProbeRoute", v->probe_route);
@@ -463,7 +484,7 @@ public:
   {
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
-    if (what != 3 && what != 9 && what != 11) LOG("[view] command %d, %d", what, v);
+    if (what != 3 && what != 9 && what != 11 && what != 12) LOG("[view] command %d, %d", what, v);
     if (what == 1 && v == 1) {
       carplay_resize();                                /* worker checks the disconnected state again */
       lastRestore = carplay_restore_status();
@@ -484,14 +505,18 @@ public:
         touchEnd = GetTickCount();
       }
     }
-    else if (what == 11 && v > 0 && probeMode == 1 && probeActive() && pressed && !livePath[21] &&
+    else if (what == 12 && probeMode == PROBE_VISIT && probeActive() && pressed) {
+      carplay_probe_direction(v);
+    }
+    else if (what == 11 && v > 0 && (probeMode == 1 || probeMode == PROBE_VISIT) &&
+             probeActive() && pressed && !livePath[21] &&
              !changing && allowed && shown && last.layoutState == 4 && !screen_direct_status() &&
              carplay_link == LINK_PHONE && carplay_live == LIVE_YES && localPoint(v - 1, false)) {
       /* QML already delivered the ordinary map press. Observe only the
        * first held press in the manual drag phase, never a later retry. */
       int sample[24];
-      carplay_probe_snapshot(sample);
-      if (sample[1] == 2 && sample[6] == 1 && sample[14]) {
+      carplay_probe_snapshot(sample, 0);
+      if ((sample[1] == 2 || (probeMode == PROBE_VISIT && sample[1] == 3)) && sample[6] == 1 && sample[14]) {
         probe_identity id = probeIdentity();
         carplay_probe_compare(&id, (v - 1) & 1023, (v - 1) >> 10, livePath + 21);
       }
@@ -506,11 +531,11 @@ public:
              carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       preflight();
     }
-    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN) && hasProbe && last.layoutState == 4 &&
+    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN || v == PROBE_VISIT) && hasProbe && last.layoutState == 4 &&
              !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       /* Separate reservation from the ordinary duration and Start commands.
        * The local hold-to-start is required once more on the connected map. */
-      fps_command(4, FPS_PROBE_SECONDS, carplay_size == 1 || carplay_size == 2);
+      fps_command(4, v == PROBE_VISIT ? FPS_VISIT_SECONDS : FPS_PROBE_SECONDS, carplay_size == 1 || carplay_size == 2);
       if (fps_status()->state == FPS_ARMED) {
         /* A previous Refresh can belong to a different connection. */
         probe_identity id = probeIdentity();
@@ -524,9 +549,14 @@ public:
       }
       publishTest();
     }
-    else if (what == 9 && !v && probeActive()) probeBeat(GetTickCount(), 6);
+    else if (what == 9 && !v && probeActive()) {
+      unsigned now = GetTickCount();
+      probeBeat(now, 6);
+      finishStoppedVisit(now);
+    }
     else if ((what == 4 || what == 5) && open() && carplay_link == LINK_READY && carplay_live <= LIVE_NO) {
-      if (what == 4 && (v == FPS_PROBE_SECONDS || v == -FPS_PROBE_SECONDS)) return;
+      if (what == 4 && (v == FPS_PROBE_SECONDS || v == -FPS_PROBE_SECONDS ||
+                        v == FPS_VISIT_SECONDS || v == -FPS_VISIT_SECONDS)) return;
       bool manual = v == FPS_MANUAL_SECONDS || v == -FPS_MANUAL_SECONDS;
       fps_command(what, v, hasCounter && (!manual || hasStart) && (carplay_size == 1 || carplay_size == 2));
       publishTest();
@@ -806,17 +836,27 @@ private:
       values[134] = (int)s.sync_gt16; values[135] = (int)s.sync_gt40;
       for (int i = 0; i < 16; ++i) values[136 + i] = (int)s.gap[i];
       if (probeActive()) {
-        carplay_probe_snapshot(values + 152);
+        carplay_probe_snapshot(values + 152, probeMode == PROBE_VISIT ? values + 248 : 0);
+        if (probeMode == PROBE_VISIT) {
+          values[262] = s.after_n;
+          values[263] = s.sync_body;
+          values[264] = s.sync_body_max;
+          values[265] = s.post_sync;
+          values[266] = s.post_sync_max;
+          values[267] = s.gap_after_age;
+          for (int i = 0; i < 12; ++i) values[268+i] = s.extra_gaps[i/6][i%6];
+        }
         if (probeSyncId) values[169] |= 8;
-        /* Preserve Start in the first row. Only the read-only mode polls
-         * again. Never add diagnostic work to an automatic drag. */
-        if (probeMode == PROBE_SCREEN && recordedStart &&
+        /* Preserve Start. Repeat the read-only path checks during rest
+         * windows, keeping them off the guided swipe and Auto paths. */
+        if ((probeMode == PROBE_SCREEN || (probeMode == PROBE_VISIT &&
+             (now - testStarted < 4000 || now - testStarted >= 20000))) && recordedStart &&
             (values[153] == 3 || values[153] == 4) && elapsed &&
             !changing && shown && last.layoutState == 4 &&
             carplay_link == LINK_PHONE && carplay_live == LIVE_YES)
           readDisplay(probeIdentity(), 0, now - testStarted, liveDisplay, livePath);
         if (elapsed) recordedStart = true;
-        static_assert(FPS_FIELDS == 176 + 2 * DISPLAY_FIELDS + PATH_FIELDS, "CP24");
+        static_assert(FPS_FIELDS == 176 + 2 * DISPLAY_FIELDS + PATH_FIELDS + 32, "CP25");
         for (int i = 0; i < DISPLAY_FIELDS; ++i) {
           values[176 + i] = beforeDisplay[i];
           values[176 + DISPLAY_FIELDS + i] = liveDisplay[i];
@@ -887,7 +927,10 @@ private:
       if (gap > maxBeatGap) maxBeatGap = gap;
       lastBeat = now;
       if (fps_status()->state == FPS_ACTIVE) screen_beat(now);
-      if (probeActive()) probeBeat(now);
+      if (probeActive()) {
+        probeBeat(now);
+        finishStoppedVisit(now);
+      }
       if (manualTest(FPS_ACTIVE)) manualBeat(now);
     }
     requestLatest(REQUEST_TIMER);
@@ -982,6 +1025,7 @@ static void shell_static_metacall(QObject *o, QMetaObject::Call c, int id, void 
   else if (id == 7) s->onPicture();
   else if (id == 8) screen_release();
   else if (id == 9) s->onSync();
+  else if (id == 10) screen_after_sync();
   else if (id == 0) QMetaObject::activate(o, &shell_meta, 0, 0);
 }
 
@@ -1035,6 +1079,7 @@ ViewShell *shell_start(QQuickView *view)
     bool release = link_signal(view->object(), "2sceneGraphInvalidated()", shell, "1onRelease()", "sceneGraphInvalidated", Qt::DirectConnection);
     screen_lifecycle(release && shell->swapConnected);
     link_signal(view->object(), "2beforeSynchronizing()", shell, "1onSync()", "beforeSynchronizing", Qt::DirectConnection);
+    link_signal(view->object(), "2afterSynchronizing()", shell, "1onAfterSync()", "afterSynchronizing", Qt::DirectConnection);
     link_signal(view->object(), "2afterRendering()", shell, "1onDraw()", "afterRendering", Qt::DirectConnection);
   }
   if (sysui) {

@@ -18,7 +18,7 @@ PROBE_CASES = (
     "probe_preflight", "probe_missing_id", "probe_zero_id", "probe_hwnd", "probe_foreign_hwnd",
     "probe_no_id", "probe_no_owner", "probe_no_metrics", "probe_no_key", "probe_no_foreground",
     "probe_dialog", "probe_conflict", "probe_no_qt", "probe_zero_owner", "recordrecover21", "recordrecover22",
-    "recordrecover24", "probe_reject_all", "probe_1x1", "probe_geometry_change", *SCREEN_CASES,
+    "recordrecover24", "probe_reject_all", "probe_1x1", "probe_geometry_change", *SCREEN_CASES, *VISIT_CASES,
 )
 if BUILD_DIRECT:
     EGL_CASES += PROBE_CASES
@@ -43,6 +43,7 @@ class ProbeInput:
         "probe_no_qt": (qt_id, win_id), "probe_missing_id": (ce_id,), "probe_hwnd": (ce_id, qt_id),
         "probe_foreign_hwnd": (ce_id, qt_id), "probe_no_id": (ce_id, qt_id, win_id),
         "probe_1x1": (ce_id,), "probe_screen_1x1": (ce_id,), "probe_manual_1x1": (ce_id,),
+        **dict.fromkeys(VISIT_CASES, (ce_id,)),
         "probe_screen_missing": path, "probe_screen_no_hwnd": (win_id,),
         "probe_screen_absent": ("GetSystemMetrics", "ReleaseDC", "GetWindowRect", geometry[1],
                                 "SendInput", "GetForegroundWindow", "WindowFromPoint", "GetWindowThreadProcessId"),
@@ -58,13 +59,14 @@ class ProbeInput:
 
     @classmethod
     def offset(cls):
+        if STORY in VISIT_CASES: return 3, 24
         if STORY == "probe_screen_change" and now >= cls.transition: return 12, 24
         if STORY in MANUAL_CASES: return 8, 4
         return {"probe_screen_offset": (-6, 9), "probe_screen_kinds": (11, -17)}.get(STORY, (0, 0))
 
     @classmethod
     def path_call(cls, api):
-        assert current is gui and Car.phone() and STORY in (*SCREEN_CASES, *MANUAL_CASES)
+        assert current is gui and Car.phone() and STORY in (*SCREEN_CASES, *MANUAL_CASES, *VISIT_CASES)
         assert arg(0) == 0x123 and arg(1)
         cls.path_reads += 1
         if api == "GetClientRect":
@@ -93,6 +95,7 @@ class ProbeInput:
     def window_at(cls, x, y):
         assert current is gui and Car.phone()
         cls.point_reads += 1
+        if STORY in VISIT_CASES: return 0
         dx, dy = cls.offset()
         if (x, y) == (82, 88) or (x - dx, y - dy) == (82, 88):
             assert STORY in (*SCREEN_CASES, *MANUAL_CASES)
@@ -126,6 +129,7 @@ class ProbeInput:
             return 0x123
         if api in cls.geometry:
             assert current is gui and arg(0)
+            if STORY in VISIT_CASES: return (3, 24, 768, 1024)[cls.geometry.index(api)]
             values = {"probe_screen_offset": (-6, 3, 750, 1018), "probe_screen_invalid": (0, 0, -1, 65536)}
             return values.get(STORY, (0, 0, 768, 1024))[cls.geometry.index(api)]
         if api in cls.display:
@@ -138,6 +142,7 @@ class ProbeInput:
             if api == "GetDeviceCaps":
                 assert arg(0) == cls.dc != 0
                 if STORY == "probe_screen_invalid": return 0
+                if STORY in VISIT_CASES: return 1
                 if STORY == "probe_screen_change" and now < cls.transition: return 1
                 return {8: 768, 10: 1024}[arg(1)]
             if api == "ReleaseDC":
@@ -147,11 +152,12 @@ class ProbeInput:
                 return 1
             assert api == "GetWindowRect" and arg(0) == 0x123 and arg(1)
             rect = {"probe_screen_offset": (-8, 5, 752, 1015), "probe_screen_invalid": (5, 5, 4, 50)}
+            if STORY in VISIT_CASES: rect[STORY] = (0, 0, 774, 1051)
             w32(arg(1), *rect.get(STORY, (0, 0, 768, 1024)))
             return 1
         if api == "GetSystemMetrics":
             cls.metric_reads += 1
-            if STORY in ("probe_1x1", "probe_screen_1x1", "probe_manual_1x1") or (
+            if STORY in ("probe_1x1", "probe_screen_1x1", "probe_manual_1x1", *VISIT_CASES) or (
                     STORY in ("probe_screen_change", "probe_geometry_change") and not Car.phone()):
                 return 1
             if STORY == "probe_screen_invalid": return (0, 65536)[arg(0)]
@@ -171,7 +177,8 @@ class ProbeInput:
             return {"probe_held": 0xFFFF8000, "probe_held_zero": 0x8000}.get(STORY, 0)
 
         assert api == "SendInput" and arg(0) == 1 and arg(2) == 28
-        assert STORY not in ("probe_preflight", "probe_1x1", "probe_geometry_change", *SCREEN_CASES, *MANUAL_CASES)
+        assert STORY not in ("probe_preflight", "probe_1x1", "probe_geometry_change",
+                             *SCREEN_CASES, *MANUAL_CASES, *VISIT_CASES)
         assert props["testState"] == 2
         kind, x, y, data, flags, tick, extra = struct.unpack("<7I", uc.mem_read(arg(1), 28))
         assert kind == data == tick == extra == 0
@@ -397,7 +404,7 @@ def path_result(rows, mode):
 
 def probe_run():
     p = ProbeInput
-    mode = 3 if STORY in SCREEN_CASES else 1 if STORY in MANUAL_CASES else 2
+    mode = 4 if STORY in VISIT_CASES else 3 if STORY in SCREEN_CASES else 1 if STORY in MANUAL_CASES else 2
     start(); place(4); advance(900)
     if STORY in ("probe_no_owner", "probe_conflict", "probe_hwnd", "probe_missing_id", "probe_dialog",
                  "probe_screen_1x1", "probe_1x1"):
@@ -406,14 +413,14 @@ def probe_run():
         check("disconnected checks give the same identity verdict without starting a test",
               now_is("testState", "preflightReason") == (0, reason)
               and not p.attempts, props)
-    press(4, 10); press(4, -10)
+    press(4, 10); press(4, -10); press(4, 24); press(4, -24)
     check("ordinary duration commands cannot arm a probe", props["testState"] == 0, props)
     press(7, 3)  # probe must select the baseline, independent of the previous FPS profile
     press(8, mode)
     press(8, 1 if mode == 2 else 2)  # cannot change a reservation in place
     press(9, 1)  # disconnected
     check("the probe is armed and waits for live video",
-          now_is("testState", "testDuration", "probeMode") == (1, 10, mode), props)
+          now_is("testState", "testDuration", "probeMode") == (1, 24 if mode == 4 else 10, mode), props)
     if STORY == "probe_cancel": press(4, 0)
     advance(1300); Car.connect(); advance(1200); live(); advance(1600)
     check("direct video is active", Share.fresh and all(d for _, d in Share.fresh))
@@ -438,6 +445,8 @@ def probe_run():
     advance(1200)
     check("no input in countdown and no Start tap sent to the phone",
           props["testState"] == 2 and not (p.attempts or Car.touches or Car.fingers), props)
+    if mode == 4:
+        return visit_run(started)
 
     initial_reads = p.path_reads
     if STORY in ("probe_countdown_stop", "probe_screen_stop"):
@@ -606,5 +615,5 @@ def probe_run():
 
 
 for probe_case in PROBE_CASES:
-    if probe_case not in ("probe_restore", "recordrecover21", "recordrecover22", "recordrecover24", "probe_preflight"):
+    if probe_case not in ("probe_restore", "recordrecover21", "recordrecover22", "recordrecover24", "recordrecover25", "probe_preflight"):
         globals()[probe_case] = probe_run

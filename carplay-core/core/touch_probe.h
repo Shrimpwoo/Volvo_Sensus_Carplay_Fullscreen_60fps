@@ -38,6 +38,7 @@ static struct {
   u32 origin, first, last, gui, previous, worker_at, contact_tick;
   HWND window, own_window;
   int needs_up;
+  int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
 } probe;
 
 static void probe_load(void)
@@ -387,6 +388,31 @@ static void probe_watch(u32 now)
   lock_out(&probe_lock);
 }
 
+/* Six four-second windows. Derive the bucket from the observation tick,
+ * even if a delayed GUI beat makes the visible cue change a little late.
+ * Each nibble saturates at 15, while the original totals remain exact. */
+static int visit_stage(u32 tick)
+{
+  u32 i = (tick - probe.origin) / 4000;
+  return i < 6 ? (int)i : 5;
+}
+
+static void visit_count(u32 tick, int shift)
+{
+  if (probe.mode != PROBE_VISIT) return;
+  int *word = probe.visit_counts + visit_stage(tick);
+  if (((*word >> shift) & 15) < 15) *word += 1 << shift;
+}
+
+void carplay_probe_direction(int bit)
+{
+  if (bit != 1 && bit != 2 && bit != 4 && bit != 8 && bit != 16) return;
+  lock_in(&probe_lock);
+  if (probe.mode == PROBE_VISIT && probe.held && probe.state < P_DONE)
+    probe.visit_dirs[probe.press_stage] |= bit;
+  lock_out(&probe_lock);
+}
+
 /* Count only new eligible contact candidates after Start and outside
  * the reserved control. A routing call is not an iPhone acknowledgement. */
 static void probe_contact(u32 down)
@@ -394,6 +420,7 @@ static void probe_contact(u32 down)
   lock_in(&probe_lock);
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
+    visit_count(down, 8);
     probe.contact_tick = down;
     if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN || (probe.mode == 2 && probe.contacts > 1))
       probe_stop(GetTickCount(), P_EXTRA);
@@ -401,10 +428,15 @@ static void probe_contact(u32 down)
   lock_out(&probe_lock);
 }
 
-static void probe_forward(u32 down)
+static void probe_forward(u32 down, int result)
 {
   lock_in(&probe_lock);
-  if ((int)(down - probe.origin) > 0) ++probe.forwarded;
+  if ((int)(down - probe.origin) > 0) {
+    ++probe.forwarded;
+    visit_count(down, 12);
+    if (result) ++probe.route_nonzero;
+    else ++probe.route_zero;
+  }
   lock_out(&probe_lock);
 }
 
@@ -415,7 +447,7 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_re
   lock_in(&probe_lock);
   memset(&probe, 0, sizeof probe);
   probe.mode = mode;
-  probe.state = mode == PROBE_SCREEN ? P_OBSERVE : P_COUNT;
+  probe.state = mode == PROBE_SCREEN || mode == PROBE_VISIT ? P_OBSERVE : P_COUNT;
   probe.origin = now;
   probe.gui = gui;
   probe.info = info;
@@ -430,7 +462,7 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_re
   /* A failed recheck at arm time can veto Auto, never authorize it. */
   if (mode == 2 && arm_reason) {
     probe_stop(now, arm_reason);
-  } else if (mode != PROBE_SCREEN) {
+  } else if (mode != PROBE_SCREEN && mode != PROBE_VISIT) {
     int target = info.reason ? info.reason : probe_target(-1);
     if (mode == 2) {
       if (target) probe_stop(now, target);
@@ -447,7 +479,12 @@ void carplay_probe_note(int event)
   if (event == PROBE_PRESS) {
     ++probe.down_n;
     probe.held = 1;
-    if (probe.mode == 1 && !probe.first) probe.first = now - probe.origin;
+    if (probe.mode == PROBE_VISIT) {
+      probe.press_stage = visit_stage(now);
+      visit_count(now, 0);
+    }
+    if ((probe.mode == 1 || probe.mode == PROBE_VISIT) && probe.down_n == 1)
+      probe.first = now - probe.origin;
     if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN ||
         (probe.mode == 2 && (probe.down_n > 1 || !probe.sent)))
       probe_stop(now, P_EXTRA);
@@ -455,12 +492,13 @@ void carplay_probe_note(int event)
     ++probe.move_n;
   } else {
     probe.held = 0;
-    if (probe.mode == 1) probe.last = now - probe.origin;
+    if (probe.mode == 1 || probe.mode == PROBE_VISIT) probe.last = now - probe.origin;
     if (event == PROBE_CANCEL) {
       ++probe.cancel_n;
       probe_stop(now, P_CANCEL);
     } else {
       ++probe.release_n;
+      visit_count(now, 4);
       if (probe.needs_up) probe_stop(now, P_EXTRA);
     }
   }
@@ -474,6 +512,15 @@ static void probe_step(u32 now)
   if (!probe_owned(now)) { probe_stop(now, P_OWNER); return; }
   if (probe.mode == PROBE_SCREEN) {
     if (elapsed >= 10000) probe.state = P_DONE;
+    return;
+  }
+  /* One visit records real input even during rest or when a cue is missed.
+   * It cannot fall through to the automatic path. */
+  if (probe.mode == PROBE_VISIT) {
+    if (elapsed >= FPS_VISIT_SECONDS * 1000u) {
+      if (probe.held) probe_stop(now, P_HELD);
+      else probe.state = P_DONE;
+    } else probe.state = elapsed >= 4000 && elapsed < 20000 ? P_DRAG : P_OBSERVE;
     return;
   }
   if (elapsed < 2000) {
@@ -542,7 +589,7 @@ void carplay_probe_tick(u32 now, int stop_reason)
   lock_out(&probe_lock);
 }
 
-void carplay_probe_snapshot(int *v)
+void carplay_probe_snapshot(int *v, int *visit)
 {
   lock_in(&probe_lock);
   v[0] = probe.mode; v[1] = probe.state; v[2] = probe.reason; v[3] = probe.caps;
@@ -553,6 +600,14 @@ void carplay_probe_snapshot(int *v)
   v[16] = probe.info.apis; v[17] = probe.info.checks; v[18] = probe.info.route;
   v[19] = probe.info.width; v[20] = probe.info.height;
   v[21] = probe.attempts; v[22] = probe.up_attempts; v[23] = probe.rejected;
+  if (visit) {
+    for (int i = 0; i < 6; ++i) {
+      visit[i] = probe.visit_counts[i];
+      visit[i + 6] = probe.visit_dirs[i];
+    }
+    visit[12] = probe.route_zero;
+    visit[13] = probe.route_nonzero;
+  }
   lock_out(&probe_lock);
 }
 

@@ -535,7 +535,7 @@ tell(car=1, live=0); tap("fpsTest"); place(3)
 check("home dismisses the menu", not panel.isVisible() and entry.isVisible())
 place(4); check("the menu stays closed when the layout returns", not panel.isVisible())
 
-# The ten-second trial is independent of the three FPS presets. Never
+# Touch trials are independent of the three FPS presets. Never
 # infer a map response from the OS or the Qt event count.
 commands.clear()
 probe = part("probePanel")
@@ -554,9 +554,10 @@ def preflight(reason, *, apis=1023, flags=23, route=1, size=(768, 1024)):
 
 tap("fpsTest"); tap("probeEntry")
 did("opening touch setup only requests a read-only check", (10, 1))
-check("fresh touch trial defaults to manual and unconfirmed",
-      probe.isVisible() and panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
-look("Touch test - manual")
+check("fresh touch trial defaults to the guided session without consent",
+      probe.isVisible() and panel.property("probeChoice") == 4 and not probe_arm.isEnabled()
+      and "No automatic input" in probe_text("Outcome") and "Lift" in probe_text("Guide"))
+look("One visit - setup")
 tap("probeArm"); did("cannot arm with parked box empty")
 tap("probeParked"); check("confirmation enables just this choice", probe_arm.isEnabled())
 tap("probeAuto"); check("auto requires fresh confirmation", not probe_arm.isEnabled())
@@ -617,7 +618,8 @@ check("interrupted approval requires fresh consent", not probe_arm.isEnabled())
 tap("probeParked"); tap("testBack"); tap("probeEntry")
 did("each setup visit makes a fresh check", (10, 1))
 check("back forgets both confirmation and auto selection",
-      panel.property("probeChoice") == 1 and not probe_arm.isEnabled() and "not checked" in probe_text("Result"))
+      panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
+tap("probeManual"); look("Touch test - manual")
 preflight(1, apis=1022)
 tap("probeParked"); tap("probeArm"); did("manual arms once without FPS commands", (8, 1))
 check("arm clears the parked consent", not probe.isVisible() and not panel.property("parked"))
@@ -769,8 +771,11 @@ connected = [4095, 768, 1024, 768, 1024, origin, origin, 768, 1024, origin, orig
              origin + 10, origin + 56, 748, 856, origin, origin, 768, 1024, 63, 21, 9033]
 display(0, before)
 preflight(3, flags=30, route=2, size=(1, 1))
+check("1 x 1 does not replace One visit or silently arm a test",
+      panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
+tap("probeScreen")
 look("Screen check - setup")
-check("one by one recommends a read-only check without arming it",
+check("the independent read-only check remains available",
       panel.property("probeChoice") == 3 and not probe_arm.isEnabled() and "Auto blocked" in probe_text("Result")
       and "1 × 1" in probe_text("Outcome") and "10 s" in probe_text("Guide"))
 tap("probeInfo"); look("Screen check - unplugged")
@@ -912,6 +917,107 @@ check("older Screen check Details still opens Display", part("probeDisplay").isV
 display(1, [0] * 24); display(2, [0] * 24)
 check("a legacy result cannot inherit a previous display comparison", not part("probeSwitch").isVisible()
       and not part("probeDisplay").isVisible() and part("probeChecks").isVisible())
+
+# CP25. Guided swipes remain independent of the 1 x 1 Auto restriction.
+tap("testBack"); tap("probeEntry"); did("one visit starts only a disconnected check", (10, 1))
+preflight(3, flags=30, route=2, size=(1, 1))
+tap("probeParked"); tap("probeManual"); tap("probeVisit")
+check("switching to One visit invalidates consent", not probe_arm.isEnabled())
+tap("probeParked"); tap("probeArm"); did("one visit arms without automatic input", (8, 4))
+tell(testDuration=24, probeMode=4, testState=1, testElapsed=0, probeState=0, probeReason=0)
+check("guided arm explains the hold and permits cancellation",
+      "One visit" in part("testHint").property("text") and arm.isEnabled())
+tap("testArm"); did("cancel an armed visit", (4, 0))
+tell(testState=0, probeMode=0)
+tap("probeEntry"); tap("probeParked"); tap("probeArm")
+did("the guided trial is independent of SendInput capability", (10, 1), (8, 4))
+tell(testState=1, probeMode=4)
+tap("testBack")
+tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
+wait(550); look("One visit - hold")
+check("one visit uses both native openings and hides ordinary tests",
+      action.isVisible() and phase.isVisible() and not any(i.isVisible() for i in (badge,start,timer)))
+point = QPoint(373, 470)
+QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, point)
+wait(1300)
+QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, point)
+tap("probeAction")
+did("a long press outside Start neither starts nor records a direction", (3, 1), (3, 0))
+hold_down(); wait(1300); hold_up()
+did("one visit uses the original start point", (9, 2 + 82 + 1024 * 88))
+tell(testState=2, probeState=3)
+did("the baseline generates no input")
+for step, cue in enumerate(("Hands off", "Swipe left", "Swipe right", "Swipe up", "2 short left swipes", "Hands off")):
+    for offset in range(4):
+        tell(probeState=3 if step in (0, 5) else 2, testElapsed=4*step+offset)
+        check("phase %d at %d s" % (step, 4*step+offset),
+              phase.property("text") == "%s · %d s" % (cue, 4-offset)
+              and phase.width() < part("probeBadge").width() and part("probeActionLabel").property("text") == "STOP",
+              (phase.property("text"), phase.width()))
+        if offset == 0:
+            look("One visit - phase %d" % step)
+    if step == 1:
+        for i, (dx,dy,bit) in enumerate(((-24,1,1),(120,32,2),(1,-110,4),(0,90,8),(24,24,16),(12,23,16),(0,0,16))):
+            QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, point)
+            QTest.mouseMove(view, point+QPoint(dx,dy))
+            QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, point+QPoint(dx,dy))
+            first = [(11,1 + point.x() + 1024 * point.y())] if not i else []
+            did("only the first map point and direction bit precede each release", (3,1), *first, (12,bit), (3,0))
+        QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, point)
+        wait(1300)
+        tell(testElapsed=8)
+        QTest.mouseMove(view, point + QPoint(-100, 0))
+        QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, point + QPoint(-100, 0))
+        did("a held map swipe across a cue boundary releases once without restarting", (3,1), (12,1), (3,0))
+        check("the cue advances at eight seconds even while held", phase.property("text") == "Swipe right · 4 s")
+tap("probeAction"); did("STOP is still handled locally at 23 seconds", (9,0))
+tell(probeState=6, probeReason=6)
+tap("probeAction"); did("STOP cannot restart an ended session")
+tell(probeMode=0, testState=3)
+notice = part("visitStatus")
+check("wait for the save result in the existing FPS opening",
+      notice.isVisible() and "Saving" in notice.property("text") and not action.isVisible() and not badge.isVisible())
+look("One visit - saving")
+tell(resultProbeMode=4, resultProbeState=6, resultProbeReason=6, resultProbeDown=4, resultProbeRelease=4,
+     resultProbeContacts=3, resultProbeForwarded=3, resultProbeNonzero=1, resultPages=3,
+     resultMs=23109, resultSamples=23, resultPartial=1, testState=0)
+check("partial storage is visible", notice.isVisible() and "Partial saved" in notice.property("text"))
+tell(testError=1)
+check("a failed disk write never claims a saved result", "Memory only" in notice.property("text"))
+tell(testError=3)
+check("a missing recording never claims a saved result", "Check results" in notice.property("text"))
+tell(testError=0, resultPartial=0, resultProbeReason=13)
+check("a press held at the deadline still shows stopped after a full 24 s",
+      "Lift finger" in notice.property("text") and "Stopped" in notice.property("text"))
+tell(resultProbeState=4, resultProbeReason=0)
+check("the unplug message follows the disk result", "Saved" in notice.property("text"))
+look("One visit - saved")
+tap("visitStatus"); did("completion does not reserve an input target", (3,1), (3,0))
+place(3); place(4)
+check("the completion banner is cleared when leaving full view", not notice.isVisible() and badge.isVisible())
+tell(live=0, car=1, videoFps=-1, pictureWidth=0, pictureHeight=0, resultPartial=1, resultProbeState=6, resultProbeReason=6)
+tap("fpsTest"); look("One visit - stopped")
+check("a stopped visit preserves the QR and stop reason", "Partial" in part("resultTitle").property("text")
+      and "Stopped" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail") and qr.isEnabled())
+tell(resultProbeState=4, resultProbeReason=0, resultProbeDown=5, resultProbeRelease=5,
+     resultProbeContacts=5, resultProbeForwarded=4, resultMs=24000, resultSamples=24, resultPartial=0)
+display(1, before); display(2, connected); display(3, path[:21]+[15,1,1])
+look("One visit - recorded")
+check("the saved counts do not claim a map response", "One visit" in probe_text("Result")
+      and "presses  5" in probe_text("Outcome") and "Releases  5" in probe_text("Outcome")
+      and "Forward calls  4" in probe_text("ResultDetail") and "all QR" in part("testWarning").property("text"))
+tap("probeInfo")
+check("the first manual point is shown even if no window was found",
+      part("probePath").isVisible() and part("probeDrag0").isVisible() and probe_text("Drag0") == "None")
+tap("probePathSwitch"); look("One visit - input")
+check("return codes are labelled literally", "Nonzero returns  1" in probe_text("Release")
+      and "No automatic input" in probe_text("Release"))
+tap("testBack")
+check_qr("testQr", 1)
+check("the first page reminds drivers to preserve the border", "border" in part("qrGuide").property("text"))
+check_qr("qrNext", 2); check_qr("qrNext", 3)
+check("review before leaving", "Last page" in part("qrGuide").property("text"))
+look("One visit - QR")
 view.engine().removeUrlInterceptor(image_url)
 warnings = [w for w in warnings if "Injection of parameters" not in w]      # Qt 6 wants another way to write it, which Qt 5.1 does not know
 check("no warnings from the page", not warnings, warnings)

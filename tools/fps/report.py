@@ -4,7 +4,8 @@ import json
 from string import Template
 
 from fps_schema import (BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, CP18_FIELDS, DIRECT_ONLY,
-                        COORD_FIELDS, CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, CP23_FIELDS, DISPLAY_SOURCES,
+                        COORD_FIELDS, CP19_FIELDS, CP20_FIELDS, CP21_FIELDS, CP22_FIELDS, CP23_FIELDS, CP24_FIELDS,
+                        DISPLAY_SOURCES, VISIT_COUNTS, VISIT_DIRS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FIELDS, MAPPED_FIELDS, RAW_FIELDS,
                         PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
@@ -233,6 +234,8 @@ def _probe_input(r):
     """Classify only the OS boundary. CP21 did not count attempts or retries."""
     if r["probe_mode"] == 3:
         return "읽기 전용 · SendInput 미시도 · 호출 0회"
+    if r["probe_mode"] == 4:
+        return "수동 통합 진단 · SendInput 미시도 · 호출 0회"
     if r["probe_mode"] == 1:
         if "coord_flags" in r:
             return "수동 기준 · SendInput 미시도 · 호출 0회"
@@ -461,6 +464,8 @@ def _coordinate_verdict(rows):
             next_step = "해제 수락을 확인할 수 없습니다. 해제 기록과 실제 지도 이동을 화면에서 확인하세요."
         else:
             next_step = "주차 상태에서 Manual reference의 Drag left once가 표시되면 한 번 밀고 실제 지도 이동을 화면에서 확인하세요."
+    if r["probe_mode"] == 4:
+        next_step = "실제 지도 이동을 화면에서 확인하세요. 단계별로 관찰한 반응과 기록을 비교하세요."
     return (f'<div id="verdict" class="notice"><p><b>{guard}</b></p>{evidence}'
             f'<p>{touch} 아이폰 수신 여부는 미확인입니다.</p><p>{next_step}</p></div>')
 
@@ -521,7 +526,7 @@ def _coordinate_summary(rows):
         bins.append(f'<tr><th scope="row">{label}</th><td>{r[a] if raw else _DASH}</td>'
                     f'<td>{r[b] if mapped else _DASH}</td></tr>')
     points = _coordinate_point(r, "start", "시작 버튼")
-    if r["probe_mode"] == 1:
+    if r["probe_mode"] in (1, 4):
         points += _coordinate_point(r, "manual", "첫 지도 누름")
     history = ""
     readings = []
@@ -556,10 +561,122 @@ def _coordinate_summary(rows):
         f'<p class="foot">{apis}</p></div>')
 
 
-def _probe_summary(rows, incomplete, cp23=False):
+def _visit_summary(rows):
+    """Event counts use their native bins. Do not prorate frame rows across phase changes."""
+    last = rows[-1]
+    expected = (0, 1, 1, 1, 2, 0)
+    direction = (0, 1, 2, 4, 1, 0)
+    directions = ("왼쪽", "오른쪽", "위쪽", "아래쪽", "짧음·불명확")
+    inputs, timings = [], []
+    for i, name in enumerate(VISIT_PHASES):
+        start, end = i * VISIT_PHASE_MS, (i + 1) * VISIT_PHASE_MS
+        label = f'<th scope="row">{start//1000}~{end//1000}초 · {name}</th>'
+        counts = visit_counts(last[VISIT_COUNTS[i]])
+        bits = last[VISIT_DIRS[i]]
+        seen = " · ".join(text for j, text in enumerate(directions) if bits & (1 << j)) or _DASH
+        down, up, contact, call = ("15+" if v == 15 else v for v in counts)
+        if last["end_ms"] <= start and not any(counts) and not bits:
+            inputs.append(f'<tr>{label}<td colspan="4">기록 없음</td></tr>')
+        else:
+            if last["end_ms"] < end:
+                check = "일부 기록"
+            elif 15 in counts:
+                check = "집계 한도"
+            elif not expected[i]:
+                check = "접촉 흔적" if any(counts) or bits else "입력 없음"
+            elif counts[0] != counts[1]:
+                check = "경계·해제 확인"
+            elif not counts[0]:
+                check = "Qt 누름 없음"
+            elif counts[0] != expected[i]:
+                check = "횟수 확인"
+            elif bits != direction[i]:
+                check = "방향 확인"
+            elif counts[2:] != counts[:2]:
+                check = "접촉·호출 확인"
+            else:
+                check = "횟수·방향 관측"
+            inputs.append(f'<tr>{label}<td>{down} / {up}</td><td>{seen}</td>'
+                          f'<td>{contact} / {call}</td><td>{check}</td></tr>')
+        phase = [r for r in rows if start <= r["end_ms"] - r["span_ms"] and r["end_ms"] <= end]
+        if not phase:
+            timings.append(f'<tr>{label}<td colspan="6">전체가 이 단계에 속하는 유효 표본 없음</td></tr>')
+            continue
+        n = sum(r["after_sync_n"] for r in phase)
+        body = _per_frame(sum(r["sync_body_ms"] for r in phase), n)
+        post = _per_frame(sum(r["post_sync_ms"] for r in phase), n)
+        timings.append(f'<tr>{label}<td>{_seconds(_duration(phase))}</td>'
+                       f'<td>{_mean(phase, "in")}</td><td>{_mean(phase, "dec")}</td>'
+                       f'<td>{_mean(phase, "fps")}</td><td>{n}</td><td>{body} / {post}</td></tr>')
+    count, synced = (sum(r[k] for r in rows) for k in ("after_sync_n", "sync_n"))
+    split = "동기화 종료 표식과 연결된 영상이 없어 두 구간을 분리할 수 없습니다."
+    if count:
+        body, post = (max(r[k] for r in rows) for k in ("sync_body_max_ms", "post_sync_max_ms"))
+        split = f"동기화 시작 → 종료 최대 {body}ms · 종료 → 그리기 최대 {post}ms. 서로 다른 프레임의 최댓값일 수 있습니다."
+    return (
+        '<div id="visit" class="transfer"><h3>단계별 손가락 입력과 전달 호출</h3>'
+        '<div class="scroll"><table aria-label="지시한 동작과 실제 입력"><thead><tr><th>안내 동작</th>'
+        '<th>Qt 누름 / 해제</th><th>관측 방향</th><th>DiPO 접촉 / 호출</th><th>확인 사항</th></tr></thead>'
+        f'<tbody>{"".join(inputs)}</tbody></table></div>'
+        f'<p>DiPO 전달 함수 반환값 · 0은 {last["route_zero_n"]}회, 0 이외는 {last["route_nonzero_n"]}회입니다. '
+        '반환값으로 아이폰 수신이나 실제 지도 이동을 판정할 수 없습니다.</p>'
+        '<p class="foot">Qt 누름과 해제는 각 이벤트 시각, 방향은 누름 시각, DiPO는 접촉 시작 시각으로 분류합니다. '
+        '단계 경계에서 누름과 해제가 서로 다른 행에 기록될 수 있습니다. 방향은 손가락의 시작·끝 위치로 구분하며 '
+        '같은 방향 여러 번은 하나로 표시합니다. 15+는 15회 이상입니다.</p>'
+        '<h3 class="transfer">단계별 영상과 Qt 동기화</h3>'
+        f'<p>동기화 종료 표식 확인 {count:,}장 / 시작 표식 확인 {synced:,}장. {split}</p>'
+        '<div class="scroll"><table aria-label="단계별 프레임과 동기화 평균"><thead><tr><th>안내 동작</th>'
+        '<th>비교 시간</th><th>입력 FPS</th><th>디코드 FPS</th><th>교환 FPS</th><th>분리 장수</th>'
+        f'<th>동기화 / 이후</th></tr></thead><tbody>{"".join(timings)}</tbody></table></div>'
+        '<p class="foot">단계를 걸치는 영상 표본은 단계별 비교에서 제외합니다. 교환 FPS는 비교 시간에 포함된 새 영상 교환 횟수를 사용합니다. '
+        '마지막 열은 동기화 시작부터 종료까지와 종료부터 그리기까지의 장당 평균입니다. '
+        '두 표식이 모두 있는 영상만 포함합니다. 공백별 시각은 아래 표에서 확인하세요.</p></div>')
+
+
+def _visit_gaps(data):
+    """The three largest gaps of each sample have per-event sync timestamps."""
+    total = sum(r["swap_long"] for r in data if r["gap_ms"] > 0)
+    title = f'<section id="gaps"><h2>100ms 초과 교환 공백 · {total:,}회</h2>'
+    if not total:
+        return title + '<p>유효 구간에 100ms를 초과한 새 영상 교환 간격이 없습니다.</p></section>'
+    body = []
+    for i, r in enumerate(data):
+        for rank in range(1, min(3, r["swap_long"]) + 1):
+            p = "gap" if rank == 1 else f"gap{rank}"
+            end, length, inputs = (r[p + "_" + k] for k in ("end_ms", "ms", "inputs"))
+            after = r[p + "_after_age"] - 1
+            time = _seconds(end)
+            if rank == 1:
+                time = (f'<button type="button" class="jump" data-gap-at="{i}" '
+                        f'aria-label="{time} 구간 보기">{time}</button>')
+                sync = r["gap_sync_ms"] if r["gap_flags"] & 4 else -1
+                draw = r["gap_draw_ms"]
+                pre = _unit(r["gap_request_ms"] - sync, "ms") if sync >= 0 else _DASH
+            else:
+                sync, draw = (r[p + suffix] - 1 for suffix in ("_sync_age", "_draw_age"))
+                pre = _DASH
+            wait = _unit(sync - draw, "ms") if sync >= 0 else _DASH
+            split = f'{sync - after}ms / {after - draw}ms' if after >= 0 else _DASH
+            body.append(f'<tr><th scope="row">{time}</th><td>{length}ms</td><td>{inputs}장</td><td>{pre}</td>'
+                        f'<td>{wait}</td><td>{split}</td><td>{draw}ms</td></tr>')
+    return (
+        title + f'<p>표본별 최장 3건까지 상세 기록 {len(body)}건 · 나머지 {total - len(body)}건은 횟수만 기록</p>'
+        '<div class="scroll"><table aria-label="교환 공백별 동기화 구간"><thead><tr><th>종료 시각</th><th>공백</th>'
+        '<th>영상 입력</th><th>요청 → 동기화</th><th>동기화 시작 → 그리기</th><th>동기화 / 이후</th><th>그리기 → 교환</th>'
+        '</tr></thead><tbody>' + "".join(body) + '</tbody></table></div>'
+        '<p class="foot">공백을 끝낸 영상의 동기화 시작 → 그리기를 동기화 시작 → 종료, 종료 → 그리기로 나눕니다. '
+        '— 는 해당 시각을 확인할 수 없는 경우입니다. 요청 시각은 표본의 최장 공백에만 있습니다. '
+        '갱신 요청이 공백보다 먼저 발생할 수 있습니다. 교환 공백을 터치 반응 시간으로 해석할 수 없습니다.</p>'
+        '<p class="foot interactive">표본별 최장 공백의 종료 시각을 누르면 해당 표본의 세부 기록을 볼 수 있습니다.</p></section>')
+
+
+def _probe_summary(rows, incomplete, cp23=False, visit=False):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
+        if visit:
+            return ('<section id="probe"><h2>24초 통합 진단 · One visit</h2>'
+                    '<p class="notice">유효한 표본이 없어 단계별 입력과 화면 반응을 판단할 수 없습니다.</p></section>')
         if cp23:
             return ('<section id="probe"><h2>10초 시험</h2>'
                     '<p class="notice">유효한 기록이 없어 화면 정보와 입력 여부를 판단할 수 없습니다.</p></section>')
@@ -571,6 +688,8 @@ def _probe_summary(rows, incomplete, cp23=False):
     mode = "자동 드래그" if auto else "수동 기준"
     state, reason, caps = r["probe_state"], r["probe_reason"], r["probe_caps"]
     heading = "10초 화면 진단 · Screen check" if screen else "10초 터치 시험 · " + mode
+    if visit:
+        heading = "24초 통합 진단 · One visit"
     title = f'<section id="probe"><h2>{heading}</h2>'
     sent = _probe_input(r)
     if auto:
@@ -578,6 +697,8 @@ def _probe_summary(rows, incomplete, cp23=False):
         sent += f' · 입력 수락 {r["probe_sent"]}/{r["probe_expected"]}건 · 해제 {release}'
     start, end = r["probe_start_ms"], r["probe_end_ms"]
     timing = "" if screen else f' · 드래그 시작 {_seconds(start) if start else _DASH} · 종료 {_seconds(end) if end else _DASH}'
+    if visit:
+        timing = f' · 첫 누름 {_seconds(start) if start else _DASH} · 마지막 해제 또는 취소 {_seconds(end) if end else _DASH}'
     confirmed = [label for bit, label in enumerate(PROBE_CAPS) if caps & (1 << bit)]
     unknown = [label for bit, label in enumerate(PROBE_CAPS) if not caps & (1 << bit)]
     if "probe_apis" in r:
@@ -613,6 +734,7 @@ def _probe_summary(rows, incomplete, cp23=False):
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
     return (
         f'{title}<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])}{timing}</p>'
+        f'{_visit_summary(rows) if visit else ""}'
         f'{_coordinate_verdict(rows) if cp24 else ""}'
         f'<div class="transfer"><p><b>운영체제</b> · {sent}</p>'
         f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
@@ -841,7 +963,8 @@ def _trial_section(rows):
 
 def render(meta, rows):
     """Return a standalone HTML document. Times are ms and unknown fields are -1."""
-    cp24 = meta.get("version") == VERSIONS["CP24"]
+    cp25 = meta.get("version") == VERSIONS["CP25"]
+    cp24 = cp25 or meta.get("version") == VERSIONS["CP24"]
     cp23 = cp24 or meta.get("version") == VERSIONS["CP23"]
     cp22 = cp23 or meta.get("version") == VERSIONS["CP22"]
     cp21 = cp22 or meta.get("version") == VERSIONS["CP21"]
@@ -852,7 +975,7 @@ def render(meta, rows):
     egl = direct_mode or meta.get("version") == VERSIONS["CP16"]
     trials = egl or meta.get("version") == VERSIONS["CP14"]
     extended = trials or meta.get("version") == VERSIONS["CP13"]
-    fields = ["end_ms", *(FIELDS if cp24 else CP23_FIELDS if cp23 else CP22_FIELDS if cp22 else
+    fields = ["end_ms", *(FIELDS if cp25 else CP24_FIELDS if cp24 else CP23_FIELDS if cp23 else CP22_FIELDS if cp22 else
                           CP21_FIELDS if cp21 else CP20_FIELDS if cp20 else
                           CP19_FIELDS if cp19 else CP18_FIELDS if cp18 else CP17_FIELDS)]
     data = [{key: int(row.get(key, -1)) for key in fields} for row in rows]
@@ -886,7 +1009,7 @@ def render(meta, rows):
         notes.append("평균 FPS에는 버퍼 교환 횟수가 기록된 구간만 사용했습니다.")
 
     return _PAGE.substitute(
-        version="CP24 · 0.1.24" if cp24 else "CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
+        version="CP25 · 0.1.25" if cp25 else "CP24 · 0.1.24" if cp24 else "CP23 · 0.1.23" if cp23 else "CP22 · 0.1.22" if cp22 else
                 "CP21 · 0.1.21" if cp21 else "CP20 · 0.1.20" if cp20 else
                 "CP19 · 0.1.19" if cp19 else "CP18 · 0.1.18" if cp18 else
                 "CP17 · 0.1.17" if direct_mode else "CP16 · 0.1.16" if egl else
@@ -895,7 +1018,7 @@ def render(meta, rows):
         requested=int(meta.get("requested_s", 0)), elapsed=_seconds(elapsed),
         hud="숨김" if meta.get("hidden") else "표시", status="일부 기록" if meta.get("partial") else "기록 완료",
         note=f'<p class="notice">{" ".join(notes)}</p>' if notes else "",
-        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0, cp23) if cp21 else "",
+        probe_summary=_probe_summary(valid, meta.get("partial") or not data or data[-1]["fps"] < 0, cp23, cp25) if cp21 else "",
         average=_mean(valid, "fps"), duration=_seconds(ms), count=len(valid),
         low_share=_percent(_duration(low), ms), low_time=_seconds(_duration(low)),
         high_share=_percent(_duration(high), ms), high_time=_seconds(_duration(high)),
@@ -906,7 +1029,7 @@ def render(meta, rows):
         hidden="" if data else "hidden", extended=json.dumps(extended), reasons=json.dumps(REASONS),
         transfer_summary=_transfer_summary(valid) if extended and valid else "",
         egl_summary=_egl_summary(valid, direct_mode, gap_ms or meta.get("partial")) if egl else "",
-        profile_summary=_profile_summary(valid) + _gap_summary(data) if cp20 and valid else "",
+        profile_summary=_profile_summary(valid) + (_visit_gaps(data) if cp25 else _gap_summary(data)) if cp20 and valid else "",
         profile_charts=_PROFILE_CHARTS if cp20 else "", profile_details=_PROFILE_DETAILS if cp20 else "",
         update_summary=_update_summary(valid, low, high) if cp19 and valid else "",
         update_charts=_UPDATE_CHARTS if cp19 else "", update_details=_UPDATE_DETAILS if cp19 else "",

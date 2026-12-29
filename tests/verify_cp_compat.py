@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.23
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.24
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -39,7 +39,8 @@ def restored_codes(record):
     previous = [0] * len(fields)
     for row in rows:
         for start, width in ((0, 32), (32, 16), (48, 24), (72, 8), (80, 16), (96, 16),
-                             (112, 24), (136, 16), (152, 16), (168, 8), (176, 24), (200, 24), (224, 24)):
+                             (112, 24), (136, 16), (152, 16), (168, 8), (176, 24), (200, 24),
+                             (224, 24), (248, 32)):
             if start >= len(fields):
                 break
             mask, changes = 0, bytearray()
@@ -119,12 +120,34 @@ def compare_timings(html, valid, fmt):
         elif last["probe_mode"] == 3:
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
+        elif last["probe_mode"] == 4:
+            require(fmt == "CP25" and 'id="visit"' in html and "24초 통합 진단 · One visit" in html,
+                    "Missing One visit summary")
+            require(all(label in html for label in ("왼쪽 1회", "오른쪽 1회", "위쪽 1회", "왼쪽 짧게 2회")),
+                    "Missing gesture cues")
+            require("SendInput 미시도 · 호출 0회" in html and not (last["probe_expected"] or last["probe_attempts"]),
+                    "One visit must not request input")
+            require(f'0은 {last["route_zero_n"]}회, 0 이외는 {last["route_nonzero_n"]}회' in html,
+                    "DiPO return counts")
+            require(f'동기화 종료 표식 확인 {total("after_sync_n"):,}장 / 시작 표식 확인 {total("sync_n"):,}장' in html,
+                    "Qt timing coverage")
+            if total("swap_long"):
+                details = sum(min(3, row["swap_long"]) for row in valid)
+                require(f'상세 기록 {details}건 · 나머지 {total("swap_long") - details}건' in html, "Ranked gap totals")
+                for row in valid:
+                    for rank in range(1, min(3, row["swap_long"]) + 1):
+                        prefix = "gap" if rank == 1 else f"gap{rank}"
+                        sync = row["gap_sync_ms"] if rank == 1 else row[prefix + "_sync_age"] - 1
+                        draw = row["gap_draw_ms"] if rank == 1 else row[prefix + "_draw_age"] - 1
+                        after = row[prefix + "_after_age"] - 1
+                        split = f'{sync - after}ms / {after - draw}ms' if after >= 0 else "—"
+                        require(f'<td>{split}</td><td>{draw}ms</td>' in html, "Ranked gap timing")
         else:
             require("수동 기준" in html, "Manual probe")
         if fmt == "CP21" and last["probe_reason"] == 2 and last["probe_mode"] == 2:
             require("SendInput 미시도" in html and "해상도와 창 소유권을 검사하지 않았습니다" in html,
                     "Legacy preflight must not imply rejection or a geometry mismatch")
-        if fmt == "CP24":
+        if fmt in ("CP24", "CP25"):
             require('id="coordinates"' in html and 'id="verdict"' in html and
                     '아이폰 수신 여부는 미확인' in html, "CP24 coordinate diagnosis")
             if last["probe_mode"] == 2:
@@ -136,8 +159,8 @@ def compare_timings(html, valid, fmt):
                         f'화면 좌표로 변환 후 · {mapped}/21점 조회' in html, "CP24 path denominators")
                 if last["coord_flags"] & 256:
                     require(f'왕복 변환 {last["coord_round_trips"]}/{mapped}점 일치' in html, "Round trips")
-                require(("첫 지도 누름" in html) == (last["probe_mode"] == 1), "Manual point only")
-        if fmt in ("CP23", "CP24"):
+                require(("첫 지도 누름" in html) == (last["probe_mode"] in (1, 4)), "Manual point only")
+        if fmt in ("CP23", "CP24", "CP25"):
             require('id="display"' in html and "연결 전후 화면과 창 비교" in html, "Display comparison")
             if last["live_target_flags"] & 16:
                 require(f'{last["live_path_matches"]}/21점 일치' in html, "Path match count")
@@ -195,10 +218,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.23 analyzer covers all prior formats. Check CP24 against
+        # The 0.1.24 analyzer covers all prior formats. Check CP25 against
         # the original ARM slot and an independent encoder instead.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP24":
+        if pages.fmt != "CP25":
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -208,7 +231,7 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP24":
+        if pages.fmt != "CP25":
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
         if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
@@ -255,7 +278,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

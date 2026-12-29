@@ -63,6 +63,24 @@ START_FIELDS = ["start_flags", "start_raw", "start_mapped"]
 MANUAL_FIELDS = ["manual_flags", "manual_raw", "manual_mapped"]
 COORD_FIELDS = (["coord_flags", "client_w", "client_h", "coord_origin_x_bias", "coord_origin_y_bias"]
                 + RAW_FIELDS + MAPPED_FIELDS + ["coord_round_trips"] + START_FIELDS + MANUAL_FIELDS)
+# CP25. Each phase has packed cumulative press / release / contact / route
+# counts and an independent set of direction bits. The durations are fixed.
+VISIT_PHASE_MS = 4000
+VISIT_PHASES = ("손 떼고 대기", "왼쪽 1회", "오른쪽 1회", "위쪽 1회", "왼쪽 짧게 2회", "손 떼고 관찰")
+VISIT_COUNTS = [f"visit_counts_{i}" for i in range(len(VISIT_PHASES))]
+VISIT_DIRS = [f"visit_dirs_{i}" for i in range(len(VISIT_PHASES))]
+ROUTE_COUNTS = ["route_zero_n", "route_nonzero_n"]
+VISIT_FIELDS = (VISIT_COUNTS + VISIT_DIRS + ROUTE_COUNTS +
+                "after_sync_n sync_body_ms sync_body_max_ms post_sync_ms post_sync_max_ms gap_after_age".split() +
+                [f"gap{rank}_{name}" for rank in (2, 3)
+                 for name in ("ms", "end_ms", "inputs", "sync_age", "after_age", "draw_age")])
+
+
+def visit_counts(packed):
+    """Four independent counters, each saturating at 15."""
+    return tuple((packed >> shift) & 15 for shift in (0, 4, 8, 12))
+
+
 PROBE_COUNTERS = PROBE_FIELDS[4:12] + PROBE_DETAIL_FIELDS[5:]
 PROBE_APIS = ("SendInput", "GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
               "GetWindowThreadProcessId", "GetAsyncKeyState", "GetCurrentThreadId",
@@ -88,10 +106,12 @@ CP20_FIELDS = CP19_FIELDS + PROFILE_FIELDS + GAP_FIELDS
 CP21_FIELDS = CP20_FIELDS + PROBE_FIELDS
 CP22_FIELDS = CP21_FIELDS + PROBE_DETAIL_FIELDS
 CP23_FIELDS = CP22_FIELDS + BEFORE_FIELDS + LIVE_FIELDS
-FIELDS = CP23_FIELDS + COORD_FIELDS
+CP24_FIELDS = CP23_FIELDS + COORD_FIELDS
+FIELDS = CP24_FIELDS + VISIT_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
-           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": CP23_FIELDS, "CP24": FIELDS}
+           "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": CP23_FIELDS, "CP24": CP24_FIELDS,
+           "CP25": FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

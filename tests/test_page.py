@@ -547,7 +547,7 @@ def probe_text(key):
     return part("probe" + key).property("text")
 
 
-def preflight(reason, *, apis=1023, flags=23, route=1, size=(768, 1024)):
+def preflight(reason, *, apis=1022, flags=23, route=1, size=(768, 1024)):
     tell(preflightApis=apis, preflightChecks=flags, preflightRoute=route, preflightWidth=size[0],
          preflightHeight=size[1], preflightReason=reason)
 
@@ -560,23 +560,22 @@ check("fresh touch trial defaults to the guided session without consent",
 look("One visit - setup")
 tap("probeArm"); did("cannot arm with parked box empty")
 tap("probeParked"); check("confirmation enables just this choice", probe_arm.isEnabled())
-tap("probeAuto"); check("auto requires fresh confirmation", not probe_arm.isEnabled())
+tap("probeManual"); check("manual requires fresh confirmation", not probe_arm.isEnabled())
+check("SendInput cannot be selected", part("probeAuto") is None)
+panel.setProperty("probeChoice", 2)
 tap("probeParked"); tap("probeArm")
-check("unchecked auto is blocked", "not checked" in probe_text("Result") and not probe_arm.isEnabled())
+check("obsolete auto mode cannot be armed", not probe_arm.isEnabled())
+tap("probeManual")
 tap("probeInfo")
 check("details replace setup and mark missing data as unknown", part("probeChecks").isVisible()
       and not probe.isVisible() and probe_text("Check1") == "Unknown" and probe_text("Api0") == "Unknown")
 did("unknown checks cannot send input or arm")
 preflight(1, apis=510, flags=0, route=0, size=(0, 0))
 look("Preflight - unsupported")
-check("reports missing SendInput, filter and unknown dimensions without QR",
-      probe_text("Result") == "Auto unsupported" and "SendInput" in probe_text("Outcome")
-      and probe_text("Api0") == "Missing" and probe_text("Api9") == "Off"
-      and probe_text("Check1") == "Unknown" and not qr.isVisible())
-tap("testBack"); tap("probeParked"); tap("probeArm")
-look("Touch test - blocked")
-check("auto stays blocked with unavailable input", not probe_arm.isEnabled() and not panel.property("parked"))
-did("missing input never issues an arm or a start")
+check("unused SendInput is hidden and dimensions are unknown",
+      probe_text("Result") == "Read-only checks" and not part("probeApi0").isVisible()
+      and probe_text("Api9") == "Off" and probe_text("Check1") == "Unknown" and not qr.isVisible())
+did("read-only checks never issue an arm or a start")
 for bit, api in enumerate(("GetSystemMetrics", "GetForegroundWindow", "WindowFromPoint",
                            "GetWindowThreadProcessId", "GetAsyncKeyState"), start=1):
     preflight(2, apis=1023 ^ (1 << bit))
@@ -587,12 +586,11 @@ for bit, api in enumerate(("GetSystemMetrics", "GetForegroundWindow", "WindowFro
 preflight(2, apis=1023 ^ (64 | 128 | 256), flags=16, route=0)
 check("missing GUI thread route is explicit", "No GUI" in probe_text("Outcome"))
 preflight(3, size=(1024, 768))
-check("wrong screen shows actual and expected dimensions", "1024 × 768" in probe_text("Outcome")
-      and "768 × 1024" in probe_text("Outcome") and not probe_arm.isEnabled())
+check("screen shows actual dimensions", "1024 × 768" in probe_text("Outcome") and not probe_arm.isEnabled())
 preflight(14, apis=511)
-check("missing move filter blocks auto", "filter" in probe_text("Outcome") and not probe_arm.isEnabled())
+check("missing move filter is reported", "filter" in probe_text("Outcome") and not probe_arm.isEnabled())
 preflight(15, flags=23 | 256, route=0)
-tap("probeInfo")
+
 look("Preflight - conflict")
 check("conflicting thread identities are visible", "Conflict" in probe_text("Identity")
       and "disagree" in probe_text("Outcome"))
@@ -609,15 +607,14 @@ check("Qt window fallback is explicit", "window owner (fallback)" in probe_text(
       and probe_text("Check8") == "Valid")
 tap("testBack"); look("Preflight - window fallback")
 tap("probeParked")
-check("preliminary pass allows confirmation but still requires live checks",
-      probe_arm.isEnabled() and "final check" in probe_text("Result"))
+check("read-only checks show as such", probe_arm.isEnabled() and "Read-only" in probe_text("Result"))
 tap("probeInfo"); tap("probeInfo"); did("refresh with earlier consent cannot arm", (10, 1))
 tap("testBack"); check("refresh resets consent", not probe_arm.isEnabled() and not panel.property("parked"))
-preflight(0); tap("probeParked"); preflight(1, apis=1022); preflight(0)
-check("interrupted approval requires fresh consent", not probe_arm.isEnabled())
+preflight(0); tap("probeParked"); tap("probeScreen")
+check("new choice requires fresh consent", not probe_arm.isEnabled())
 tap("probeParked"); tap("testBack"); tap("probeEntry")
 did("each setup visit makes a fresh check", (10, 1))
-check("back forgets both confirmation and auto selection",
+check("back forgets both confirmation and previous selection",
       panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
 tap("probeManual"); look("Touch test - manual")
 preflight(1, apis=1022)
@@ -629,12 +626,12 @@ check("manual test remains cancellable while armed",
 tap("testArm"); did("cancel an armed touch trial", (4, 0))
 tell(testState=0, probeMode=0)
 tap("probeEntry"); did("new check after cancelling manual", (10, 1))
-preflight(0); tap("probeAuto"); tap("probeParked")
-look("Touch test - auto")
-tap("probeArm"); did("arm only the requested automatic trial", (8, 2))
-tell(testState=1, probeMode=2)
+preflight(0); tap("probeAB"); tap("probeParked")
+look("Touch test - Qt and DiPO")
+tap("probeArm"); did("arm only the requested trial", (8, 5))
+tell(testState=1, probeMode=5)
 look("Touch test - armed")
-tap("testBack"); check("auto arm status is visible outside the panel", "Auto armed" in says())
+tap("testBack"); check("arm status is visible outside the panel", "Qt + DiPO armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42, testElapsed=0)
 wait(550); did("connecting never starts an armed touch trial")
 look("Touch test - hold")
@@ -673,8 +670,8 @@ hold_down(); did("STOP is immediate on press", (9, 0))
 hold_up(); did("STOP release does not restart or reach CarPlay")
 tell(probeState=2, testElapsed=2)
 look("Touch test - active")
-check("auto trial calls for no touch", "Hands off" in phase.property("text"))
-tap("touch"); did("auto has no manual coordinate report", (3, 1), (3, 0))
+check("Qt trial calls for no touch", "Hands off" in probe_text("ABTimer"))
+tap("touch"); did("Qt has no manual coordinate report", (3, 1), (3, 0))
 tell(testState=1, probeMode=1, probeState=0, testElapsed=0)
 tap("touch"); did("map setup is outside a manual recording", (3, 1), (3, 0))
 hold_down(); wait(1300); hold_up()
@@ -776,7 +773,7 @@ check("1 x 1 does not replace One visit or silently arm a test",
 tap("probeScreen")
 look("Screen check - setup")
 check("the independent read-only check remains available",
-      panel.property("probeChoice") == 3 and not probe_arm.isEnabled() and "Auto blocked" in probe_text("Result")
+      panel.property("probeChoice") == 3 and not probe_arm.isEnabled() and "Read-only" in probe_text("Result")
       and "1 × 1" in probe_text("Outcome") and "10 s" in probe_text("Guide"))
 tap("probeInfo"); look("Screen check - unplugged")
 check("display details distinguish invalid, missing and unobserved sources",
@@ -790,8 +787,8 @@ tap("probeSwitch"); tap("probeInfo"); did("refresh requests only the read-only c
 check("refresh clears stale dimensions", not part("probeDisplay").isVisible() and probe_text("Before0") == "—")
 display(0, before)
 preflight(3, flags=30, route=2, size=(1, 1))
-tap("testBack"); tap("probeParked"); tap("probeAuto"); tap("probeParked"); tap("probeArm")
-check("a plausible Qt size cannot unlock auto", panel.property("probeChoice") == 2 and not probe_arm.isEnabled())
+tap("testBack"); tap("probeParked"); tap("probeManual"); tap("probeArm")
+check("changing modes invalidates consent", panel.property("probeChoice") == 1 and not probe_arm.isEnabled())
 tap("probeScreen")
 check("screen check still requires a fresh parked confirmation", not panel.property("parked") and not probe_arm.isEnabled())
 tap("probeParked"); tap("probeArm"); did("read-only mode arms independently", (8, 3))
@@ -858,7 +855,7 @@ check("all six raw classes and converted main hits stay separate",
       and probe_text("Converted2") == "21 / 21" and "Only the converted" in probe_text("Verdict"))
 check("original Start hit, converted hit and round trip",
       [probe_text("Hold%d" % i) for i in range(3)] == ["None", "Main", "Exact"])
-check("even complete converted hits leave 1 by 1 blocked", "Auto blocked" in probe_text("Guard")
+check("converted hits preserve the screen reading", "Setup" in probe_text("Guard")
       and "1 × 1" in probe_text("Guard") and not part("probeArm").isVisible())
 tap("probeSwitch"); look("CP24 - display")
 check("the display comparison still shows the raw result", part("probeDisplay").isVisible()
@@ -885,13 +882,13 @@ check("unobserved points have no class or round trip", probe_text("Geometry0") =
       and probe_text("Geometry1") == "No reading" and probe_text("Geometry2") == "Not checked"
       and probe_text("Hold0") == "No data" and probe_text("Raw1") == "—")
 display(1, connected[:21] + [0, 0, 0])
-check("live metrics block Auto independently", "Auto blocked · Live metrics 1 × 1" == probe_text("Guard"))
+check("live metrics are shown independently", "Live  1 × 1" in probe_text("Guard"))
 display(2, connected[:23] + [10000])
 display(3, path[:5] + path[11:17] + path[5:11] + path[17:])
 check("only raw hits are distinguished", "Only the raw" in probe_text("Verdict"))
 display(3, path[:5] + path[11:17] + path[11:])
-check("matching paths still require independent checks", "Both paths hit" in probe_text("Verdict")
-      and "separate safety checks" in probe_text("Guard") and "10.0 s" in probe_text("PathHeading0"))
+check("matching paths preserve independent screen readings", "Both paths hit" in probe_text("Verdict")
+      and "Setup" in probe_text("Guard") and "Live" in probe_text("Guard") and "10.0 s" in probe_text("PathHeading0"))
 tell(resultProbeMode=1)
 display(2, connected[:21] + [31, 0, 0])
 display(3, path[:21] + [15, 4, 5])
@@ -1019,8 +1016,7 @@ check_qr("qrNext", 2); check_qr("qrNext", 3)
 check("review before leaving", "Last page" in part("qrGuide").property("text"))
 look("One visit - QR")
 
-# CP27. Automatic A/B is an explicit choice. The separate Auto trial
-# remains unavailable on the unit's 1 × 1 metrics.
+# CP28 explicitly combines a Qt check with a physical swipe in B.
 tap("testBack"); tap("probeEntry")
 did("A/B setup starts with the existing read-only check", (10, 1))
 preflight(3, flags=30, route=2, size=(1, 1))
@@ -1028,27 +1024,25 @@ check("A/B appears first but never defaults to automatic motion",
       part("probeAB").x() < part("probeVisit").x() and panel.property("probeChoice") == 4)
 tap("probeParked"); tap("probeAB"); tap("probeArm")
 did("switching to A/B cannot reuse another selection's consent")
-check("A/B explains both steps and warns of unintended taps before consent",
+check("Qt and DiPO setup distinguishes automatic dispatch and the physical swipe",
       not probe_arm.isEnabled() and panel.property("probeChoice") == 5 and not part("probeInfo").isVisible()
-      and "automatic" in probe_text("Result") and "directly" in probe_text("Outcome") and "wrong spot" in probe_text("Outcome")
-      and "2 s" in probe_text("PlanA") and "240 px left" in probe_text("PlanA")
-      and "6 s" in probe_text("PlanB") and "SendInput" in probe_text("PlanB") and "240 px right" in probe_text("PlanB")
-      and "hover" not in probe_text("PlanB").lower()
+      and "Qt API" in probe_text("Result") and "Wait for B" in probe_text("Outcome")
+      and "2 s" in probe_text("PlanA") and "Auto left" in probe_text("PlanA")
+      and "5–10 s" in probe_text("PlanB") and "DiPO" in probe_text("PlanB") and "Swipe right once" in probe_text("PlanB")
       and "Hands off" in probe_text("Guide") and "STOP" in probe_text("Guide"))
 tap("probeParked"); look("AB - setup")
-check("parked A/B remains an option with 1 by 1 metrics", probe_arm.isEnabled() and probe_arm.property("label") == "Arm A/B test")
-tap("probeAuto"); tap("probeParked"); tap("probeArm")
-check("the original Auto check stays blocked", not probe_arm.isEnabled() and "Auto blocked" in probe_text("Result"))
-tap("probeAB"); tap("probeParked"); tap("testBack"); tap("probeEntry")
+check("parked Qt and DiPO is available with 1 by 1 metrics",
+      probe_arm.isEnabled() and probe_arm.property("label") == "Arm Qt + DiPO")
+tap("testBack"); tap("probeEntry")
 check("back clears A/B and consent", panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
 preflight(3, flags=30, route=2, size=(1, 1))
 tap("probeAB"); tap("probeParked"); tap("probeArm")
 did("A/B arms only after fresh confirmation", (10, 1), (8, 5))
 tell(testDuration=10, probeMode=5, testElapsed=0, probeState=0, probeReason=0, testState=1)
 check("A/B armed state explains the hold and allows cancellation",
-      "A/B test" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
+      "Qt + DiPO" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
 tap("testBack")
-check("the disconnected screen names the armed test", "A/B test armed" in says())
+check("the disconnected screen names the armed test", "Qt + DiPO armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
 wait(550); look("AB - hold")
 check("the live map requires a deliberate local start",
@@ -1061,35 +1055,42 @@ ab_timer = part("probeABTimer")
 ab_badge = part("probeBadge")
 
 
-def check_ab_cue(title, seconds):
-    check(title + " fits with hands off and STOP",
-          title in probe_text("Phase") and ab_timer.isVisible() and probe_text("ABTimer") == "Hands off · %d s left" % seconds
+def check_ab_cue(title, seconds, cue="Hands off"):
+    check(title + " fits with timer and STOP",
+          title in probe_text("Phase") and ab_timer.isVisible() and probe_text("ABTimer") == "%s · %d s left" % (cue, seconds)
           and part("probeActionLabel").property("text") == "STOP" and all(
               ab_badge.boundingRect().contains(item.mapRectToItem(ab_badge, item.boundingRect())) for item in (phase, ab_timer)),
           (probe_text("Phase"), probe_text("ABTimer")))
 
 
-check_ab_cue("A · Qt left in 2 s", 10)
+check_ab_cue("A · Qt in 2 s", 10)
 tell(testElapsed=2, probeState=2, abQtStatus=2)
 check_ab_cue("A · Qt left", 8)
 QTest.mouseMove(view, QPoint(504, 484))
 did("no hover report during the Qt drag")
 tell(testElapsed=3, probeState=3, abQtStatus=3)
-check_ab_cue("A · Qt left · Watch map", 7)
+check_ab_cue("A · Qt sent · Watch map", 7)
 look("AB - Qt")
+tell(abQtStatus=4)
+check_ab_cue("A · Qt · No API", 7)
 tell(testElapsed=4)
-check_ab_cue("B · CE right in 2 s", 6)
+check_ab_cue("B · Get ready", 6)
 QTest.mouseMove(view, hold_point)
-tell(testElapsed=6, abCeStatus=2, probeState=2)
-check_ab_cue("B · CE right", 4)
-look("AB - direct CE")
+tell(testElapsed=5, abCeStatus=2, probeState=2)
+check_ab_cue("B · Swipe right once", 5, "Center, then lift")
+look("AB - panel cue")
 QTest.mouseMove(view, QPoint(264, 484))
 QTest.mouseMove(view, QPoint(300, 484))
-did("direct CE does not report hover coordinates")
-tap("touch"); did("CE map input uses only down and up", (3, 1), (3, 0))
-tell(testElapsed=9, abCeStatus=3, probeState=3)
-check_ab_cue("B · CE right · Watch map", 1)
-look("AB - CE")
+did("B does not report hover coordinates")
+QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, QPoint(264, 484))
+QTest.mouseMove(view, QPoint(504, 484))
+tell(abCeDown=1, abCeForwarded=1, testElapsed=6)
+check_ab_cue("B · Swipe right and lift", 4, "Center, then lift")
+QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, QPoint(504, 484))
+did("B reports only physical press and release to the shell", (3, 1), (3, 0))
+tell(abCeRelease=1, testElapsed=9, probeState=3)
+check_ab_cue("B · Watch map", 1)
+look("AB - panel")
 hold_down(); did("STOP immediately interrupts A/B", (9, 0))
 hold_up(); did("STOP cannot start another trial")
 tell(probeState=6, probeReason=6)
@@ -1101,6 +1102,7 @@ check("saving A/B waits for disk status", notice.isVisible() and "Saving" in not
 tell(testState=0)
 check("an earlier One visit result cannot report A/B saved", "Check results" in notice.property("text"))
 tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=9300, resultSamples=9,
+     abQtStatus=3, abCeStatus=8,
      abQtSent=21, abQtUp=1, abQtDown=1, abQtMove=20, abQtRelease=1, abQtForwarded=22,
      abCeSent=21, abCeUp=1, abCeDown=1, abCeMove=18, abCeRelease=1, abCeForwarded=20, abCeHover=0)
 check("a partial A/B result has the unplug cue", "Partial saved" in notice.property("text"))
@@ -1109,7 +1111,7 @@ tap("fpsTest"); look("AB - stopped")
 check("stopped A/B preserves counts and the reason",
       "A/B test" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail")
       and "A · Qt" in probe_text("Outcome") and "B · CE" in probe_text("Outcome") and qr.isEnabled())
-tell(resultProbeState=4, resultProbeReason=0, resultPartial=0, resultSamples=10, resultMs=10000)
+tell(resultProbeState=4, resultProbeReason=0, resultPartial=0, resultSamples=10, resultMs=10000, abCeStatus=3)
 tap("probeInfo"); look("AB - comparison")
 check("the A/B table is independent of prior input and display readings",
       part("probeABDetails").isVisible() and not any(part("probe" + key).isVisible()
@@ -1141,7 +1143,41 @@ check("release failure makes no assumption about retries", probe_text("ResultDet
 tell(resultProbeState=4, resultProbeReason=0, abCeStatus=4, abCeSent=0, abCeDown=0)
 check("results leave map motion to observation and preserve the QR",
       "visually" in probe_text("ResultDetail") and "all QR" in part("testWarning").property("text"))
-did("reviewing A/B never sends more input")
+tell(abQtMask=512 | 7 | 8 | 64 | 256, abQtStatus=4, abQtSent=0, abQtUp=0, abQtContacts=0,
+     abPanelFlags=255, abWithheld=1, abPanelContacts=1, abCeStatus=3, abCeDown=1, abCeMove=66,
+     abCeRelease=1, abCeForwarded=1, abPanelZero=1, abPanelNonzero=0)
+look("Qt and DiPO - result")
+check("CP28 result lists observation and API status without CE",
+      "Qt + DiPO" in probe_text("Result") and "No API" in probe_text("Outcome")
+      and "B · DiPO" in probe_text("Outcome") and "Forward called" in probe_text("Outcome")
+      and "Contacts  1" in probe_text("ResultDetail") and qr.isEnabled())
+tap("probeInfo")
+look("Qt and DiPO - missing ctor")
+check("CP28 shows individual Qt APIs and library availability",
+      part("probePanelDetails").isVisible() and not part("probeABDetails").isVisible()
+      and [probe_text("QtApi%d" % i) for i in range(9)] ==
+      ["Found", "Found", "Found", "Found", "Missing", "Missing", "Found", "Missing", "Found"])
+check("DiPO readiness and manual evidence are independent of missing Qt",
+      [probe_text("PanelApi%d" % i) for i in range(9)] == ["Found"] * 4 + ["Yes"] * 4 + ["1"]
+      and "1 / 66 / 1" in probe_text("PanelLine2") and "Zero  1" in probe_text("PanelLine3"))
+tell(abQtMask=512, abPanelFlags=0, abWithheld=0, abCeForwarded=0, abPanelContacts=0, abPanelZero=0)
+look("Qt and DiPO - no libraries")
+check("unavailable libraries never claim a child export was queried",
+      [probe_text("QtApi%d" % i) for i in range(9)] == ["Missing"] * 3 + ["—"] * 6
+      and "No contact" in probe_text("Outcome"))
+tell(abQtMask=519, abPanelFlags=1, abCeStatus=8, resultProbeState=6, resultProbeReason=6)
+look("Qt and DiPO - missing exports")
+check("loaded libraries and absent exports remain distinct after STOP",
+      [probe_text("QtApi%d" % i) for i in range(9)] == ["Found"] * 3 + ["Missing"] * 6
+      and [probe_text("PanelApi%d" % i) for i in range(4)] == ["Found"] + ["Missing"] * 3
+      and "Stopped" in probe_text("Outcome"))
+tell(abQtMask=1023, abQtStatus=3, abQtDown=1, abQtMove=20, abQtRelease=1, abQtContacts=0,
+     abCeStatus=3, abPanelFlags=63, abWithheld=1, abPanelContacts=1, resultProbeState=4, resultProbeReason=0)
+look("Qt and DiPO - no forward")
+check("contact alone does not imply a forwarding call", "Contact only" in probe_text("Outcome")
+      and "1 / 20 / 1" in probe_text("PanelLine0") and "Forward calls  0" in probe_text("PanelLine1"))
+tap("testBack")
+did("reviewing results never sends more input")
 check_qr("testQr", 1)
 tap("testBack"); tell(resultProbeMode=0)
 check("an ordinary result cannot reuse the A/B summary", not part("probeResult").isVisible() and part("resultTimes").isVisible())

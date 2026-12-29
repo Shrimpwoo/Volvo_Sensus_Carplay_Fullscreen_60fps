@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.27",
-      "versionCode": 29,
-      "summary": "IHU 3.2. Parked A/B test, Qt left then direct CE SendInput right. No hover check. May tap the wrong spot. 10 s, CP27. Close Lysview.",
+      "version": "0.1.28",
+      "versionCode": 30,
+      "summary": "IHU 3.2. Parked Qt + DiPO test. Hands off for Qt, then swipe right once on the map when prompted. 10 s, CP28. Close Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.27.zip",
-      "size": 148570,
-      "sha256": "af79859aa37b1646ca9ca37cf27aba52eb8f0ac53463554285a07cf6ef6cb4ea",
+      "url": "packages/0x000000DB-0.1.28.zip",
+      "size": 148359,
+      "sha256": "ff3774c94fd7f5f53f86ded13b462f0c1085118b3c9dedb6b758503718bfe9f5",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.27",
+          "versionCode": 29,
+          "url": "packages/0x000000DB-0.1.27.zip",
+          "size": 148570,
+          "sha256": "af79859aa37b1646ca9ca37cf27aba52eb8f0ac53463554285a07cf6ef6cb4ea",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.26",
           "versionCode": 28,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.16.zip",
           "size": 113871,
           "sha256": "7ac0099d715ee0dbcfa29a81c4dafc348e6b5e1b312b053efdcab6a1ae4a2e90",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.15",
-          "versionCode": 17,
-          "url": "packages/0x000000DB-0.1.15.zip",
-          "size": 113277,
-          "sha256": "66912d69ed2e652ba951d10dea2b7ffc2c858b79a1f815eda7899130d14773fe",
           "ihu": [
             "3.2"
           ]

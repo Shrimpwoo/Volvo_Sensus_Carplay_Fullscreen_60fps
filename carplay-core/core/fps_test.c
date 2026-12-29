@@ -12,7 +12,8 @@ enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, F
        CP12 = 0x32315043u, CP13 = 0x33315043u, CP14 = 0x34315043u,
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
        CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u, CP23 = 0x33325043u,
-       CP24 = 0x34325043u, CP25 = 0x35325043u, CP26 = 0x36325043u, CP27 = 0x37325043u };
+       CP24 = 0x34325043u, CP25 = 0x35325043u, CP26 = 0x36325043u, CP27 = 0x37325043u,
+       CP28 = 0x38325043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -117,7 +118,7 @@ static int field_count(u32 magic)
   if (magic == CP22) return FIELDS22;
   if (magic == CP23) return FIELDS23;
   if (magic == CP24) return FIELDS24;
-  if (magic == CP25 || magic == CP26 || magic == CP27) return FPS_FIELDS;
+  if (magic == CP25 || magic == CP26 || magic == CP27 || magic == CP28) return FPS_FIELDS;
   return 0;
 }
 
@@ -354,19 +355,32 @@ static int visit_ok(const int *v, const int *prev)
   return 1;
 }
 
-/* CP26 required two hover receipts before B. CP27 dispatches DOWN directly. */
+/* CP26/27 stored a second synthetic input method. CP28 reuses the
+ * same width for a real panel observation without the Qt press hint. */
 static int ab_ok(const int *v, const int *previous, u32 magic)
 {
   if (v[152] != PROBE_AB || v[164] || v[165] || v[242] || v[245]) return 0;
   for (int i = FIELDS24; i < FPS_FIELDS; i += 16) {
     const int *a = v + i;
-    if (a[0] > 10 || a[1] > 21 || a[2] > 1 || a[11] > (i == FIELDS24 ? 0 : 2) ||
-        a[12] > a[11] || a[15] > a[1] + a[2] + a[11] ||
-        a[9] + a[10] != a[8] || (a[14] && a[14] < a[13])) return 0;
-    if (a[0] == 3 && (a[1] != 21 || !a[2])) return 0;
-    if (a[2] && !a[1]) return 0;
-    if (magic == CP27 && (a[11] || a[12] || a[0] == 1 || a[0] == 6)) return 0;
-    if (i != FIELDS24 && (a[0] == 10 || (magic == CP26 && a[1] && a[12] != 2))) return 0;
+    int panel = magic == CP28 && i != FIELDS24;
+    if (a[0] > 10 || a[1] > 21 || a[2] > 1 || a[9] + a[10] != a[8] ||
+        (a[14] && a[14] < a[13]) || (a[2] && !a[1])) return 0;
+    if (magic == CP28) {
+      if (a[0] == 1 || a[0] == 6) return 0;
+      if (panel) {
+        if (!(a[0] == 0 || a[0] == 2 || a[0] == 3 || a[0] == 5 || a[0] == 8) ||
+            a[1] || a[2] || a[15] || a[11] > 255 || a[12] != a[3] ||
+            (previous && (previous[i + 11] & a[11]) != previous[i + 11]) ||
+            ((a[11] & 128) && !(a[11] & 64))) return 0;
+      } else if (a[11] < 512 || a[11] > 1023 || a[12] ||
+                 (previous && previous[i + 11] != a[11])) return 0;
+    } else {
+      if (a[11] > (i == FIELDS24 ? 0 : 2) || a[12] > a[11]) return 0;
+      if (magic == CP27 && (a[11] || a[0] == 1 || a[0] == 6)) return 0;
+      if (i != FIELDS24 && (a[0] == 10 || (magic == CP26 && a[1] && a[12] != 2))) return 0;
+    }
+    if (a[15] > a[1] + a[2] + (magic == CP26 ? a[11] : 0)) return 0;
+    if (!panel && a[0] == 3 && (a[1] != 21 || !a[2])) return 0;
     if (previous && (previous[i] < 3 ? a[0] < previous[i] : a[0] != previous[i] && a[0] != 9)) return 0;
     if (previous) for (int j = 1; j < 16; ++j)
       if (a[j] < previous[i+j]) return 0;
@@ -429,7 +443,7 @@ static void read_slot(u32 index)
     if (fields >= FIELDS23 && !displays_ok(v, previous)) return;
     if (fields >= FIELDS24 && !path_ok(v, previous)) return;
     if (magic == CP25 && (v[152] != PROBE_VISIT || !visit_ok(v, previous))) return;
-    if ((magic == CP26 || magic == CP27) && !ab_ok(v, previous, magic)) return;
+    if ((magic == CP26 || magic == CP27 || magic == CP28) && !ab_ok(v, previous, magic)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
     previous = v;
   }
@@ -511,7 +525,7 @@ static void describe(void)
         result.probe_contacts = v[162];
         result.probe_forwarded = v[163];
         result.probe_nonzero = saved.magic == CP25 ? v[261] : -1;
-        if (saved.magic == CP26 || saved.magic == CP27) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
+        if (saved.magic == CP26 || saved.magic == CP27 || saved.magic == CP28) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
         if (fields >= FIELDS24) memcpy(result.path, v + FIELDS23, sizeof result.path);
       }
     }
@@ -560,7 +574,8 @@ static int export_page(int page)
                        saved.magic == CP23 ? "CP23:%08x:%03d:%03d:" :
                        saved.magic == CP24 ? "CP24:%08x:%03d:%03d:" :
                        saved.magic == CP25 ? "CP25:%08x:%03d:%03d:" :
-                       saved.magic == CP26 ? "CP26:%08x:%03d:%03d:" : "CP27:%08x:%03d:%03d:";
+                       saved.magic == CP26 ? "CP26:%08x:%03d:%03d:" :
+                       saved.magic == CP27 ? "CP27:%08x:%03d:%03d:" : "CP28:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -678,7 +693,7 @@ int fps_begin(int start_pressed)
 
 void fps_begin_ab(void)
 {
-  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP27;
+  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP28;
 }
 
 void fps_capture(const int values[FPS_FIELDS])

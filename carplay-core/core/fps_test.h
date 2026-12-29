@@ -24,7 +24,9 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * CP25 is the 24 s parked visit. Six sets of stage counts and direction
  * masks (248..259), routing returns (260..261), Qt sync detail (262..267)
  * and two further long swap intervals (268..279). A sample over 2500 ms
- * stores -1 for every metric. 10 s A/B uses CP27 with two groups of 16 at 248..279. Other 10 s probes emit CP24. */
+ * stores -1 for every metric. 10 s Qt + DiPO uses CP28 with two groups of 16 at 248..279.
+ * 259 is the Qt lookup mask, 275 the DiPO flags and 276 the withheld Qt presses.
+ * CP26/27 remain readable. Other 10 s probes emit CP24. */
 enum { FPS_FIELDS = 280 };
 enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10, FPS_VISIT_SECONDS = 24 };
 typedef struct {

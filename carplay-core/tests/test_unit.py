@@ -103,7 +103,7 @@ with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
     FPS_PROPS = {name for name in INT_PROPS if name.endswith("Fps")}
     QML_DEFAULTS = {name: int(default) for name, default in
                        re.findall(r"^\s*property\s+int\s+(\w+):\s*(-?\d+)\b", qml, re.M)
-                       if name in TIMING_KEYS or name.startswith(("abQt", "abCe"))}
+                       if name in TIMING_KEYS or name.startswith(("abQt", "abCe", "abPanel", "abWithheld"))}
 HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
@@ -654,13 +654,15 @@ def on_call(_uc, at, _size, _):
     elif n == "LoadLibraryW": r = handle(wstr(arg(0)))
     elif n == "GetProcAddressW":
         symbol = wstr(arg(1))
+        assert symbol != "SendInput", "retired API must not even be queried"
+        if symbol in ABInput.qt: ABInput.queried.add(symbol)
         r = 0 if STORY not in CLOCKS and symbol in ("GetCurrentThread", "GetThreadTimes") else stub(symbol)
         if symbol.startswith(("?currentThreadId@QThread@@", "?winId@QWindow@@")) or symbol in ProbeInput.qt:
             if STORY not in PROBE_CASES or symbol not in ProbeInput.qt: r = 0
             else: assert files[arg(0)].lower() == ProbeInput.qt[symbol]
         elif symbol in ProbeInput.path:
             assert files[arg(0)].lower() == "coredll.dll" and current is gui and Car.phone()
-            assert STORY in PATH_CASES, "Auto must not resolve additional CE APIs"
+            assert STORY in PATH_CASES, "unrelated test resolved path APIs"
         elif symbol in ProbeInput.functions or symbol in ProbeInput.display or symbol == "GetCurrentThreadId":
             assert files[arg(0)].lower() == "coredll.dll"
         if symbol in ProbeInput.missing.get(STORY, ()): r = 0
@@ -2047,7 +2049,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27", b"CP28"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2268,7 +2270,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
-                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280, b"CP27": 280}
+                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280, b"CP27": 280, b"CP28": 280}
 
 
 def recordrecover16():
@@ -2910,6 +2912,7 @@ globals()[STORY]()
 broken = [hex(a) for a, n in sizes.items() if bytes(uc.mem_read(a + n, 16)) != b"\xA5" * 16]
 check("no write behind a block of memory", not broken, broken)
 errors = [x for x in the_log().splitlines() if "ERROR" in x or " there is no " in x]
+if STORY == "probe_ab_missing_ipi": errors = [x for x in errors if ABInput.ipi not in x]
 if STORY == "texturefallback": errors = [x for x in errors if "[screen] single texture pair fallback" not in x]
 if STORY == "bufalloc": errors = [x for x in errors if "[video] buffer 4 of port 1: 80001000" not in x]
 if VERBOSE: print(the_log())

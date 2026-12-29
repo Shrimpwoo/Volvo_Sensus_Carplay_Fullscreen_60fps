@@ -1,6 +1,5 @@
-/* Parked A/B, private to touch_probe.h. One fixed gesture per method.
- * B starts with one absolute MOVE | LEFTDOWN in our foreground view.
- * Observe Qt and DiPO delivery independently of CE acceptance. */
+/* CP28: one optional local Qt drag followed by a real panel swipe.
+ * The second half observes the regular DiPO path without the Qt press hint. */
 static int ab_target(void)
 {
   HWND w = probe.own_window;
@@ -66,51 +65,6 @@ static void ab_qt(u32 now, ab_dispatch send, void *ctx)
   }
 }
 
-static int ab_ce_send(POINT p, unsigned flags)
-{
-  probe_input point = {
-    .x = (p.x * 65535 + 383) / (P_SCREEN_W - 1),
-    .y = (p.y * 65535 + 511) / (P_SCREEN_H - 1),
-    .flags = flags
-  };
-  return input_api.send(1, &point, sizeof point) == 1;
-}
-
-static void ab_ce(u32 now)
-{
-  ab_result *a = &probe.ab[1];
-  if (a->status == AB_WAIT) {
-    a->start = now - probe.origin;
-    if (!input_api.send || !input_api.key || !input_api.at) { ab_finish(a, AB_MISSING, now); return; }
-    a->status = AB_DRAG;
-    probe.state = P_DRAG;
-  }
-  if (!probe.needs_up && (probe.held || (input_api.key(1) & 0x8000))) {
-    probe_stop(now, P_HELD);
-    return;
-  }
-  if (a->sent && now - probe.previous < 16) return;
-  if (a->sent == P_STEPS + 1) {
-    if (!probe_release(now)) probe_stop(now, P_UP_FAILED);
-    else ab_finish(a, AB_SENT, now);
-    return;
-  }
-  POINT p = probe_point(P_STEPS - a->sent);
-  /* The IHU can report 1x1 and return NULL here. Do not require a
-   * positive hit, but stop on another window even before the first DOWN. */
-  HWND hit = input_api.at(p);
-  if (hit && hit != probe.own_window) { probe_stop(now, P_FOCUS); return; }
-  u32 tick = GetTickCount();
-  if (tick - now > 50 || !probe_owned(tick)) { probe_stop(tick, P_OWNER); return; }
-  probe.previous = tick;
-  ++a->sent;
-  if (ab_ce_send(p, a->sent == 1 ? 0x8003u : 0x8001u)) {
-    probe.needs_up = 1;
-    ++a->accepted;
-  } else if (!probe_release(tick)) probe_stop(tick, P_UP_FAILED);
-  else ab_finish(a, AB_REJECT, tick);
-}
-
 void carplay_ab_tick(u32 now, int stop_reason, ab_dispatch send, void *ctx)
 {
   lock_in(&probe_lock);
@@ -120,20 +74,26 @@ void carplay_ab_tick(u32 now, int stop_reason, ab_dispatch send, void *ctx)
   if (probe.state < P_DONE && !probe_owned(now)) probe_stop(now, P_OWNER);
   if (probe.state < P_DONE && !ab_target()) probe_stop(now, P_FOCUS);
   if (probe.state < P_DONE && !probe.dispatching) {
-    ab_result *a = &probe.ab[elapsed >= 6000];
-    if ((probe.qt_up || probe.needs_up) && now - probe.previous > P_LIMIT_MS)
+    ab_result *qt = probe.ab, *panel = qt + 1;
+    if (probe.qt_up && now - probe.previous > P_LIMIT_MS)
       probe_stop(now, P_LATE);
-    else if (elapsed >= 10000) {
-      if (probe.held || probe.needs_up || probe.qt_up) probe_stop(now, P_HELD);
-      else probe.state = P_DONE;
-    } else if (elapsed >= 2000 && a->status < AB_SENT) {
-      if ((a->status == AB_WAIT && elapsed > (elapsed < 6000 ? 2150u : 6150u)) ||
-          elapsed > (elapsed < 6000 ? 3500u : 8000u)) probe_stop(now, P_LATE);
-      else if (elapsed < 6000) ab_qt(now, send, ctx);
-      else if (!probe.worker_at || (int)(now - probe.worker_at) > P_LIMIT_MS) probe_stop(now, P_LATE);
-      else ab_ce(now);
+    else if (elapsed >= 2000 && qt->status < AB_SENT) {
+      if ((qt->status == AB_WAIT && elapsed > 2150) || elapsed > 3500)
+        probe_stop(now, P_LATE);
+      else ab_qt(now, send, ctx);
+      if (probe.state < P_DONE && qt->status >= AB_SENT) probe.state = P_OBSERVE;
+    } else if (elapsed >= FPS_PROBE_SECONDS * 1000u) {
+      if (probe.held) probe_stop(now, P_HELD);
+      else if (panel->status == AB_WAIT) probe_stop(now, P_LATE);
+      else {
+        ab_finish(panel, AB_SENT, now);  /* observation ended, inspect contacts/forwarded */
+        probe.state = P_DONE;
+      }
+    } else if (elapsed >= PANEL_MS && panel->status == AB_WAIT) {
+      panel->start = elapsed;
+      panel->status = AB_DRAG;
+      probe.state = P_DRAG;
     }
-    if (probe.state < P_DONE && a->status >= AB_SENT) probe.state = P_OBSERVE;
   }
   if (probe.state == P_ABORT) ab_qt_release(send, ctx);
   lock_out(&probe_lock);

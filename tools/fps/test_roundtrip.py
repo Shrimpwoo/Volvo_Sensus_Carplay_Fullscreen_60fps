@@ -35,7 +35,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27", b"CP28") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -111,6 +111,43 @@ STEP_B_DIRECT = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
 
 
 class Protocol(unittest.TestCase):
+    def panel_sample(self):
+        # Only the CP28 marker and lookup bits are set (missing ctor, x() double).
+        pages = Pages()
+        pages.add(one_page(b"CP28" + HEAD26[4:] + AB + bytes.fromhex("00 08 00 00 9e 0f")))
+        meta, (row,) = pages.unpack()
+        self.assertEqual(row["qt_api_mask"], 975)
+        return meta, row
+
+    def test_cp28_lookup_and_swipe(self):
+        meta, row = self.panel_sample()
+        self.assertEqual(meta["version"], "0.1.28")
+        self.assertEqual(len(set(FORMATS["CP28"])), 280)
+        self.assertEqual(FORMATS["CP28"][:248], FORMATS["CP24"])
+        self.assertNotIn("ce_sent", row)
+        sample = dict(row, qt_status=4, panel_status=3, panel_flags=255, panel_down_n=1,
+                      panel_withheld=1, panel_contacts=1, panel_forwarded=1, panel_zero_n=1)
+        validate_row(sample, "CP28")
+        html = render(meta, [sample])
+        for label in ("CP28 · 0.1.28", "Qt와 DiPO", "필수 항목 · QMouseEvent 생성자", "QMouseEvent 소멸자",
+                      "QQuickItem::x() · double", "QCoreApplication::sendEvent", "QCoreApplication::notifyInternal",
+                      "오른쪽 이동 확인", "B에서 DiPO 전달 호출을 관측했습니다", "전달 판단에서 제외한 Qt 누름 알림 1회"):
+            self.assertIn(label, html)
+        self.assertNotIn("SendInput", html)
+        self.assertIn("유효한 표본이 없어", render(meta, []))
+
+    def test_cp28_optional_symbols_and_limits(self):
+        meta, row = self.panel_sample()
+        for x, dispatch in ((8, 128), (16, 256)):
+            sample = dict(row, qt_api_mask=512 | 7 | 32 | 64 | x | dispatch)
+            self.assertIn("필요한 함수 조합을 찾았습니다", render(meta, [sample]))
+        for change in (dict(qt_api_mask=511), dict(qt_api_mask=1024), dict(qt_reserved=1),
+                       dict(panel_flags=256), dict(panel_flags=128), dict(panel_withheld=1),
+                       dict(panel_down_n=1), dict(panel_sent=1), dict(panel_accepted=1),
+                       dict(panel_status=7), dict(panel_up=1), dict(panel_zero_n=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**row, **change}, "CP28")
+
     def test_cp26_ab(self):
         self.check_ab("CP26", STEP_B, 24)
 
@@ -684,7 +721,7 @@ class Protocol(unittest.TestCase):
 
     def test_probe_transport_limit(self):
         for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
-                                 ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287)):
+                                 ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287), ("CP28", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -1426,7 +1463,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(pages.unpack(), self.check_record(scenario))
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 28)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 29)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1436,15 +1473,15 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 visit = name.startswith("probe_visit_") or name == "recordrecover25"
-                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27")
+                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27", "recordrecover28")
                 self.assertEqual(meta["requested_s"], 24 if visit else 10)
                 if ab:
                     if name.startswith("recordrecover"):
                         self.assertEqual(meta["version"], "0.1." + name[-2:])
                     elif "SENSUS_TEST_ROOT" in os.environ:
-                        self.assertIn(meta["version"], ("0.1.26", "0.1.27"))
+                        self.assertIn(meta["version"], ("0.1.26", "0.1.27", "0.1.28"))
                     else:
-                        self.assertEqual(meta["version"], "0.1.27")
+                        self.assertEqual(meta["version"], "0.1.28")
                 elif visit:
                     self.assertEqual(meta["version"], "0.1.25")
                 elif name.startswith("recordrecover"):
@@ -1468,28 +1505,46 @@ class RoundTrip(unittest.TestCase):
                         self.assertEqual((last["probe_mode"], last["probe_attempts"]), (5, 0))
                         self.assertIn("10초 A/B 시험", html)
                         self.assertNotIn("SendInput 미시도", html)
-                        for p in ("qt_", "ce_"):
-                            self.assertIn(AB_STATUS[last[p + "status"]], html)
-                        if meta["version"] == "0.1.27":
-                            self.assertEqual((last["ce_hover_sent"], last["ce_hover_seen"]), (0, 0))
-                            self.assertIn("사전 이동 없이 누름부터", html)
-                        if name == "probe_ab_success":
-                            self.assertEqual((last["qt_status"], last["ce_status"]), (3, 3))
-                            self.assertEqual(last["qt_forwarded"], 0)
-                            self.assertGreater(last["ce_forwarded"], 0)
-                            self.assertIn("Qt 이동 관측 · DiPO 호출 없음", html)
-                            self.assertIn("Qt 이동과 DiPO 호출 관측", html)
-                        elif name == "probe_ab_ce_no_press":
-                            accepted = 22 if meta["version"] == "0.1.27" else 24
-                            self.assertEqual((last["ce_accepted"], last["ce_down_n"]), (accepted, 0))
-                            self.assertIn("Qt 누름 미관측", html)
-                        elif meta["version"] == "0.1.26" and name in (
-                                "probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover"):
-                            self.assertEqual((last["ce_status"], last["ce_sent"], last["ce_up"]), (6, 0, 0))
-                            self.assertIn("누름 시도 없음", html)
-                        elif name == "probe_ab_reject_up":
-                            self.assertEqual((last["ce_status"], last["ce_up"]), (9, 0))
-                            self.assertIn("해제 실패", html)
+                        if meta["version"] == "0.1.28":
+                            self.assertIn("QMouseEvent 생성자", html)
+                            self.assertIn("NotifyTouchEvent", html)
+                            self.assertIn(f'전달 판단에서 제외한 Qt 누름 알림 {last["panel_withheld"]}회', html)
+                            self.assertNotIn("SendInput", html)
+                            self.assertTrue(last["qt_api_mask"] & 512)
+                            self.assertEqual((last["panel_sent"], last["panel_up"], last["panel_accepted"]), (0, 0, 0))
+                            if name in ("probe_ab_success", "probe_ab_missing_qt", "probe_ab_panel_only"):
+                                self.assertGreater(last["panel_contacts"], 0)
+                                self.assertGreater(last["panel_forwarded"], 0)
+                                self.assertTrue(last["panel_flags"] & 64)
+                            if name == "probe_ab_missing_qt":
+                                self.assertEqual((last["qt_status"], last["qt_api_mask"] & 32), (4, 0))
+                            if name == "probe_ab_panel_only":
+                                self.assertEqual((last["panel_down_n"], last["panel_withheld"]), (0, 0))
+                            if name in ("probe_ab_qt_only", "probe_ab_tap"):
+                                self.assertEqual(last["panel_forwarded"], 0)
+                        else:
+                            for p in ("qt_", "ce_"):
+                                self.assertIn(AB_STATUS[last[p + "status"]], html)
+                            if meta["version"] == "0.1.27":
+                                self.assertEqual((last["ce_hover_sent"], last["ce_hover_seen"]), (0, 0))
+                                self.assertIn("사전 이동 없이 누름부터", html)
+                            if name == "probe_ab_success":
+                                self.assertEqual((last["qt_status"], last["ce_status"]), (3, 3))
+                                self.assertEqual(last["qt_forwarded"], 0)
+                                self.assertGreater(last["ce_forwarded"], 0)
+                                self.assertIn("Qt 이동 관측 · DiPO 호출 없음", html)
+                                self.assertIn("Qt 이동과 DiPO 호출 관측", html)
+                            elif name == "probe_ab_ce_no_press":
+                                accepted = 22 if meta["version"] == "0.1.27" else 24
+                                self.assertEqual((last["ce_accepted"], last["ce_down_n"]), (accepted, 0))
+                                self.assertIn("Qt 누름 미관측", html)
+                            elif meta["version"] == "0.1.26" and name in (
+                                    "probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover"):
+                                self.assertEqual((last["ce_status"], last["ce_sent"], last["ce_up"]), (6, 0, 0))
+                                self.assertIn("누름 시도 없음", html)
+                            elif name == "probe_ab_reject_up":
+                                self.assertEqual((last["ce_status"], last["ce_up"]), (9, 0))
+                                self.assertIn("해제 실패", html)
                     if visit:
                         self.assertEqual((last["probe_mode"], last["probe_attempts"]), (4, 0))
                         self.assertIn("24초 통합 진단", html)

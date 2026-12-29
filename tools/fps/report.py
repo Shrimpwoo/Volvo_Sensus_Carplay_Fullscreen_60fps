@@ -3,7 +3,7 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (AB_METHODS, AB_STATUS, BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES,
+from fps_schema import (AB_METHODS, AB_STATUS, PANEL_STATUS, BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES,
                         COORD_FIELDS, DIRECT_ONLY, FORMATS,
                         DISPLAY_SOURCES, VISIT_COUNTS, VISIT_DIRS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, MAPPED_FIELDS, RAW_FIELDS,
@@ -283,7 +283,7 @@ def _probe_dependencies(rows, fmt):
 
     def api_list(available):
         return ", ".join(label for i, label in enumerate(PROBE_APIS)
-                         if bool(apis & (1 << i)) == available) or _DASH
+                         if (fmt != "CP28" or i) and bool(apis & (1 << i)) == available) or _DASH
 
     def check(run, bit):
         return ("통과" if checks & bit else "실패") if run else "미실행"
@@ -298,6 +298,9 @@ def _probe_dependencies(rows, fmt):
              f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>')
     if r["probe_mode"] == 3:
         gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
+    elif fmt == "CP28":
+        gates = ("<p>Qt 입력 준비 여부는 위의 함수 조회 결과를 확인하세요. "
+                 "이 화면 크기는 참고용이며 패널 접촉 관측 결과와 별개입니다.</p>")
     elif r["probe_mode"] == 5:
         detail = ("B는 포인터 이동을 미리 확인하지 않고 누름부터 시도합니다." if fmt == "CP27" else
                   "B의 누름 전 위치 확인 결과는 위 표에 있습니다.")
@@ -364,7 +367,9 @@ def _display_summary(rows):
     metrics = [(r[s + "_metrics_w"], r[s + "_metrics_h"]) for r, s in readings]
     if before[0] != live[0][0]:
         reasons.append(f'연결 전후 GetSystemMetrics 변화 · {before[0]} → {live[0][0]}.')
-    if rows[-1]["probe_mode"] == 5:
+    if "panel_flags" in rows[-1]:
+        reasons.append("두 구간의 Qt 이벤트, 패널 접촉과 전달 호출은 위의 A/B 표를 확인하세요.")
+    elif rows[-1]["probe_mode"] == 5:
         reasons.append("화면 크기와 경로 조회는 참고 정보입니다. 각 방식의 실제 전송 여부는 위 A/B 표에서 확인하세요.")
     elif (1, 1) in metrics:
         reasons.append("GetSystemMetrics가 1 × 1을 보고한 시점에는 자동 드래그의 768 × 1024 조건을 충족하지 않습니다.")
@@ -682,6 +687,86 @@ def _visit_gaps(data):
         '<p class="foot interactive">표본별 최장 공백의 종료 시각을 누르면 해당 표본의 세부 기록을 볼 수 있습니다.</p></section>')
 
 
+def _panel_summary(r):
+    """CP28. Display lookups, panel evidence and phone routing independently."""
+    m, f = r["qt_api_mask"], r["panel_flags"]
+    checks = (
+        (1, "Qt5Core.dll", 0), (2, "Qt5Gui.dll", 0), (4, "Qt5Quick.dll", 0),
+        (8, "QQuickItem::x() · double", 4), (16, "QQuickItem::x() · float", 4),
+        (32, "QMouseEvent 생성자", 2), (64, "QMouseEvent 소멸자", 2),
+        (128, "QCoreApplication::sendEvent", 1), (256, "QCoreApplication::notifyInternal", 1),
+    )
+    def api_row(bit, label, library):
+        if not library:
+            result = "불러옴" if m & bit else "로드 실패"
+        elif not m & library:
+            result = "DLL 로드 실패로 조회 불가"
+        else:
+            result = "찾음" if m & bit else "찾지 못함"
+        return f'<tr><th scope="row">{label}</th><td>{result}</td></tr>'
+
+    missing = [name for bit, name, _ in checks if bit in (1, 2, 4) and not m & bit]
+    if m & 4 and not m & 24:
+        missing.append("QQuickItem::x()의 두 반환형")
+    if m & 2:
+        missing.extend(name for bit, name, _ in checks if bit in (32, 64) and not m & bit)
+    if m & 1 and not m & 384:
+        missing.append("sendEvent와 notifyInternal 모두")
+    qt = ("확인되지 않은 필수 항목 · " + ", ".join(missing) if missing else
+          "Qt 이벤트 생성과 전달에 필요한 함수 조합을 찾았습니다.")
+    apis = "".join(api_row(*check) for check in checks)
+    def observed(bit):
+        return "확인" if f & bit else "미확인"
+
+    ipi = " · ".join(f"{name} {observed(1 << i)}" for i, name in enumerate(
+        ("IPILib.dll", "GetInstance", "IPI_ExternalInterface 초기화", "NotifyTouchEvent", "전달 준비")))
+    def pair(prefix, *fields):
+        return " / ".join(str(r[prefix + field]) for field in fields)
+
+    def times(prefix):
+        return " / ".join(_seconds(r[prefix + field]) if r[prefix + field] else _DASH
+                          for field in ("start_ms", "end_ms"))
+
+    label = PANEL_STATUS[r["panel_status"]]
+    snapshots = [
+        ("상태", AB_STATUS[r["qt_status"]], label),
+        ("시작 / 종료", times("qt_"), times("panel_")),
+    ]
+    for title, fields in (("Qt 누름 / 이동 / 해제 / 취소", ("down_n", "move_n", "release_n", "cancel_n")),
+                          ("DiPO 접촉 / 전달 호출", ("contacts", "forwarded")),
+                          ("DiPO 반환 0 / 그 외", ("zero_n", "nonzero_n"))):
+        snapshots.append((title, pair("qt_", *fields), pair("panel_", *fields)))
+    body = "".join(f'<tr><th scope="row">{title}</th><td>{a}</td><td>{b}</td></tr>'
+                   for title, a, b in snapshots)
+    if r["panel_forwarded"]:
+        verdict = "B에서 DiPO 전달 호출을 관측했습니다."
+    elif r["panel_contacts"]:
+        verdict = "B에서 접촉이 관측됐지만 전달 호출은 없었습니다."
+    elif not r["panel_start_ms"]:
+        verdict = "B 구간의 시작이 확인되지 않았습니다."
+    elif not f & 32:
+        verdict = "B에서 DiPO 접촉 목록의 상태를 읽었는지 확인할 수 없습니다."
+    else:
+        verdict = "B에서 전달 후보가 되는 새 접촉을 관측하지 못했습니다."
+    return (
+        '<div id="ab" class="transfer"><div class="scroll"><table aria-label="Qt와 DiPO 관측">'
+        '<thead><tr><th>확인 항목</th><th>A · Qt 자동 입력</th><th>B · 직접 밀기</th></tr></thead>'
+        f'<tbody>{body}</tbody></table></div>'
+        '<h3>A · Qt 함수 조회</h3>'
+        f'<p class="notice">{qt}</p>'
+        f'<p>누름·이동 요청 {r["qt_sent"]}회 · 해제 수락 {r["qt_up"]}회 · 해제 포함 수락 {r["qt_accepted"]}회</p>'
+        '<div class="scroll"><table aria-label="Qt 함수별 조회"><thead><tr><th>라이브러리 또는 함수</th>'
+        f'<th>조회 결과</th></tr></thead><tbody>{apis}</tbody></table></div>'
+        '<p class="foot">x()는 double과 float 중 하나가 필요합니다. sendEvent가 없을 때는 notifyInternal을 '
+        '사용할 수 있습니다. 조회 실패는 해당 이름과 형식의 함수를 찾지 못했다는 뜻입니다.</p>'
+        '<h3>B · DiPO 패널 접촉</h3>'
+        f'<p>{ipi}</p><p>접촉 목록 상태 조회 {observed(32)} · 밀기 감지 {observed(64)} · 오른쪽 이동 {observed(128)}</p>'
+        f'<p>전달 판단에서 제외한 Qt 누름 알림 {r["panel_withheld"]}회</p>'
+        '<p class="foot">2초에 A가 왼쪽으로 드래그를 시도합니다. 5~10초에는 사용자가 오른쪽으로 한 번 밀어야 합니다. '
+        'B에서는 Qt 누름을 집계하고 DiPO가 감지한 밀기로만 전달을 판단합니다. 관측 종료는 입력 성공을 보장하지 않습니다.</p>'
+        f'<p id="verdict" class="notice">{verdict} 아이폰 수신 여부는 미확인입니다. 실제 지도 이동을 화면에서 확인하세요.</p></div>')
+
+
 def _ab_summary(r, fmt):
     """Compare the two final snapshots without inferring delivery to the phone."""
     legacy = fmt == "CP26"
@@ -730,12 +815,13 @@ def _ab_summary(r, fmt):
 
 def _probe_summary(rows, incomplete, fmt):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
-    ab, visit = fmt in ("CP26", "CP27"), fmt == "CP25"
+    ab, visit = fmt in ("CP26", "CP27", "CP28"), fmt == "CP25"
+    ab_heading = "10초 A/B 시험 · Qt와 DiPO" if fmt == "CP28" else "10초 A/B 시험 · Qt와 SendInput"
     cp23 = "live_mask" in FORMATS[fmt]
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
         if ab:
-            return ('<section id="probe"><h2>10초 A/B 시험 · Qt와 SendInput</h2>'
+            return (f'<section id="probe"><h2>{ab_heading}</h2>'
                     '<p class="notice">유효한 표본이 없어 두 방식의 입력 기록을 비교할 수 없습니다.</p></section>')
         if visit:
             return ('<section id="probe"><h2>24초 통합 진단 · One visit</h2>'
@@ -754,7 +840,7 @@ def _probe_summary(rows, incomplete, fmt):
     if visit:
         heading = "24초 통합 진단 · One visit"
     if ab:
-        heading = "10초 A/B 시험 · Qt와 SendInput"
+        heading = ab_heading
     title = f'<section id="probe"><h2>{heading}</h2>'
     sent = "" if ab else _probe_input(r)
     if auto:
@@ -800,7 +886,7 @@ def _probe_summary(rows, incomplete, fmt):
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
     if ab:
-        diagnosis = _ab_summary(r, fmt)
+        diagnosis = _panel_summary(r) if fmt == "CP28" else _ab_summary(r, fmt)
         totals = '<h3>시험 전체 관측값</h3>'
     else:
         diagnosis = (_visit_summary(rows) if visit else "") + (_coordinate_verdict(rows) if cp24 else "")

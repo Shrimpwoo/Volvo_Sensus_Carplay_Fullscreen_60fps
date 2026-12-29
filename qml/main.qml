@@ -61,10 +61,18 @@ Item {
     property int testRemaining: 0
     property int testElapsed: 0                  // whole seconds since the accepted Start tap
     property int testHidden: 0
-    property int probeMode: 0                    // 1 manual, 2 automatic, 3 screen check, 4 guided manual, 5 Qt/CE
+    property int probeMode: 0                    // 1 manual, 2 saved only, 3 screen check, 4 guided manual, 5 Qt + DiPO
     property int probeState: 0
     property int probeReason: 0
-    // CP27 runs both steps directly. Saved CP26 results may include hover calls.
+    // CP28 identifies the Qt API set and observes one physical DiPO swipe.
+    // A zero mask identifies a saved CP26/27 comparison with CE input.
+    property int abQtMask: 0
+    property int abQtContacts: 0
+    property int abPanelContacts: 0
+    property int abPanelFlags: 0
+    property int abWithheld: 0
+    property int abPanelZero: 0
+    property int abPanelNonzero: 0
     property int abQtStatus: 0
     property int abQtSent: 0
     property int abQtUp: 0
@@ -182,7 +190,7 @@ Item {
         if (!(x >= 10 && x < 758 && y >= 56 && y < 912) || (x < 154 && y < 120) !== start) return -1
         return x + 1024 * y
     }
-    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "A/B test"][mode] || "Manual" }
+    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "Qt + DiPO"][mode] || "Manual" }
     function abStatus(status) {
         return ["Not run", "Hover only", "Partial", "Sent", "No API", "No target", "No match",
                 "Rejected", "Stopped", "No release", "No press"][status] || "Unknown"
@@ -327,10 +335,8 @@ Item {
             property int detailPage: 0           // 0 input, 1 display, 2 path
             property int probeChoice: 4
             property bool parked: false
-            property bool autoAllowed: plane.preflightReason === 0
-            property bool blocked: probeChoice === 2 && !autoAllowed
             property bool abResult: !planning && plane.resultProbeMode === 5
-            onBlockedChanged: parked = false
+            property bool panelResult: abResult && (plane.abQtMask & 512) !== 0
             function preflight() {
                 if (!visible || !canArm || !plane.canRestore) return
                 parked = false
@@ -353,7 +359,8 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : abView.visible ? "A/B details" : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? (tests.planning ? "Auto checks" : "Test checks")
+                text: tests.page ? "Test results" : panelView.visible ? "Qt + DiPO" : abView.visible ? "A/B details"
+                      : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? "Test checks"
                       : tests.planning ? "Touch test" : "FPS test"
                 color: T.text; font.pixelSize: pathSwitch.visible ? 34 : 44; font.bold: true
             }
@@ -425,6 +432,8 @@ Item {
                 property string resultMessage: {
                     if (tests.abResult && plane.resultProbeReason === 10)
                         return "Release failed. Open Details to check each step."
+                    if (tests.panelResult && !plane.resultProbeReason)
+                        return "B · Contacts  " + plane.abPanelContacts + "     Forward calls  " + plane.abCeForwarded
                     if (tests.abResult && !plane.resultProbeReason)
                         return "Check map motion visually for A and B."
                     if (plane.resultProbeMode === 4 && plane.resultProbeReason === 13)
@@ -443,7 +452,8 @@ Item {
                 }
                 function issue() {
                     if (!known) return tests.details ? "Tap Refresh to check again" : "Open Details to refresh the check"
-                    if (tests.autoAllowed) return routeName + " · Recheck on map"
+                    if (plane.preflightReason === 0) return routeName + " · Read-only"
+                    if (plane.preflightReason === 1) return "Screen " + sizeRead
                     if (plane.preflightReason === 2) {
                         if (!(apis & 2)) return "GetSystemMetrics unavailable"
                         if (!(apis & 4)) return "GetForegroundWindow unavailable"
@@ -452,10 +462,15 @@ Item {
                         if (!(apis & 32)) return "GetAsyncKeyState unavailable"
                         if (!route) return "No GUI thread route"
                     }
-                    if (plane.preflightReason === 3) return "Screen " + sizeRead + " · Need 768 × 1024"
+                    if (plane.preflightReason === 3) return "Reported size  " + sizeRead
                     return plane.probeDetail(plane.preflightReason, checks)
                 }
                 function outcome() {
+                    if (tests.panelResult) {
+                        var b = plane.abCeStatus === 0 ? "Not run" : plane.abCeStatus >= 4 ? "Stopped"
+                              : plane.abCeForwarded ? "Forward called" : plane.abPanelContacts ? "Contact only" : "No contact"
+                        return "A · Qt   " + plane.abStatus(plane.abQtStatus) + "     B · DiPO   " + b
+                    }
                     if (tests.abResult)
                         return "A · Qt   " + plane.abStatus(plane.abQtStatus) + "      B · CE   " + plane.abStatus(plane.abCeStatus)
                     if (plane.resultProbeMode === 4)
@@ -475,20 +490,21 @@ Item {
                 Text {
                     objectName: "probeResult"
                     x: 20; y: 10; font.pixelSize: 26; font.bold: true
-                    color: tests.planning ? (probeSummary.abSetup || probeSummary.visitSetup || tests.autoAllowed ? "#91efb3" : "#ffbe55")
+                    color: tests.planning ? (probeSummary.abSetup || probeSummary.visitSetup || plane.preflightReason === 0 ? "#91efb3" : "#ffbe55")
+                                          : tests.panelResult && !plane.abCeForwarded ? "#ffbe55"
                                           : tests.abResult && (plane.abQtStatus !== 3 || plane.abCeStatus !== 3) ? "#ffbe55"
                                           : plane.resultProbeState >= 5 ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "Watch for two automatic drags"
+                    text: probeSummary.abSetup ? "Qt API check and one manual swipe"
                           : probeSummary.visitSetup ? "Five swipes  ·  One QR set"
-                          : tests.planning ? (!probeSummary.known ? "Auto not checked" : tests.autoAllowed ? "Auto needs final check"
-                                           : [1, 2, 14].indexOf(plane.preflightReason) >= 0 ? "Auto unsupported" : "Auto blocked")
-                          : plane.probeName(plane.resultProbeMode) + "  ·  " + plane.probeStatus(plane.resultProbeState) +
+                          : tests.planning ? "Read-only checks"
+                          : (tests.abResult && !tests.panelResult ? "A/B test" : plane.probeName(plane.resultProbeMode)) +
+                            "  ·  " + plane.probeStatus(plane.resultProbeState) +
                             (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
                 }
                 Text {
                     objectName: "probeOutcome"
                     x: 20; y: 53; font.pixelSize: tests.abResult ? 21 : 22; color: probeSummary.abSetup ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "B presses directly and may tap the wrong spot."
+                    text: probeSummary.abSetup ? "A may move the map. Wait for B to swipe."
                           : probeSummary.visitSetup ? "Follow the cues  ·  No automatic input"
                           : tests.planning ? probeSummary.issue() : probeSummary.outcome()
                 }
@@ -515,12 +531,91 @@ Item {
                     }
                 }
             }
-            // The saved A/B steps have independent event counts. A skipped
+            // Panel input and Qt lookup results stay side by side on one screen.
+            Item {
+                id: panelView
+                objectName: "probePanelDetails"
+                visible: tests.details && tests.panelResult
+                anchors.fill: parent
+                function apiLabel(i) {
+                    return ["Qt5Core.dll", "Qt5Gui.dll", "Qt5Quick.dll", "QQuickItem.x (dbl)", "QQuickItem.x (float)",
+                            "QMouseEvent ctor", "QMouseEvent dtor", "sendEvent", "notifyInternal"][i]
+                }
+                function panelLabel(i) {
+                    return ["IPILib.dll", "GetInstance", "Initialize", "NotifyTouchEvent", "Interface ready",
+                            "Buffer read", "Swipe detected", "Rightward", "Qt presses withheld"][i]
+                }
+                function value(panel, i) {
+                    var flags = panel ? plane.abPanelFlags : plane.abQtMask
+                    if (panel && i === 8) return String(plane.abWithheld)
+                    if (panel && i >= 4) return flags & (1 << i) ? "Yes" : "No"
+                    if (!panel && (i === 3 || i === 4) && !(flags & 4)) return "—"
+                    if (!panel && (i === 5 || i === 6) && !(flags & 2)) return "—"
+                    if (!panel && i >= 7 && !(flags & 1)) return "—"
+                    if (panel && i > 0 && !(flags & 1)) return "—"
+                    return flags & (1 << i) ? "Found" : "Missing"
+                }
+                Repeater {
+                    model: 2
+                    Item {
+                        id: panelColumn
+                        property bool panel: index === 1
+                        width: 332; height: 374; x: index * 344; y: 202
+                        Text {
+                            x: 10; font.pixelSize: 22; font.bold: true
+                            color: panelColumn.panel ? "#d0c6ff" : "#91efb3"
+                            text: panelColumn.panel ? "B · DiPO panel" : "A · Qt APIs"
+                        }
+                        Repeater {
+                            model: 9
+                            Rectangle {
+                                width: parent.width; height: 37; y: 38 + index * 37
+                                color: index % 2 ? "transparent" : "#222227"
+                                Text {
+                                    x: 10; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 21; color: T.text
+                                    text: panelColumn.panel ? panelView.panelLabel(index) : panelView.apiLabel(index)
+                                }
+                                Text {
+                                    objectName: (panelColumn.panel ? "probePanelApi" : "probeQtApi") + index
+                                    anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 20; font.bold: true
+                                    text: panelView.value(panelColumn.panel, index)
+                                    color: text === "Found" || text === "Yes" ? "#91efb3" : text === "—" ? T.text2
+                                         : !panelColumn.panel && (((index === 3 || index === 4) && (plane.abQtMask & 24)) ||
+                                           (index >= 7 && (plane.abQtMask & 384))) ? T.text2
+                                         : panelColumn.panel && index === 8 ? T.text : "#ffbe55"
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { y: 583; width: parent.width; height: 1; color: "#39393e" }
+                Repeater {
+                    model: 4
+                    Text {
+                        objectName: "probePanelLine" + index
+                        x: 10; y: 593 + index * 36; font.pixelSize: 21; color: T.text
+                        text: ["A · Qt presses / moves / releases     " + plane.abQtDown + " / " + plane.abQtMove + " / " + plane.abQtRelease,
+                               "A · DiPO contacts  " + plane.abQtContacts + "     Forward calls  " + plane.abQtForwarded,
+                               "B · Qt presses / moves / releases     " + plane.abCeDown + " / " + plane.abCeMove + " / " + plane.abCeRelease,
+                               "B · Forward calls  " + plane.abCeForwarded + "     Zero  " + plane.abPanelZero + "     Nonzero  " + plane.abPanelNonzero][index]
+                    }
+                }
+                Text {
+                    x: 10; y: 747; color: T.text2; font.pixelSize: 20
+                    text: "Qt needs one x type and sendEvent or notifyInternal."
+                }
+                Text {
+                    x: 10; y: 781; color: "#ffbe55"; font.pixelSize: 20
+                    text: "Check the map visually. B uses the physical screen."
+                }
+            }
+            // The saved CP26/27 steps have independent event counts. A skipped
             // drag has no Qt observations to compare with a real zero.
             Item {
                 id: abView
                 objectName: "probeABDetails"
-                visible: tests.details && tests.abResult
+                visible: tests.details && tests.abResult && !tests.panelResult
                 anchors.fill: parent
                 function value(ce, row) {
                     var status = ce ? plane.abCeStatus : plane.abQtStatus
@@ -638,6 +733,7 @@ Item {
                 Repeater {
                     model: 10
                     Rectangle {
+                        visible: index !== 0 || (!tests.planning && plane.resultProbeMode === 2)
                         y: 241 + index * 35; width: parent.width; height: 35
                         color: index % 2 ? "transparent" : "#222227"
                         property bool present: (probeSummary.apis & (1 << index)) !== 0
@@ -698,8 +794,7 @@ Item {
                     objectName: "probeRelease"
                     x: 14; y: 779; font.pixelSize: 21
                     color: !tests.planning && plane.resultProbeUpAttempts > 0 && !plane.resultProbeUp ? "#ffbe55" : T.text2
-                    text: tests.planning ? (tests.autoAllowed ? "Stay parked. Keep the map clear of buttons and popups."
-                                                              : "One visit and other manual checks are available.")
+                    text: tests.planning ? "Stay parked. Keep the map clear of buttons and popups."
                           : plane.resultProbeMode === 4 ? "Nonzero returns  " + plane.resultProbeNonzero + "     No automatic input"
                           : "Release    " + (!plane.resultProbeUpAttempts ? "Not attempted"
                             : (plane.resultProbeUp ? "Accepted" : "Rejected") + "    ·    Calls  " + plane.resultProbeUpAttempts)
@@ -851,13 +946,8 @@ Item {
                     return "Both paths miss the main window at some points."
                 }
                 function guard() {
-                    var setup = displayView.reading(displayView.before, 0)
-                    var live = displayView.reading(displayView.live, 0)
-                    if ((displayView.before[0] & 64) && setup !== "768 × 1024")
-                        return "Auto blocked · Setup metrics " + setup
-                    if ((displayView.live[0] & 64) && live !== "768 × 1024")
-                        return "Auto blocked · Live metrics " + live
-                    return "Auto requires separate safety checks."
+                    return "Setup  " + displayView.reading(displayView.before, 0) +
+                           "     Live  " + displayView.reading(displayView.live, 0)
                 }
                 Row {
                     x: 14; y: 202
@@ -957,7 +1047,7 @@ Item {
                     color: "#ffbe55"; font.pixelSize: 22
                 }
                 Text {
-                    x: 14; y: 749; text: "Conversion cannot enable Auto or confirm iPhone delivery."
+                    x: 14; y: 749; text: "Window hits do not confirm iPhone delivery."
                     color: T.text2; font.pixelSize: 21
                 }
             }
@@ -972,17 +1062,17 @@ Item {
                 Row {
                     y: 249; spacing: 8
                     Repeater {
-                        model: [5, 4, 1, 3, 2]
+                        model: [5, 4, 1, 3]
                         Rectangle {
-                            objectName: ["probeAB", "probeVisit", "probeManual", "probeScreen", "probeAuto"][index]
+                            objectName: ["probeAB", "probeVisit", "probeManual", "probeScreen"][index]
                             property bool selected: tests.probeChoice === modelData
-                            width: index ? 125 : 144; height: 80; radius: 14
+                            width: 163; height: 80; radius: 14
                             color: selectMode.pressed ? T.primaryDown : selected ? "#322959" : "#26262b"
                             border.width: selected ? 3 : 0; border.color: "#a998ff"
                             Text {
                                 anchors.centerIn: parent; color: index ? T.text : "#91efb3"; font.pixelSize: index ? 20 : 22
                                 horizontalAlignment: Text.AlignHCenter; font.bold: parent.selected || !index
-                                text: ["A/B test\nQt + CE", "One visit", "Manual\nreference", "Screen\ncheck", "Auto\nsingle drag"][index]
+                                text: ["Qt + DiPO", "One visit", "Manual\nreference", "Screen\ncheck"][index]
                             }
                             MouseArea {
                                 id: selectMode; anchors.fill: parent
@@ -1006,7 +1096,7 @@ Item {
                                 objectName: index ? "probePlanB" : "probePlanA"
                                 anchors.centerIn: parent; horizontalAlignment: Text.AlignHCenter
                                 color: index ? "#d0c6ff" : "#91efb3"; font.pixelSize: 21; font.bold: true
-                                text: index ? "B   6 s · CE SendInput\n240 px right" : "A   2 s · Qt mouse\n240 px left"
+                                text: index ? "B   5–10 s · DiPO\nSwipe right once" : "A   2 s · Qt mouse\nAuto left if available"
                             }
                         }
                     }
@@ -1028,7 +1118,7 @@ Item {
                 }
                 Rectangle {
                     y: 345; width: parent.width; height: 66; color: "#222227"; radius: 14
-                    visible: tests.probeChoice === 1 || tests.probeChoice === 2
+                    visible: tests.probeChoice === 1
                     Text {
                         x: 20; anchors.verticalCenter: parent.verticalCenter; color: T.text; font.pixelSize: 24
                         text: "Center · 240 px left · 0.4 s"
@@ -1047,19 +1137,14 @@ Item {
                     objectName: "probeGuide"
                     y: 427; width: parent.width; color: T.text; font.pixelSize: 25
                     wrapMode: Text.WordWrap; lineHeight: 1.15
-                    text: tests.probeChoice === 5 ? "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold at top left for 1.2 s, then release.\nHands off. Watch each drag. STOP ends early.\nUnplug and capture all QR pages in FPS test."
+                    text: tests.probeChoice === 5 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nA · Hands off. Watch for a left drag.\nB · Swipe right across the center once and lift.\nSTOP ends early. Unplug to see Details and QR."
                          : tests.probeChoice === 4 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nFollow each 4 s cue. Lift after each swipe.\nWatch the map. Press STOP to end early.\nUnplug and capture all QR pages in FPS test."
                          : tests.probeChoice === 3 ? "Arm, connect and open a map.\nHold at top left for 1.2 s, then release.\nKeep hands off for 10 s. Press STOP to end early.\nUnplug and open FPS test → Details to compare\nwindow hits and display sizes."
-                         : tests.blocked ? "Auto cannot be armed. Open Details to review\nthe checks or select Screen check.\nNo touches were sent during the check."
-                         : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\n" +
-                          (tests.probeChoice === 1 ? "Wait for the cue, then drag once and release."
-                                                   : "After 2 s, watch for map motion. Do not touch.") +
-                          "\nPress STOP to interrupt the test."
+                         : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\nWait for the cue, then drag once and release.\nPress STOP to interrupt the test."
                 }
                 Item {
                     objectName: "probeParked"
-                    enabled: !tests.blocked
-                    opacity: enabled ? 1 : 0.45
+
                     y: 621; width: parent.width; height: 88
                     Rectangle {
                         x: 4; anchors.verticalCenter: parent.verticalCenter
@@ -1075,10 +1160,10 @@ Item {
                 Key {
                     objectName: "probeArm"
                     y: 736; width: parent.width; height: 84
-                    enabled: tests.canArm && tests.parked && !tests.blocked
+                    enabled: tests.canArm && tests.parked && [1, 3, 4, 5].indexOf(tests.probeChoice) >= 0
                     opacity: enabled ? 1 : 0.45
-                    label: tests.probeChoice === 5 ? "Arm A/B test" : tests.probeChoice === 4 ? "Arm one visit" : tests.probeChoice === 3 ? "Arm screen check" : tests.probeChoice === 1 ? "Arm manual test"
-                         : tests.blocked ? "Auto unavailable" : "Arm auto test"
+                    label: tests.probeChoice === 5 ? "Arm Qt + DiPO" : tests.probeChoice === 4 ? "Arm one visit"
+                         : tests.probeChoice === 3 ? "Arm screen check" : "Arm manual test"
                     onTapped: if (visible && enabled) {
                         var choice = tests.probeChoice
                         tests.leaveProbe()
@@ -1485,16 +1570,20 @@ Item {
             width: 288; height: 48; color: "#131315"
             property bool guided: plane.probeMode === 4 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
             property bool comparing: plane.probeMode === 5 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
-            property bool stepB: plane.testElapsed >= 4 || plane.abCeStatus > 0
+            property bool stepB: plane.abCeStatus > 0
+            property bool swipeNow: stepB && plane.abCeStatus === 2 && !plane.abCeRelease && !plane.abCeForwarded
             property int abState: stepB ? plane.abCeStatus : plane.abQtStatus
             function abCue() {
-                var step = stepB ? "B · CE" : "A · Qt"
-                var drag = step + (stepB ? " right" : " left")
-                var delay = (stepB ? 6 : 2) - plane.testElapsed
-                if (!abState) return drag + (delay > 0 ? " in " + delay + " s" : " pending")
-                if (abState === 2) return drag
-                if (abState === 3) return drag + " · Watch map"
-                return step + " · " + plane.abStatus(abState)
+                if (stepB) {
+                    if (abState >= 4) return "B · " + plane.abStatus(abState)
+                    if (plane.abCeDown && !plane.abCeRelease) return "B · Swipe right and lift"
+                    return swipeNow ? "B · Swipe right once" : "B · Watch map"
+                }
+                if (plane.testElapsed >= 4) return "B · Get ready"
+                if (!abState) return "A · Qt in " + Math.max(0, 2 - plane.testElapsed) + " s"
+                if (abState === 2) return "A · Qt left"
+                if (abState === 3) return "A · Qt sent · Watch map"
+                return "A · Qt · " + plane.abStatus(abState)
             }
             property int step: Math.min(5, Math.max(0, Math.floor(plane.testElapsed / 4)))
             Row {
@@ -1519,7 +1608,7 @@ Item {
                     if (plane.directStatus) return "Video unavailable"
                     var mode = plane.probeName(plane.probeMode)
                     if (plane.probeMode === 5) {
-                        if (plane.testState === 1) return "A/B · Parked, map open?"
+                        if (plane.testState === 1) return "Parked with map open?"
                         if (probeHud.comparing) return probeHud.abCue()
                     }
                     if (plane.probeMode === 4) {
@@ -1535,7 +1624,7 @@ Item {
                     }
                     if (plane.testState === 1) return mode + " · Parked, map open?"
                     if (plane.probeState === 1) return mode + " · Wait " + Math.max(1, 2 - plane.testElapsed) + " s"
-                    if (plane.probeState === 2) return plane.probeMode === 1 ? "Drag left once" : "Auto · Hands off"
+                    if (plane.probeState === 2) return "Drag left once"
                     if (plane.probeState === 3) return "Watch map · " + Math.max(0, 10 - plane.testElapsed) + " s"
                     return plane.probeStatus(plane.probeState) + (plane.probeReason ? " (" + plane.probeReason + ")" : "")
                 }
@@ -1545,7 +1634,8 @@ Item {
                 visible: probeHud.comparing
                 anchors.horizontalCenter: parent.horizontalCenter; y: 26
                 color: T.text; font.pixelSize: 16; font.bold: true
-                text: "Hands off · " + Math.max(0, 10 - plane.testElapsed) + " s left"
+                text: (probeHud.stepB && (probeHud.swipeNow || (plane.abCeDown && !plane.abCeRelease)) ?
+                       "Center, then lift" : "Hands off") + " · " + Math.max(0, 10 - plane.testElapsed) + " s left"
             }
         }
         Rectangle {

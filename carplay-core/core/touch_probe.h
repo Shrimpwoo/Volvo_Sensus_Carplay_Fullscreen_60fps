@@ -1,25 +1,16 @@
-/* Private to carplay.c. Parked, explicitly armed, fixed map tests.
- * No programmable target, payload, repeat or fallback input path. Only
- * the GUI can issue DOWN or MOVE. The existing touch thread can issue
- * a safety UP even when GUI delivery stalls. Never call Qt under this lock.
- */
+/* Private to carplay.c. Only the GUI can send the fixed local Qt gesture.
+ * Do not call Qt under this lock. The panel phase never invents a contact. */
 static lock probe_lock;
 enum { P_COUNT = 1, P_DRAG, P_OBSERVE, P_DONE, P_UNSUPPORTED, P_ABORT, P_FAILED };
 enum { P_NO_INPUT = 1, P_NO_CHECK, P_GEOMETRY, P_FOCUS, P_OWNER, P_STOP,
        P_EXTRA, P_LATE, P_REJECT, P_UP_FAILED, P_CANCEL, P_LAYOUT, P_HELD,
        P_NO_FILTER, P_INTERNAL };
 enum { P_SCREEN_W = 768, P_SCREEN_H = 1024, P_STEPS = 20, P_LIMIT_MS = 150 };
-enum { A_SEND = 1, A_METRIC = 2, A_FORE = 4, A_POINT = 8, A_OWNER = 16, A_KEY = 32 };
+enum { A_METRIC = 2, A_FORE = 4, A_POINT = 8, A_OWNER = 16, A_KEY = 32 };
 enum { C_CE = 1, C_QT = 2, C_HWND = 4, /* 8 = sync thread, added by the GUI */
        C_GEOMETRY = 16, C_FORE = 32, C_OWNER = 64, C_PATH = 128, C_CONFLICT = 256, C_TESTED = 512 };
-/* Windows CE ARM32 INPUT with the MOUSEINPUT member active. No timestamps,
- * extra information or caller-supplied coordinates. */
-typedef struct { DWORD type; LONG x, y; DWORD data, flags, time, extra; } probe_input;
-_Static_assert(sizeof(probe_input) == 28, "ARM32 INPUT");
-
 static struct {
   HANDLE ce;
-  UINT (*send)(UINT, probe_input *, int);
   int (*metric)(int);
   HWND (*foreground)(void);
   HWND (*at)(POINT);
@@ -30,23 +21,22 @@ static struct {
   int (*release_dc)(HWND, HDC);
   BOOL (*rect)(HWND, RECT *);
 } input_api;
-/* CP26/CP27. One row per driver. Only observed events populate the Qt and
+enum { PANEL_MS = 5000 };
+/* CP28. One row per driver. Only observed events populate the Qt and
  * routing counters. No coordinates or handles enter the recording. */
 enum { AB_WAIT, AB_DRAG = 2, AB_SENT, AB_MISSING, AB_TARGET,
        AB_REJECT = 7, AB_STOP, AB_UP_FAILED, AB_NO_PRESS };
 typedef struct {
   int status, sent, up, down_n, move_n, release_n, cancel_n, contacts, forwarded;
-  int zero, nonzero, hover_sent, hover_seen, start, end, accepted; /* hover fields reserved, zero since CP27 */
+  int zero, nonzero, flags, withheld, start, end, accepted;
 } ab_result;
 _Static_assert(sizeof(ab_result) == 16 * sizeof(int), "A/B method");
 static struct {
-  int mode, state, reason, caps, sent, up;
+  int mode, state, reason, caps;
   probe_info info;
-  int attempts, up_attempts, rejected;
   int down_n, move_n, release_n, cancel_n, contacts, forwarded, held;
-  u32 origin, first, last, gui, previous, worker_at, contact_tick;
+  u32 origin, first, last, gui, previous, contact_tick;
   HWND window, own_window;
-  int needs_up;
   ab_result ab[2];
   int qt_up, dispatching;
   int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
@@ -60,7 +50,6 @@ static void probe_load(void)
   HANDLE ce = LoadLibraryW(L"coredll.dll");
   if (!ce) return;
   input_api.ce = ce;
-  input_api.send = GetProcAddressW(ce, L"SendInput");
   input_api.metric = GetProcAddressW(ce, L"GetSystemMetrics");
   input_api.foreground = GetProcAddressW(ce, L"GetForegroundWindow");
   input_api.at = GetProcAddressW(ce, L"WindowFromPoint");
@@ -98,7 +87,7 @@ static u32 probe_inspect(const probe_identity *id, probe_info *d)
 {
   probe_load();
   memset(d, 0, sizeof *d);
-  d->apis = id->apis | (input_api.send ? A_SEND : 0) | (input_api.metric ? A_METRIC : 0) |
+  d->apis = id->apis | (input_api.metric ? A_METRIC : 0) |
             (input_api.foreground ? A_FORE : 0) | (input_api.at ? A_POINT : 0) |
             (input_api.owner ? A_OWNER : 0) | (input_api.key ? A_KEY : 0);
   d->checks = (id->ce_id ? C_CE : 0) | (id->qt_id ? C_QT : 0) | (id->own_window ? C_HWND : 0);
@@ -115,8 +104,7 @@ static u32 probe_inspect(const probe_identity *id, probe_info *d)
     gui = input_api.owner(id->own_window, 0);
     if (gui) d->route = 3;
   }
-  if (!input_api.send) d->reason = P_NO_INPUT;
-  else if (d->checks & C_CONFLICT) d->reason = P_INTERNAL;
+  if (d->checks & C_CONFLICT) d->reason = P_INTERNAL;
   else if (!gui || !input_api.metric || !input_api.key || !input_api.foreground ||
            !input_api.owner || !input_api.at) d->reason = P_NO_CHECK;
   else if (d->width != P_SCREEN_W || d->height != P_SCREEN_H) d->reason = P_GEOMETRY;
@@ -157,8 +145,7 @@ static POINT probe_point(int step)
   return pt;
 }
 
-/* CP24. Resolve these only on a live Screen check or Manual reference.
- * The automatic gesture keeps its original raw-pixel checks. */
+/* CP24 window helpers. Also used to verify the foreground view for Qt. */
 static struct {
   BOOL (*client)(HWND, RECT *);
   BOOL (*map)(HWND, POINT *);
@@ -363,42 +350,15 @@ static void ab_finish(ab_result *a, int status, u32 now)
   a->end = (int)(now - probe.origin);
 }
 
-/* UP never changes pointer position. A rejected UP receives one release-only
- * retry. A failed DOWN never schedules moves. */
-static int probe_release(u32 now)
-{
-  if (!probe.needs_up) return 1;
-  probe.needs_up = 0;
-  int ab = probe.mode == PROBE_AB;
-  if (!ab) probe.last = now - probe.origin;
-  probe_input up = { .flags = 4 };
-  for (int tries = 0; tries < 2; ++tries) {
-    if (!ab) { ++probe.attempts; ++probe.up_attempts; }
-    if (input_api.send(1, &up, sizeof up) == 1) {
-      if (ab) {
-        probe.ab[1].up = 1;
-        ++probe.ab[1].accepted;
-      } else {
-        probe.up = 1;
-        ++probe.sent;
-      }
-      return 1;
-    }
-    if (!ab) ++probe.rejected;
-  }
-  return 0;
-}
-
 static void probe_stop(u32 now, int reason)
 {
   if (probe.state >= P_DONE) return;
-  if (!probe_release(now)) reason = P_UP_FAILED;
   probe.reason = reason;
   if (probe.mode == PROBE_AB) {
     for (int i = 0; i < 2; ++i) {
       ab_result *a = probe.ab + i;
       if (a->status < AB_SENT)
-        ab_finish(a, reason == P_UP_FAILED && i && a->sent ? AB_UP_FAILED : reason == P_FOCUS ? AB_TARGET : AB_STOP, now);
+        ab_finish(a, reason == P_FOCUS ? AB_TARGET : AB_STOP, now);
     }
     probe.state = P_ABORT;
     return;
@@ -408,15 +368,16 @@ static void probe_stop(u32 now, int reason)
                 reason == P_NO_FILTER || reason == P_INTERNAL ? P_UNSUPPORTED : P_ABORT;
 }
 
-static void probe_watch(u32 now)
+/* Sample only the already existing panel reader. No extra device reads,
+ * no coordinates in the results. Direction is meaningful only for a swipe. */
+static int panel_evidence(u32 tick, int flags)
 {
   lock_in(&probe_lock);
-  probe.worker_at = now;
-  if (probe.needs_up) {
-    if (!probe_owned(now)) probe_stop(now, P_OWNER);
-    else if ((int)(now - probe.previous) > P_LIMIT_MS) probe_stop(now, P_LATE);
-  }
+  int active = probe.mode == PROBE_AB && probe.state < P_DONE &&
+               (int)(tick - probe.origin) >= PANEL_MS && tick - probe.origin < FPS_PROBE_SECONDS * 1000u;
+  if (active) probe.ab[1].flags |= flags | __atomic_load_n(&panel_apis, __ATOMIC_ACQUIRE);
   lock_out(&probe_lock);
+  return active;
 }
 
 /* Six four-second windows. Derive the bucket from the observation tick,
@@ -452,12 +413,14 @@ static void probe_contact(u32 down)
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
     if (probe.mode == PROBE_AB) {
-      ab_result *a = &probe.ab[down - probe.origin >= 6000];
-      if (++a->contacts > 1 || !a->sent || a->status != AB_DRAG) probe_stop(GetTickCount(), P_EXTRA);
+      int panel = down - probe.origin >= PANEL_MS;
+      ab_result *a = &probe.ab[panel];
+      if (++a->contacts > 1 || (!panel && (!a->sent || a->status != AB_DRAG)))
+        probe_stop(GetTickCount(), P_EXTRA);
     }
     visit_count(down, 8);
     probe.contact_tick = down;
-    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN || (probe.mode == 2 && probe.contacts > 1))
+    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN)
       probe_stop(GetTickCount(), P_EXTRA);
   }
   lock_out(&probe_lock);
@@ -469,7 +432,7 @@ static void probe_forward(u32 down, int result)
   if ((int)(down - probe.origin) > 0) {
     ++probe.forwarded;
     if (probe.mode == PROBE_AB) {
-      ab_result *a = &probe.ab[down - probe.origin >= 6000];
+      ab_result *a = &probe.ab[down - probe.origin >= PANEL_MS];
       ++a->forwarded;
       if (result) ++a->nonzero; else ++a->zero;
     }
@@ -480,7 +443,7 @@ static void probe_forward(u32 down, int result)
   lock_out(&probe_lock);
 }
 
-void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_reason)
+void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int qt_api_mask)
 {
   probe_info info;
   u32 gui = probe_inspect(id, &info);
@@ -492,38 +455,36 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int arm_re
   probe.gui = gui;
   probe.info = info;
   probe.own_window = id->own_window;
-  probe.caps = (input_api.send ? 1 : 0) | (input_api.metric ? 2 : 0) |
+  probe.caps = (input_api.metric ? 2 : 0) |
                (info.width == P_SCREEN_W && info.height == P_SCREEN_H ? 4 : 0) |
                (gui && input_api.foreground && input_api.at && input_api.owner ? 8 : 0) |
                (info.apis & PROBE_FILTER ? 32 : 0) | (input_api.key ? 128 : 0);
   __atomic_store_n(&probe_owner_lost, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&probe_running, 1u, __ATOMIC_RELEASE);
   if (probe_owned(GetTickCount())) probe.caps |= 64;
-  /* A failed recheck at arm time can veto Auto, never authorize it. */
   if (mode == PROBE_AB) {
+    probe.ab[0].flags = qt_api_mask;
+    probe.ab[1].flags = __atomic_load_n(&panel_apis, __ATOMIC_ACQUIRE);
     if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
-  } else if (mode == 2 && arm_reason) {
-    probe_stop(now, arm_reason);
-  } else if (mode != PROBE_SCREEN && mode != PROBE_VISIT) {
-    int target = info.reason ? info.reason : probe_target(-1);
-    if (mode == 2) {
-      if (target) probe_stop(now, target);
-      else if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
-    }
-  }
+  } else if (mode == 1 && !info.reason) probe_target(-1);
   lock_out(&probe_lock);
 }
 
-void carplay_probe_note(int event)
+int carplay_probe_note(int event)
 {
   lock_in(&probe_lock);
   u32 now = GetTickCount();
+  int pass = 1;
   if (probe.mode == PROBE_AB) {
-    int ce = now - probe.origin >= 6000;
-    ab_result *a = &probe.ab[ce];
+    int panel = now - probe.origin >= PANEL_MS;
+    ab_result *a = &probe.ab[panel];
     if (event == PROBE_PRESS) {
       ++a->down_n;
-      if (a->down_n > 1 || a->status != AB_DRAG || !a->sent || (!ce && !probe.dispatching))
+      if (panel) {
+        ++a->withheld;
+        pass = 0;
+      }
+      if (a->down_n > 1 || (!panel && (a->status != AB_DRAG || !a->sent || !probe.dispatching)))
         probe_stop(now, P_EXTRA);
     } else if (event == PROBE_MOVE) ++a->move_n;
     else if (event == PROBE_CANCEL) ++a->cancel_n;
@@ -538,8 +499,7 @@ void carplay_probe_note(int event)
     }
     if ((probe.mode == 1 || probe.mode == PROBE_VISIT) && probe.down_n == 1)
       probe.first = now - probe.origin;
-    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN ||
-        (probe.mode == 2 && (probe.down_n > 1 || !probe.sent)))
+    if (probe.state == P_COUNT || probe.mode == PROBE_SCREEN)
       probe_stop(now, P_EXTRA);
   } else if (event == PROBE_MOVE) {
     ++probe.move_n;
@@ -552,10 +512,10 @@ void carplay_probe_note(int event)
     } else {
       ++probe.release_n;
       visit_count(now, 4);
-      if (probe.needs_up) probe_stop(now, P_EXTRA);
     }
   }
   lock_out(&probe_lock);
+  return pass;
 }
 
 static void probe_step(u32 now)
@@ -576,62 +536,11 @@ static void probe_step(u32 now)
     } else probe.state = elapsed >= 4000 && elapsed < 20000 ? P_DRAG : P_OBSERVE;
     return;
   }
-  if (elapsed < 2000) {
-    if (probe.mode == 2) {
-      int reason = probe_target(0);
-      if (reason) probe_stop(now, reason);
-    }
-    return;
-  }
-  if (probe.mode == 1 || probe.state == P_OBSERVE) {
-    if (elapsed >= 9000) {
-      if (probe.held) probe_stop(now, P_HELD);
-      else probe.state = P_DONE;
-    } else if (probe.mode == 1) probe.state = elapsed < 8000 ? P_DRAG : P_OBSERVE;
-    return;
-  }
-  if (probe.mode != 2) { probe_stop(now, P_INTERNAL); return; }
-  /* Exactly one sample per GUI beat. Never compress overdue movements
-   * into a burst. A stalled GUI has an independent release in probe_watch. */
-  if (elapsed > 2800 || (!probe.sent && elapsed > 2150) ||
-      (probe.sent && now - probe.previous > P_LIMIT_MS) ||
-      !probe.worker_at || (int)(now - probe.worker_at) > P_LIMIT_MS) {
-    probe_stop(now, P_LATE);
-    return;
-  }
-  if (probe.sent && now - probe.previous < 15) return;
-  if (probe.sent > P_STEPS) {
-    if (!probe_release(now)) probe_stop(now, P_UP_FAILED);
-    else probe.state = P_OBSERVE;
-    return;
-  }
-  int step = probe.sent;
-  int reason = probe_target(step ? step : -1);
-  if (reason) { probe_stop(now, reason); return; }
-  if (!step && (probe.held || (input_api.key(1) & 0x8000))) {
-    probe_stop(now, P_HELD);
-    return;
-  }
-  u32 tick = GetTickCount();
-  if (tick - now > 50) { probe_stop(tick, P_LATE); return; }
-  if (!probe_owned(tick)) { probe_stop(tick, P_OWNER); return; }
-  POINT pixel = probe_point(step);
-  probe_input point = {
-    .x = (pixel.x * 65535 + 383) / (P_SCREEN_W - 1),
-    .y = (pixel.y * 65535 + 511) / (P_SCREEN_H - 1),
-    .flags = step ? 0x8001u : 0x8003u
-  };
-  ++probe.attempts;
-  if (input_api.send(1, &point, sizeof point) != 1) {
-    ++probe.rejected;
-    probe_stop(tick, P_REJECT);
-    return;
-  }
-  if (!step) probe.first = tick - probe.origin;
-  probe.previous = tick;
-  probe.needs_up = 1;
-  probe.state = P_DRAG;
-  ++probe.sent;
+  if (probe.mode != 1) { probe_stop(now, P_INTERNAL); return; }
+  if (elapsed >= 9000) {
+    if (probe.held) probe_stop(now, P_HELD);
+    else probe.state = P_DONE;
+  } else if (elapsed >= 2000) probe.state = elapsed < 8000 ? P_DRAG : P_OBSERVE;
 }
 
 #include "touch_ab.h"
@@ -648,13 +557,13 @@ void carplay_probe_snapshot(int *v, int *visit)
 {
   lock_in(&probe_lock);
   v[0] = probe.mode; v[1] = probe.state; v[2] = probe.reason; v[3] = probe.caps;
-  v[4] = probe.sent; v[5] = probe.up; v[6] = probe.down_n; v[7] = probe.move_n;
+  v[4] = v[5] = 0; v[6] = probe.down_n; v[7] = probe.move_n;
   v[8] = probe.release_n; v[9] = probe.cancel_n; v[10] = probe.contacts; v[11] = probe.forwarded;
   v[12] = (int)probe.first; v[13] = (int)probe.last; v[14] = probe.held;
-  v[15] = probe.mode == 2 ? P_STEPS + 2 : 0;
+  v[15] = 0;
   v[16] = probe.info.apis; v[17] = probe.info.checks; v[18] = probe.info.route;
   v[19] = probe.info.width; v[20] = probe.info.height;
-  v[21] = probe.attempts; v[22] = probe.up_attempts; v[23] = probe.rejected;
+  v[21] = v[22] = v[23] = 0;
   if (visit && probe.mode == PROBE_AB) memcpy(visit, probe.ab, sizeof probe.ab);
   else if (visit) {
     for (int i = 0; i < 6; ++i) {

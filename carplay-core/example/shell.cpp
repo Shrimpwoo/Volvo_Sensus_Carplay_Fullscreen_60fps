@@ -382,7 +382,7 @@ public:
   }
 
   AbMouse abMouse;
-  int abCache[15] = {};
+  int abCache[22] = {};
 
   static int sendLocal(void *ctx, int type, int x, int y)
   {
@@ -396,9 +396,13 @@ public:
   {
     static const char *const names[] = {
         "abQtStatus", "abQtSent", "abQtUp", "abQtDown", "abQtMove", "abQtRelease", "abQtForwarded",
-        "abCeStatus", "abCeSent", "abCeUp", "abCeDown", "abCeMove", "abCeRelease", "abCeForwarded", "abCeHover" };
-    static const int indices[] = {0,1,2,3,4,5,8,16,17,18,19,20,21,24,27};
-    for (int i = 0; i < 15; ++i) updateProperty(names[i], ab[indices[i]], abCache[i]);
+        "abCeStatus", "abCeSent", "abCeUp", "abCeDown", "abCeMove", "abCeRelease", "abCeForwarded", "abCeHover",
+        "abQtMask", "abQtContacts", "abPanelContacts", "abPanelFlags", "abWithheld", "abPanelZero", "abPanelNonzero" };
+    static const int indices[] = {0,1,2,3,4,5,8,16,17,18,19,20,21,24,27,11,7,23,27,28,25,26};
+    static_assert(sizeof names / sizeof *names == sizeof indices / sizeof *indices &&
+                  sizeof indices == sizeof abCache, "combined test fields");
+    for (unsigned i = 0; i < sizeof indices / sizeof *indices; ++i)
+      updateProperty(names[i], ab[indices[i]], abCache[i]);
   }
 
   void probeBeat(unsigned now, int stop = 0)
@@ -521,11 +525,12 @@ public:
     else if (what == 2) carplay_show(v);
     else if (what == 3) {
       if (v == 1 && !screen_direct_status()) {
-        if (probeActive()) carplay_probe_note(PROBE_PRESS);
+        // B observes Qt normally but lets only a real DiPO swipe authorize routing.
+        bool passPress = !probeActive() || carplay_probe_note(PROBE_PRESS);
         pressed = true;
         released = false;
         ++touchCount;
-        carplay_press();
+        if (passPress) carplay_press();
       } else if ((!v || v == 2) && pressed) {
         if (probeActive()) carplay_probe_note(v == 2 ? PROBE_CANCEL : PROBE_RELEASE);
         pressed = false;
@@ -559,7 +564,7 @@ public:
              carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       preflight();
     }
-    else if (what == 8 && (v == 1 || v == 2 || v == PROBE_SCREEN || v == PROBE_VISIT || v == PROBE_AB) && hasProbe && last.layoutState == 4 &&
+    else if (what == 8 && (v == 1 || v == PROBE_SCREEN || v == PROBE_VISIT || v == PROBE_AB) && hasProbe && last.layoutState == 4 &&
              !changing && carplay_link == LINK_READY && carplay_live <= LIVE_NO && fps_status()->state == FPS_IDLE) {
       /* Separate reservation from the ordinary duration and Start commands.
        * The local hold-to-start is required once more on the connected map. */
@@ -571,7 +576,6 @@ public:
         carplay_probe_preflight(&id, &d);
         readDisplay(id, &d, 0, beforeDisplay);
         if (v == PROBE_AB) abMouse.load();
-        armReason = d.reason;
         profile = 0;
         hudMode = 0;
         probeMode = v;
@@ -591,7 +595,7 @@ public:
       publishTest();
     }
     else if (((what == 6 && !probeMode) || (what == 9 && probeMode && !pressed && hasProbe)) &&
-             (v == 1 || (what == 9 && probeMode != 2 && probeMode != PROBE_AB && v > 1 && localPoint(v - 2, true))) &&
+             (v == 1 || (what == 9 && probeMode != PROBE_AB && v > 1 && localPoint(v - 2, true))) &&
              hasStart && counting && allowed && shown && !changing &&
              last.layoutState == 4 && carplay_link == LINK_PHONE && carplay_live == LIVE_YES &&
              carplay_w == FULL_W && carplay_h == FULL_H && carplay_allow_full_request() &&
@@ -603,12 +607,10 @@ public:
         probe_identity id = probeIdentity();
         if (probeMode == PROBE_AB) fps_begin_ab();
         probeSyncId = false;
-        carplay_probe_begin(probeMode, testStarted, &id, armReason);
-        readDisplay(id, 0, 0, liveDisplay, probeMode == 2 ? 0 : livePath);
-        if (probeMode != 2) {
-          for (int i = 18; i < PATH_FIELDS; ++i) livePath[i] = 0;
-          if (v > 1) carplay_probe_compare(&id, (v - 2) & 1023, (v - 2) >> 10, livePath + 18);
-        }
+        carplay_probe_begin(probeMode, testStarted, &id, abMouse.apiMask);
+        readDisplay(id, 0, 0, liveDisplay, livePath);
+        for (int i = 18; i < PATH_FIELDS; ++i) livePath[i] = 0;
+        if (v > 1) carplay_probe_compare(&id, (v - 2) & 1023, (v - 2) >> 10, livePath + 18);
         recordedStart = false;
         probeBeat(GetTickCount());
       }
@@ -878,7 +880,7 @@ private:
         }
         if (probeSyncId) values[169] |= 8;
         /* Preserve Start. Repeat the read-only path checks during rest
-         * windows, keeping them off the guided swipe and Auto paths. */
+         * windows, keeping them off the guided swipe and Qt paths. */
         if ((probeMode == PROBE_SCREEN || (probeMode == PROBE_VISIT &&
              (now - testStarted < 4000 || now - testStarted >= 20000))) && recordedStart &&
             (values[153] == 3 || values[153] == 4) && elapsed &&
@@ -891,8 +893,7 @@ private:
           values[176 + i] = beforeDisplay[i];
           values[176 + DISPLAY_FIELDS + i] = liveDisplay[i];
         }
-        if (probeMode != 2)
-          for (int i = 0; i < PATH_FIELDS; ++i) values[224 + i] = livePath[i];
+        for (int i = 0; i < PATH_FIELDS; ++i) values[224 + i] = livePath[i];
       }
       fps_capture(values);
       if (fps_status()->state == FPS_ACTIVE) set("testRemaining", fps_status()->remaining);
@@ -1014,7 +1015,6 @@ private:
   WindowInt windowBox[4] = {};
   int beforeDisplay[DISPLAY_FIELDS] = {}, liveDisplay[DISPLAY_FIELDS] = {};
   int livePath[PATH_FIELDS] = {};
-  int armReason = 0;
   bool publishedDisplay = false, recordedStart = false;
   ThreadId threadId = 0, qtThreadId = 0;
   WinId winId = 0;

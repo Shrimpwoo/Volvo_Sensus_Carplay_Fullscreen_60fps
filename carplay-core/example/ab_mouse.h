@@ -13,6 +13,9 @@ class AbMouse {
   bool loaded = false, wide = false, known = false;
 
 public:
+  // CP28 records each resolution, including alternatives we did not use.
+  // Keep the marker even when none of the optional libraries loaded.
+  int apiMask = 512;
   void load()
   {
     if (loaded) return;
@@ -21,14 +24,21 @@ public:
     HANDLE quick = LoadLibraryW(L"Qt5Quick.dll");
     if (quick) {
       wide = GetProcAddressW(quick, L"?x@QQuickItem@@QBANXZ") != 0;
-      known = wide || GetProcAddressW(quick, L"?x@QQuickItem@@QBAMXZ");
+      bool narrow = GetProcAddressW(quick, L"?x@QQuickItem@@QBAMXZ") != 0;
+      known = wide || narrow;
+      apiMask |= 4 | (wide ? 8 : 0) | (narrow ? 16 : 0);
     }
-    if (!gui || !core) return;
-    construct = (Construct)GetProcAddressW(gui,
-        L"??0QMouseEvent@@QAA@W4Type@QEvent@@ABVQPointF@@1W4MouseButton@Qt@@V?$QFlags@W4MouseButton@Qt@@@@V?$QFlags@W4KeyboardModifier@Qt@@@@@Z");
-    destroy = (Destroy)GetProcAddressW(gui, L"??1QMouseEvent@@UAA@XZ");
-    send = (Send)GetProcAddressW(core, L"?sendEvent@QCoreApplication@@SA_NPAVQObject@@PAVQEvent@@@Z");
-    if (!send) notify = (Notify)GetProcAddressW(core, L"?notifyInternal@QCoreApplication@@QAA_NPAVQObject@@PAVQEvent@@@Z");
+    if (gui) {
+      construct = (Construct)GetProcAddressW(gui,
+          L"??0QMouseEvent@@QAA@W4Type@QEvent@@ABVQPointF@@1W4MouseButton@Qt@@V?$QFlags@W4MouseButton@Qt@@@@V?$QFlags@W4KeyboardModifier@Qt@@@@@Z");
+      destroy = (Destroy)GetProcAddressW(gui, L"??1QMouseEvent@@UAA@XZ");
+      apiMask |= 2 | (construct ? 32 : 0) | (destroy ? 64 : 0);
+    }
+    if (core) {
+      send = (Send)GetProcAddressW(core, L"?sendEvent@QCoreApplication@@SA_NPAVQObject@@PAVQEvent@@@Z");
+      notify = (Notify)GetProcAddressW(core, L"?notifyInternal@QCoreApplication@@QAA_NPAVQObject@@PAVQEvent@@@Z");
+      apiMask |= 1 | (send ? 128 : 0) | (notify ? 256 : 0);
+    }
   }
 
   bool ready() const { return known && construct && destroy && (send || notify); }

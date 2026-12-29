@@ -13,7 +13,7 @@ enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, F
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
        CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u, CP23 = 0x33325043u,
        CP24 = 0x34325043u, CP25 = 0x35325043u, CP26 = 0x36325043u, CP27 = 0x37325043u,
-       CP28 = 0x38325043u, CP29 = 0x39325043u };
+       CP28 = 0x38325043u, CP29 = 0x39325043u, CP30 = 0x30335043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -118,7 +118,7 @@ static int field_count(u32 magic)
   if (magic == CP22) return FIELDS22;
   if (magic == CP23) return FIELDS23;
   if (magic == CP24) return FIELDS24;
-  if (magic == CP25 || magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29) return FPS_FIELDS;
+  if (magic == CP25 || magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30) return FPS_FIELDS;
   return 0;
 }
 
@@ -366,6 +366,23 @@ static int slider_ok(const int *a)
   return a[0] != 3 || (a[3] == 1 && a[4] == 20 && a[5] == 1);
 }
 
+/* CP30 carries a single live test in the old B row. A requested
+ * gesture may have no corresponding Qt events or panel observations. */
+static int naver_ok(const int *a)
+{
+  int status = a[0], n = a[1], up = a[2], api = a[12];
+  if (api > 1 || a[15] != !!n || a[11] != (n ? (n - 1) * 12 : 0) ||
+      (n ? (!api || a[13] < 3000 || a[13] > 3150) : a[13] != 0)) return 0;
+  switch (status) {
+    case 0: return api && !n && !a[14];
+    case 2: return api && n && !up && !a[14];
+    case 3: return api && n == 21 && up;
+    case 4: return !api && !n;
+    case 5: case 8: return up == !!n;
+    default: return 0;
+  }
+}
+
 static int ab_ok(const int *v, const int *previous, u32 magic)
 {
   if (v[152] != PROBE_AB || v[164] || v[165] || v[242] || v[245]) return 0;
@@ -374,7 +391,11 @@ static int ab_ok(const int *v, const int *previous, u32 magic)
     int panel = magic == CP28 && i != FIELDS24;
     if (a[0] > 10 || a[1] > 21 || a[2] > 1 || a[9] + a[10] != a[8] ||
         (a[14] && a[14] < a[13]) || (a[2] && !a[1])) return 0;
-    if (magic == CP29 && i != FIELDS24) {
+    if (magic == CP30) {
+      if (i == FIELDS24) {
+        for (int j = 0; j < 16; ++j) if (a[j] != (j == 11 ? 2048 : 0)) return 0;
+      } else if (!naver_ok(a) || (previous && previous[i + 12] != a[12])) return 0;
+    } else if (magic == CP29 && i != FIELDS24) {
       if (!slider_ok(a)) return 0;
     } else if (magic == CP28 || magic == CP29) {
       if (a[0] == 1 || a[0] == 6) return 0;
@@ -461,7 +482,7 @@ static void read_slot(u32 index)
     if (fields >= FIELDS23 && !displays_ok(v, previous)) return;
     if (fields >= FIELDS24 && !path_ok(v, previous)) return;
     if (magic == CP25 && (v[152] != PROBE_VISIT || !visit_ok(v, previous))) return;
-    if ((magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29) && !ab_ok(v, previous, magic)) return;
+    if ((magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30) && !ab_ok(v, previous, magic)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
     previous = v;
   }
@@ -543,7 +564,7 @@ static void describe(void)
         result.probe_contacts = v[162];
         result.probe_forwarded = v[163];
         result.probe_nonzero = saved.magic == CP25 ? v[261] : -1;
-        if (saved.magic == CP26 || saved.magic == CP27 || saved.magic == CP28 || saved.magic == CP29) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
+        if (saved.magic == CP26 || saved.magic == CP27 || saved.magic == CP28 || saved.magic == CP29 || saved.magic == CP30) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
         if (fields >= FIELDS24) memcpy(result.path, v + FIELDS23, sizeof result.path);
       }
     }
@@ -594,7 +615,8 @@ static int export_page(int page)
                        saved.magic == CP25 ? "CP25:%08x:%03d:%03d:" :
                        saved.magic == CP26 ? "CP26:%08x:%03d:%03d:" :
                        saved.magic == CP27 ? "CP27:%08x:%03d:%03d:" :
-                       saved.magic == CP28 ? "CP28:%08x:%03d:%03d:" : "CP29:%08x:%03d:%03d:";
+                       saved.magic == CP28 ? "CP28:%08x:%03d:%03d:" : saved.magic == CP29 ? "CP29:%08x:%03d:%03d:" :
+                       "CP30:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -712,7 +734,7 @@ int fps_begin(int start_pressed)
 
 void fps_begin_ab(void)
 {
-  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP29;
+  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP30;
 }
 
 void fps_capture(const int values[FPS_FIELDS])

@@ -7,7 +7,6 @@
  * meta-object written out by hand below (what moc would generate for a class with a signal and ten slots). */
 #include "view.h"
 #include "fps_test.h"
-#include "ab_mouse.h"
 
 /* ---- meta-object of ViewShell ------------------------------------------------ */
 
@@ -381,34 +380,27 @@ public:
            fps_status()->duration == (probeMode == PROBE_VISIT ? FPS_VISIT_SECONDS : FPS_PROBE_SECONDS);
   }
 
-  AbMouse abMouse;
-  int abCache[25] = {};
-
-  static int sendLocal(void *ctx, int type, int x, int y)
-  {
-    ViewShell *self = static_cast<ViewShell *>(ctx);
-    int ox = self->windowBox[0] ? self->windowBox[0](self->view->window()) : 0;
-    int oy = self->windowBox[1] ? self->windowBox[1](self->view->window()) : 0;
-    return self->abMouse.deliver(self->view->object(), type, x, y, ox, oy);
-  }
+  int abCache[27] = {};
 
   void publishAB(const int *ab)
   {
-    // Output the original B fields when opening a pre-CP29 record.
-    // Never show a local displacement as old panel flags or CE hover data.
-    enum { both, legacy, local };
+    // Legacy records keep their original meanings. CP30 counts
+    // submitted coordinates and independently observed events.
+    enum { both, legacy, local, touch, observed };
     static const struct { const char *name; unsigned char index, scope; } fields[] = {
         {"abQtStatus",0,both}, {"abQtSent",1,both}, {"abQtUp",2,both}, {"abQtDown",3,both},
         {"abQtMove",4,both}, {"abQtRelease",5,both}, {"abQtForwarded",8,both},
         {"abCeStatus",16,both}, {"abCeSent",17,both}, {"abCeUp",18,both}, {"abCeDown",19,both},
-        {"abCeMove",20,both}, {"abCeRelease",21,both}, {"abCeForwarded",24,legacy}, {"abCeHover",27,legacy},
-        {"abQtMask",11,both}, {"abQtContacts",7,both}, {"abPanelContacts",23,legacy}, {"abPanelFlags",27,legacy},
-        {"abWithheld",28,legacy}, {"abPanelZero",25,legacy}, {"abPanelNonzero",26,legacy},
+        {"abCeMove",20,both}, {"abCeRelease",21,both}, {"abCeForwarded",24,observed}, {"abCeHover",27,legacy},
+        {"abQtMask",11,both}, {"abQtContacts",7,both}, {"abPanelContacts",23,observed}, {"abPanelFlags",27,legacy},
+        {"abWithheld",28,legacy}, {"abPanelZero",25,observed}, {"abPanelNonzero",26,observed},
+        {"abTouchReady",28,touch}, {"abTouchDown",31,touch},
         {"abLocalPixels",27,local}, {"abLocalCancel",22,local}, {"abQtCtors",12,local} };
     static_assert(sizeof fields / sizeof *fields == sizeof abCache / sizeof *abCache, "combined test fields");
-    int scope = (ab[11] & 1024) ? local : legacy;
+    int scope = ab[11] == 2048 ? touch : (ab[11] & 1024) ? local : legacy;
     for (unsigned i = 0; i < sizeof fields / sizeof *fields; ++i) {
-      bool used = fields[i].scope == both || fields[i].scope == scope;
+      bool used = fields[i].scope == both || fields[i].scope == scope ||
+                  (fields[i].scope == observed && scope != local);
       updateProperty(fields[i].name, used ? ab[fields[i].index] : 0, abCache[i]);
     }
   }
@@ -419,7 +411,7 @@ public:
     if (!stop && (changing || !allowed || !counting || !shown || last.layoutState != 4)) stop = 12;
     int p[24];
     if (probeMode == PROBE_AB) {
-      carplay_ab_tick(now, stop, abMouse.ready() ? sendLocal : 0, this);
+      carplay_ab_tick(now, stop);
       int ab[32];
       carplay_probe_snapshot(p, ab);
       publishAB(ab);
@@ -533,7 +525,7 @@ public:
     else if (what == 2) carplay_show(v);
     else if (what == 3) {
       if (v == 1 && !screen_direct_status()) {
-        // A physical press during the app-only slider test cancels it.
+        // Unexpected presses interrupt the parked test.
         bool passPress = !probeActive() || carplay_probe_note(PROBE_PRESS);
         pressed = true;
         released = false;
@@ -583,7 +575,6 @@ public:
         probe_info d;
         carplay_probe_preflight(&id, &d);
         readDisplay(id, &d, 0, beforeDisplay);
-        if (v == PROBE_AB) abMouse.load();
         profile = 0;
         hudMode = 0;
         probeMode = v;
@@ -615,7 +606,7 @@ public:
         probe_identity id = probeIdentity();
         if (probeMode == PROBE_AB) fps_begin_ab();
         probeSyncId = false;
-        carplay_probe_begin(probeMode, testStarted, &id, abMouse.apiMask, abMouse.ctorRecord);
+        carplay_probe_begin(probeMode, testStarted, &id);
         readDisplay(id, 0, 0, liveDisplay, livePath);
         for (int i = 18; i < PATH_FIELDS; ++i) livePath[i] = 0;
         if (v > 1) carplay_probe_compare(&id, (v - 2) & 1023, (v - 2) >> 10, livePath + 18);

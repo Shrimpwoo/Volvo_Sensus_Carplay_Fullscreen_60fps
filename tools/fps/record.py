@@ -9,9 +9,9 @@ import struct
 import zlib
 
 from fps_schema import (AB_FORMATS, AB_STATUS, BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS,
-                        COORD_FIELDS, CP17_FLAGS, DISPLAY_SOURCES,
+                        COORD_FIELDS, CP17_FLAGS, CP30_RESERVED, DISPLAY_SOURCES,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
-                        LOCAL_RESERVED, LOCAL_STATUS, MANUAL_FIELDS, MAPPED_FIELDS, PANEL_STATUS,
+                        LOCAL_RESERVED, LOCAL_STATUS, MANUAL_FIELDS, MAPPED_FIELDS, NAVER_STATUS, PANEL_STATUS,
                         PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
                         PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, QT_CTOR_PRIORITY, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
                         ROUTE_COUNTS, START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS, VISIT_COUNTS, VISIT_DIRS,
@@ -244,10 +244,37 @@ def validate_local(row):
         require((sent, down, move, release, cancel) == (21, 1, 20, 1, 0))
 
 
+def validate_naver(row):
+    """CP30 mouse_event requests have no acknowledgement. Observations are independent."""
+    require(all(row[k] == (2048 if k == "cp30_marker" else 0) for k in CP30_RESERVED))
+    status, sent, up = row["naver_status"], row["naver_sent"], row["naver_up"]
+    available, down = row["naver_mouse_event"], row["naver_down_requested"]
+    start, end = row["naver_start_ms"], row["naver_end_ms"]
+    require(status in NAVER_STATUS and available <= 1 and sent <= 21)
+    require(down == int(sent > 0) and up <= down <= available)
+    require(row["naver_delta_px"] == max(0, sent - 1) * 12)
+    require(row["naver_zero_n"] + row["naver_nonzero_n"] == row["naver_forwarded"])
+    require(3000 <= start <= 3150 if sent else start == 0)
+    require(not end or end >= start)
+    if status == 0:
+        require(available and not (sent or end))
+    elif status == 2:
+        require(sent and not (up or end))
+    elif status == 3:
+        require(sent == 21 and up)
+    elif status == 4:
+        require(not available)
+    else:
+        require(up == down)
+
+
 def validate_ab(row, fmt):
     """Distinguish dispatch counts from local observations and forwarding calls."""
     require(not any(row[k] for k in START_FIELDS + MANUAL_FIELDS + ["probe_start_ms", "probe_end_ms"]))
     require(all(row[k] >= 0 for k in FORMATS[fmt][248:]))
+    if fmt == "CP30":
+        validate_naver(row)
+        return
     for p in AB_FORMATS[fmt]:
         sent, up, accepted = row[p + "sent"], row[p + "up"], row[p + "accepted"]
         start, end = row[p + "start_ms"], row[p + "end_ms"]
@@ -285,6 +312,8 @@ def validate_ab(row, fmt):
 
 def validate_ab_transition(prev, row, fmt):
     # A failed release can supersede the reason the drag stopped.
+    if fmt == "CP30":
+        require(row["naver_mouse_event"] == prev["naver_mouse_event"])
     if fmt in ("CP28", "CP29"):
         require(row["qt_api_mask"] == prev["qt_api_mask"])
     if fmt == "CP29":
@@ -538,7 +567,7 @@ def read_file(name, hz=4):
     if path.suffix.lower() in VIDEO_EXTENSIONS:
         return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP25 through CP29 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP25 through CP30 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

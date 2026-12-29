@@ -61,11 +61,13 @@ Item {
     property int testRemaining: 0
     property int testElapsed: 0                  // whole seconds since the accepted Start tap
     property int testHidden: 0
-    property int probeMode: 0                    // 1 manual, 2 saved only, 3 screen check, 4 guided manual, 5 Qt + Local
+    property int probeMode: 0                    // 1 manual, 2 saved only, 3 screen check, 4 guided manual, 5 NAVER drag
     property int probeState: 0
     property int probeReason: 0
     // Saved comparisons use the same two rows. The mask distinguishes
-    // CP26/27 (CE), CP28 (panel) and CP29 (app-local slider).
+    // CP26/27 (CE), CP28 (panel), CP29 (app-local slider) and CP30 (NAVER).
+    property int abTouchReady: 0
+    property int abTouchDown: 0
     property int abLocalPixels: 0
     property int abLocalCancel: 0
     property int abQtMask: 0
@@ -193,7 +195,10 @@ Item {
         if (!(x >= 10 && x < 758 && y >= 56 && y < 912) || (x < 154 && y < 120) !== start) return -1
         return x + 1024 * y
     }
-    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "Qt + Local"][mode] || "Manual" }
+    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "NAVER drag"][mode] || "Manual" }
+    function dragStatus() {
+        return ["Not started", "", "In progress", "Requested", "API missing", "Focus lost", "", "", "Stopped"][abCeStatus] || "Unknown"
+    }
     function abStatus(status) {
         return ["Not run", "Hover only", "Partial", "Sent", "No API", "No target", "No match",
                 "Rejected", "Stopped", "No release", "No press"][status] || "Unknown"
@@ -217,6 +222,8 @@ Item {
         if (car === 0) return "Looking for the car's CarPlay program."
         if (car === 1) {
             if (canRestore && checkingSize) return "Checking full screen…"
+            if (canRestore && testState === 1 && probeMode === 5)
+                return "NAVER drag armed. Connect and open NAVER Map."
             if (canRestore && testState === 1 && probeMode)
                 return probeName(probeMode) + " armed. Connect and open a map."
             if (canRestore && testState === 1 && testDuration === 60) return "60 s armed. Connect, then tap Start."
@@ -339,6 +346,7 @@ Item {
             property int probeChoice: 4
             property bool parked: false
             property bool abResult: !planning && plane.resultProbeMode === 5
+            property bool naverResult: abResult && plane.abQtMask === 2048
             property bool localResult: abResult && (plane.abQtMask & 1024) !== 0
             property bool panelResult: abResult && !localResult && (plane.abQtMask & 512) !== 0
             property bool apiResult: localResult || panelResult
@@ -365,7 +373,8 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : panelView.visible ? (tests.localResult ? "Qt + Local" : "Qt + DiPO") : abView.visible ? "A/B details"
+                text: tests.page ? "Test results" : naverView.visible ? "NAVER drag" :
+                      panelView.visible ? (tests.localResult ? "Qt + Local" : "Qt + DiPO") : abView.visible ? "A/B details"
                       : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? "Test checks"
                       : tests.planning ? "Touch test" : "FPS test"
                 color: T.text; font.pixelSize: pathSwitch.visible ? 34 : 44; font.bold: true
@@ -436,6 +445,12 @@ Item {
                 property bool visitSetup: tests.planning && tests.probeChoice === 4 && !tests.details
                 property bool abSetup: tests.planning && tests.probeChoice === 5
                 property string resultMessage: {
+                    if (tests.naverResult) {
+                        if (plane.abCeStatus === 4 || plane.resultProbeReason === 1) return "mouse_event unavailable."
+                        if (plane.abCeStatus === 5) return "CarPlay Full lost focus."
+                        if (plane.resultProbeReason) return plane.probeDetail(plane.resultProbeReason, plane.resultProbeChecks)
+                        return "Check NAVER Map visually for movement."
+                    }
                     if (tests.abResult && plane.resultProbeReason === 10)
                         return "Release failed. Open Details to check each step."
                     if (tests.localResult && !plane.resultProbeReason)
@@ -474,6 +489,8 @@ Item {
                     return plane.probeDetail(plane.preflightReason, checks)
                 }
                 function outcome() {
+                    if (tests.naverResult)
+                        return plane.dragStatus() + "   ·   Positions " + plane.abCeSent + " / 21   ·   Qt moves " + plane.abCeMove
                     if (tests.localResult)
                         return "A · Qt   " + plane.abStatus(plane.abQtStatus) + "     B · Local   " + tests.localStatus
                     if (tests.panelResult) {
@@ -501,21 +518,22 @@ Item {
                     objectName: "probeResult"
                     x: 20; y: 10; font.pixelSize: 26; font.bold: true
                     color: tests.planning ? (probeSummary.abSetup || probeSummary.visitSetup || plane.preflightReason === 0 ? "#91efb3" : "#ffbe55")
+                                          : tests.naverResult ? (plane.abCeStatus !== 3 || plane.resultProbeState >= 5 ? "#ffbe55" : T.text)
                                           : tests.panelResult && !plane.abCeForwarded ? "#ffbe55"
                                           : tests.abResult && (plane.abQtStatus !== 3 || plane.abCeStatus !== 3) ? "#ffbe55"
                                           : plane.resultProbeState >= 5 ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "Qt API check and local drag"
+                    text: probeSummary.abSetup ? "NAVER Map  ·  One automatic drag"
                           : probeSummary.visitSetup ? "Five swipes  ·  One QR set"
                           : tests.planning ? "Read-only checks"
-                          : (tests.panelResult ? "Qt + DiPO" : tests.abResult && !tests.localResult ?
-                             "A/B test" : plane.probeName(plane.resultProbeMode)) +
+                          : (tests.localResult ? "Qt + Local" : tests.panelResult ? "Qt + DiPO" :
+                             tests.abResult && !tests.naverResult ? "A/B test" : plane.probeName(plane.resultProbeMode)) +
                             "  ·  " + plane.probeStatus(plane.resultProbeState) +
                             (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
                 }
                 Text {
                     objectName: "probeOutcome"
                     x: 20; y: 53; font.pixelSize: tests.abResult ? 21 : 22; color: probeSummary.abSetup ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "Hands off. B moves a slider in this app."
+                    text: probeSummary.abSetup ? "Keep the center clear of buttons and popups."
                           : probeSummary.visitSetup ? "Follow the cues  ·  No automatic input"
                           : tests.planning ? probeSummary.issue() : probeSummary.outcome()
                 }
@@ -540,6 +558,65 @@ Item {
                             }
                         }
                     }
+                }
+            }
+            // CP30 records requests separately from Qt and DiPO observations.
+            Item {
+                id: naverView
+                objectName: "probeNaverDetails"
+                visible: tests.details && tests.naverResult
+                anchors.fill: parent
+                Repeater {
+                    model: naverView.visible ? 2 : 0
+                    Item {
+                        id: results
+                        property bool observed: index === 1
+                        x: index * 344; y: 218; width: 332
+                        Text {
+                            x: 10; font.pixelSize: 25; font.bold: true
+                            color: results.observed ? "#d0c6ff" : "#91efb3"
+                            text: results.observed ? "Observed" : "Requested"
+                        }
+                        Repeater {
+                            model: results.observed ? 7 : 5
+                            Rectangle {
+                                y: 52 + index * 55; width: parent.width; height: 55
+                                color: index % 2 ? "transparent" : "#222227"
+                                Text {
+                                    x: 10; anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 21; color: T.text
+                                    text: results.observed ? ["Qt presses", "Qt moves", "Qt releases", "DiPO contacts",
+                                                              "Forward calls", "Zero returns", "Nonzero returns"][index]
+                                         : ["mouse_event", "Status", "Press", "Positions", "Release"][index]
+                                }
+                                Text {
+                                    objectName: (results.observed ? "probeObserved" : "probeRequested") + index
+                                    anchors.right: parent.right; anchors.rightMargin: 10
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 21; font.bold: true; color: T.text
+                                    text: results.observed ? [plane.abCeDown, plane.abCeMove, plane.abCeRelease,
+                                                              plane.abPanelContacts, plane.abCeForwarded, plane.abPanelZero,
+                                                              plane.abPanelNonzero][index]
+                                         : [plane.abTouchReady ? "Available" : "Missing", plane.dragStatus(),
+                                            plane.abTouchDown ? "Yes" : "No", plane.abCeSent + " / 21",
+                                            plane.abCeUp ? "Yes" : "No"][index]
+                                }
+                            }
+                        }
+                    }
+                }
+                Text {
+                    x: 10; y: 568; font.pixelSize: 21; color: T.text2
+                    text: "21 positions include the\nstart and 20 moves."
+                }
+                Rectangle { y: 685; width: parent.width; height: 1; color: "#39393e" }
+                Text {
+                    x: 10; y: 710; color: T.text; font.pixelSize: 22
+                    text: "Qt and DiPO counts show what CarPlay Full observed."
+                }
+                Text {
+                    x: 10; y: 765; color: "#ffbe55"; font.pixelSize: 22
+                    text: "Only a visual check can confirm map movement."
                 }
             }
             // CP28 and the first CP29 records only checked one constructor.
@@ -681,7 +758,7 @@ Item {
             Item {
                 id: abView
                 objectName: "probeABDetails"
-                visible: tests.details && tests.abResult && !tests.apiResult
+                visible: tests.details && tests.abResult && !tests.apiResult && !tests.naverResult
                 anchors.fill: parent
                 function value(ce, row) {
                     var status = ce ? plane.abCeStatus : plane.abQtStatus
@@ -1138,7 +1215,7 @@ Item {
                             Text {
                                 anchors.centerIn: parent; color: index ? T.text : "#91efb3"; font.pixelSize: index ? 20 : 22
                                 horizontalAlignment: Text.AlignHCenter; font.bold: parent.selected || !index
-                                text: ["Qt + Local", "One visit", "Manual\nreference", "Screen\ncheck"][index]
+                                text: ["NAVER drag", "One visit", "Manual\nreference", "Screen\ncheck"][index]
                             }
                             MouseArea {
                                 id: selectMode; anchors.fill: parent
@@ -1162,7 +1239,7 @@ Item {
                                 objectName: index ? "probePlanB" : "probePlanA"
                                 anchors.centerIn: parent; horizontalAlignment: Text.AlignHCenter
                                 color: index ? "#d0c6ff" : "#91efb3"; font.pixelSize: 21; font.bold: true
-                                text: index ? "B   5 s · Local drag\nAuto right · 240 px" : "A   2 s · Qt mouse\nAuto left if available"
+                                text: index ? "20 moves of 12 px\nAt least 50 ms apart" : "3 s countdown\n240 px to the right"
                             }
                         }
                     }
@@ -1203,7 +1280,7 @@ Item {
                     objectName: "probeGuide"
                     y: 427; width: parent.width; color: T.text; font.pixelSize: 25
                     wrapMode: Text.WordWrap; lineHeight: 1.15
-                    text: tests.probeChoice === 5 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nA · Hands off. Watch for a left drag.\nB · Watch the slider at the top right.\nSTOP ends early. Unplug to see Details and QR."
+                    text: tests.probeChoice === 5 ? "Arm, connect and open NAVER Map.\nConfirm a clear map at the top right.\nHold Start at top left for 1.2 s, then release.\nHands off. Watch the map. STOP ends early.\nUnplug to see Details and QR in FPS test."
                          : tests.probeChoice === 4 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nFollow each 4 s cue. Lift after each swipe.\nWatch the map. Press STOP to end early.\nUnplug and capture all QR pages in FPS test."
                          : tests.probeChoice === 3 ? "Arm, connect and open a map.\nHold at top left for 1.2 s, then release.\nKeep hands off for 10 s. Press STOP to end early.\nUnplug and open FPS test → Details to compare\nwindow hits and display sizes."
                          : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\nWait for the cue, then drag once and release.\nPress STOP to interrupt the test."
@@ -1228,7 +1305,7 @@ Item {
                     y: 736; width: parent.width; height: 84
                     enabled: tests.canArm && tests.parked && [1, 3, 4, 5].indexOf(tests.probeChoice) >= 0
                     opacity: enabled ? 1 : 0.45
-                    label: tests.probeChoice === 5 ? "Arm Qt + Local" : tests.probeChoice === 4 ? "Arm one visit"
+                    label: tests.probeChoice === 5 ? "Arm NAVER drag" : tests.probeChoice === 4 ? "Arm one visit"
                          : tests.probeChoice === 3 ? "Arm screen check" : "Arm manual test"
                     onTapped: if (visible && enabled) {
                         var choice = tests.probeChoice
@@ -1246,6 +1323,7 @@ Item {
                     color: tests.armed ? "#91efb3" : T.text2
                     font.pixelSize: tests.armed && plane.probeMode ? 21 : 24
                     text: {
+                        if (tests.armed && plane.probeMode === 5) return "NAVER drag armed. Connect and open NAVER Map.\nConfirm top right. Hold Start for 1.2 s and release."
                         if (tests.armed && plane.probeMode) return plane.probeName(plane.probeMode) + " armed. Connect and open a map.\nHold at top left for 1.2 s and release to start."
                         if (tests.armed && plane.testDuration === 60) return "60 s armed. Connect, then tap Start at top left."
                         if (tests.armed) return "Ready for " + plane.testDuration + " s. Connect the iPhone to start."
@@ -1605,6 +1683,7 @@ Item {
                 swipeOrigin = Qt.point(-1, -1)
             }
             onPressed: {
+                naverCheck.checked = false
                 tracking = plane.full && !plane.directStatus
                 probeContact = box.probe && plane.testState === 2
                 if (tracking) {
@@ -1635,21 +1714,36 @@ Item {
             anchors.top: parent.top; anchors.right: parent.right
             width: 288; height: 48; color: "#131315"
             property bool guided: plane.probeMode === 4 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
-            property bool comparing: plane.probeMode === 5 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
-            property bool stepB: plane.abCeStatus > 0
-            property bool showSlider: comparing && (plane.abCeStatus === 2 || plane.abCeStatus === 3)
-            property int abState: stepB ? plane.abCeStatus : plane.abQtStatus
-            function abCue() {
-                if (stepB) {
-                    if (abState >= 4) return "B · " + plane.abStatus(abState)
-                    return (abState === 3 ? "B · Local done" : "B · Local drag") +
-                           " · " + plane.abLocalPixels + " px · " + Math.max(0, 10 - plane.testElapsed) + " s"
+            property bool dragging: plane.probeMode === 5 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
+            function naverCue() {
+                if (plane.abCeStatus === 0) return "Right drag in " + Math.max(0, 3 - plane.testElapsed) + " s"
+                if (plane.abCeStatus === 2) return "Requesting " + plane.abCeSent + " / 21 positions"
+                if (plane.abCeStatus === 3) return "Requested · Watch map"
+                return plane.dragStatus()
+            }
+            // Consent is valid only for this view of the map. Keep all
+            // controls inside the two existing openings in the video.
+            Item {
+                id: naverCheck
+                objectName: "naverCheck"
+                anchors.fill: parent
+                visible: box.probe && plane.probeMode === 5 && plane.testState === 1 && plane.car === 2 && !plane.directStatus
+                property bool checked: false
+                onVisibleChanged: if (!visible) checked = false
+                Rectangle {
+                    x: 8; y: 8; width: 32; height: 32; radius: 6
+                    border.width: 2; border.color: "#91efb3"
+                    color: naverCheck.checked ? "#91efb3" : "transparent"
+                    Rectangle { visible: naverCheck.checked; x: 5; y: 16; width: 10; height: 4; rotation: 45; color: "#0c1411" }
+                    Rectangle { visible: naverCheck.checked; x: 10; y: 14; width: 17; height: 4; rotation: -45; color: "#0c1411" }
                 }
-                if (plane.testElapsed >= 4) return "B · Get ready"
-                if (!abState) return "A · Qt in " + Math.max(0, 2 - plane.testElapsed) + " s"
-                if (abState === 2) return "A · Qt left"
-                if (abState === 3) return "A · Qt sent · Watch map"
-                return "A · Qt · " + plane.abStatus(abState)
+                Text {
+                    objectName: "naverConsent"
+                    x: 50; anchors.verticalCenter: parent.verticalCenter
+                    font.pixelSize: 16; font.bold: true; color: T.text
+                    text: "I'm parked. NAVER Map\ncenter is clear."
+                }
+                MouseArea { anchors.fill: parent; onClicked: naverCheck.checked = !naverCheck.checked }
             }
             property int step: Math.min(5, Math.max(0, Math.floor(plane.testElapsed / 4)))
             Row {
@@ -1665,17 +1759,18 @@ Item {
             }
             Text {
                 objectName: "probePhase"
+                visible: !naverCheck.visible
                 anchors.centerIn: parent
-                anchors.verticalCenterOffset: probeHud.comparing ? -12 : probeHud.guided ? -4 : 0
-                color: plane.probeState >= 5 || plane.directStatus || (probeHud.comparing && probeHud.abState >= 4)
-                       ? "#ffbe55" : probeHud.comparing && probeHud.stepB ? "#d0c6ff" : "#91efb3"
-                font.pixelSize: probeHud.comparing ? 18 : probeHud.guided ? 22 : 19; font.bold: true
+                anchors.verticalCenterOffset: probeHud.dragging ? -12 : probeHud.guided ? -4 : 0
+                color: plane.probeState >= 5 || plane.directStatus || (probeHud.dragging && plane.abCeStatus >= 4)
+                       ? "#ffbe55" : "#91efb3"
+                font.pixelSize: probeHud.dragging ? 17 : probeHud.guided ? 22 : 19; font.bold: true
                 text: {
                     if (plane.directStatus) return "Video unavailable"
                     var mode = plane.probeName(plane.probeMode)
                     if (plane.probeMode === 5) {
-                        if (plane.testState === 1) return "Parked with map open?"
-                        if (probeHud.comparing) return probeHud.abCue()
+                        if (plane.testState === 1) return "Waiting for NAVER Map"
+                        if (probeHud.dragging) return probeHud.naverCue()
                     }
                     if (plane.probeMode === 4) {
                         if (plane.testState === 1) return "Parked with map open?"
@@ -1697,29 +1792,10 @@ Item {
             }
             Text {
                 objectName: "probeABTimer"
-                visible: probeHud.comparing && !probeHud.showSlider
+                visible: probeHud.dragging
                 anchors.horizontalCenter: parent.horizontalCenter; y: 26
                 color: T.text; font.pixelSize: 16; font.bold: true
                 text: "Hands off · " + Math.max(0, 10 - plane.testElapsed) + " s left"
-            }
-            // Keep both end stops inside the native 288 x 48 cutout. The
-            // receiver owns the position. There is no timer or touch handler.
-            Item {
-                id: localTrack
-                objectName: "localDragView"
-                visible: probeHud.showSlider
-                x: 16; y: 26; width: 256; height: 16
-                property int travel: Math.max(0, Math.min(240, plane.abLocalPixels))
-                property color ink: plane.abCeStatus === 3 ? "#91efb3" : "#c8baff"
-                Rectangle {
-                    x: 8; y: 5; width: 240; height: 6; radius: 3; color: "#484451"
-                    Rectangle { width: localTrack.travel; height: 6; radius: 3; color: localTrack.ink }
-                }
-                Rectangle {
-                    objectName: "localDragKnob"
-                    x: localTrack.travel; width: 16; height: 16; radius: 8
-                    color: "#ffffff"; border.color: localTrack.ink; border.width: 3
-                }
             }
         }
         Rectangle {
@@ -1727,6 +1803,7 @@ Item {
             objectName: "probeAction"
             visible: box.probe
             property bool canStart: visible && plane.testState === 1 && plane.car === 2 && !plane.directStatus
+                                    && (plane.probeMode !== 5 || naverCheck.checked)
             property bool canStop: visible && plane.testState === 2 && plane.probeState < 4 && plane.testElapsed < plane.testDuration
             onCanStartChanged: if (!canStart) hold.reset()
             anchors.top: parent.top; anchors.left: parent.left
@@ -1739,7 +1816,8 @@ Item {
                     anchors.centerIn: parent
                     color: probeButton.canStart || probeButton.canStop ? "#0c1411" : T.text2
                     font.pixelSize: probeButton.canStop ? 27 : 21; font.bold: true
-                    text: probeButton.canStop ? "STOP" : !probeButton.canStart ? "Wait" : hold.ready ? "Release" : hold.holding ? "Hold…" : "Hold 1.2 s"
+                    text: probeButton.canStop ? "STOP" : !probeButton.canStart ? (naverCheck.visible ? "Start" : "Wait")
+                          : hold.ready ? "Release" : hold.holding ? "Hold…" : plane.probeMode === 5 ? "Start · 1.2 s" : "Hold 1.2 s"
                 }
             }
             Timer {
@@ -1773,7 +1851,10 @@ Item {
                                 mouse.x >= 0 && mouse.y >= 0 && mouse.x < width && mouse.y < height
                     var value = box.probePoints && pressPoint >= 0 ? 2 + pressPoint : 1
                     reset()
-                    if (start) plane.command(9, value)
+                    if (start) {
+                        naverCheck.checked = false
+                        plane.command(9, value)
+                    }
                 }
             }
         }

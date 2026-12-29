@@ -24,12 +24,15 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * CP25 is the 24 s parked visit. Six sets of stage counts and direction
  * masks (248..259), routing returns (260..261), Qt sync detail (262..267)
  * and two further long swap intervals (268..279). A sample over 2500 ms
- * stores -1 for every metric. CP26..29 use two groups of 16 at 248..279.
+ * stores -1 for every metric. CP26..30 use two groups of 16 at 248..279.
  * CP28 uses 259 for the Qt API mask, 275 for panel flags and 276 for
  * withheld Qt presses. CP29 adds 1024 to the mask. Index 260 records the six
  * constructor lookups and selection (zero on early local builds). CP29
  * stores local slider travel in 275 and reserves 271..274 and 276 as zero. These local widget
- * events do not contribute to the hardware counters. Other 10 s probes use CP24. */
+ * events do not contribute to the hardware counters. CP30 stores 2048 at 259,
+ * the live NAVER test at 264..279 (observations at 267..274; requested
+ * distance 275, API 276, start/end 277/278, DOWN requested 279).
+ * Other 10 s probes use CP24. */
 /* IDs 1..3 use QFlags, 4..6 use uint. Each group takes 1, 2 or 3 points.
  * Prefer explicit screen coordinates, then fall back to local-only. */
 static inline int qt_ctor_choice(unsigned found)

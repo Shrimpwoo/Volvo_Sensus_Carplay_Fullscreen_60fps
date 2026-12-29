@@ -942,6 +942,7 @@ static DWORD fingers(void *unused)
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
     int n = 0, i, from = -1;
+    if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) probe_watch(now);
     if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE) ||
         (S90_DIRECT && carplay_live == LIVE_YES && full == PLACE_FULL && screen_direct_status())) {
       mode = PLACE_NONE; done = presses; waits = 0; continue;  /* discard contacts under an overlay, even if the layout stayed full */
@@ -964,14 +965,14 @@ static DWORD fingers(void *unused)
     /* Qt consumes the Start click. DiPO also sees raw contacts and can infer
      * a swipe without Qt. Keep that gesture local even if it leaves the button
      * or its first points roll out of the 60-event ring during a long drag.
-     * Also consume the entire contact if it interrupts the local slider. */
+     * Also consume unexpected contacts during the parked drag test. */
     if (from >= 0) {
       const touch *f = &t[from];
       u32 down = whole(f->time);
       if (on_start && (f->finger != start_finger || (int)(down - start_last) > 0)) on_start = 0;
       if (on_start || (f->x - FULL_X < START_W && f->y - FULL_Y < START_H &&
                        screen_start_contact(now, down)) ||
-          (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE) && probe_contact(down))) {
+          (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE) && probe_contact(down, f->x, f->y))) {
         start_finger = f->finger;
         start_last = whole(t[n - 1].time);
         on_start = !!t[n - 1].down;

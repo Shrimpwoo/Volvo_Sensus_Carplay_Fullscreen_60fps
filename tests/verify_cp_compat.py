@@ -1,12 +1,13 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.28
-tools/fps folder or its analyzer.py. Optionally supply historical record.json
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.29
+or 0.1.28 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
 import argparse
 import base64
 import csv
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,25 @@ def compare_timings(html, valid, fmt):
         elif last["probe_mode"] == 3:
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
+        elif fmt == "CP30":
+            require(last["probe_mode"] == 5 and 'id="naver"' in html and "10초 NAVER drag" in html,
+                    "Missing CP30 NAVER drag")
+            require(all(old not in html for old in ("SendInput", "QMouseEvent", "Qt + Local", "10초 A/B 시험")),
+                    "Legacy dispatch diagnostics in CP30")
+            require(last["cp30_marker"] == 2048 and all(not last[k] for k in FORMATS[fmt][248:264]
+                                                         if k != "cp30_marker"), "Incorrect CP30 marker")
+            down, sent = last["naver_down_requested"], last["naver_sent"]
+            require(down == int(sent > 0) and last["naver_delta_px"] == (sent-down) * 12, "Requested travel")
+            for text in (f'누름 요청 {down}/1회', f'이동 요청 {sent-down}/20회', f'해제 요청 {last["naver_up"]}/1회',
+                         f'오른쪽 요청 거리 {last["naver_delta_px"]}/240px',
+                         'mouse_event · ' + ("있음" if last["naver_mouse_event"] else "없음"),
+                         f'Qt 관측 · 누름 {last["naver_down_n"]:,}회 · 이동 {last["naver_move_n"]:,}회 · '
+                         f'해제 {last["naver_release_n"]:,}회 · 취소 {last["naver_cancel_n"]:,}회',
+                         f'DiPO 관측 · 접촉 {last["naver_contacts"]:,}건 · 전달 호출 {last["naver_forwarded"]:,}회 · '
+                         f'반환값 0은 {last["naver_zero_n"]:,}회, 0 이외는 {last["naver_nonzero_n"]:,}회'):
+                require(text in html, "Missing CP30 request or observation " + text)
+            require(("드래그 요청 · 요청 완료" in html) == (last["naver_status"] == 3), "CP30 completion verdict")
+            require("네이버 지도가 움직인 거리도 QR로 알 수 없습니다." in html, "Missing NAVER caveat")
         elif fmt == "CP29":
             require(last["probe_mode"] == 5 and 'id="ab"' in html and "Qt + Local" in html, "Missing local summary")
             require("SendInput" not in html and "NotifyTouchEvent" not in html and "QQuickItem::x()" in html,
@@ -247,6 +267,12 @@ def compare_timings(html, valid, fmt):
                 fmt + " timing " + prefix)
 
 
+@lru_cache(maxsize=1)
+def baseline_has_cp29(program):
+    help_text = subprocess.run([sys.executable, "-B", str(program), "--help"], check=True, capture_output=True).stdout
+    return b"CP29" in help_text
+
+
 def compare(baseline, *, scenario=None, historical=None):
     with TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -283,10 +309,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.28 analyzer covers all prior formats. Check CP29 against
-        # the original ARM slot and an independent encoder instead.
+        # CP30 is new. For any format predating the baseline, compare byte
+        # for byte in addition to the ARM slot and independent encoder above.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP29":
+        if pages.fmt != "CP30" and (pages.fmt != "CP29" or baseline_has_cp29(baseline)):
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -296,7 +322,7 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP29":
+        if len(outputs) == 2:
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
         if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
@@ -343,7 +369,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 30)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 31)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

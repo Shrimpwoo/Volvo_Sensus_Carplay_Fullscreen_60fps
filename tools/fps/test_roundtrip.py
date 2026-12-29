@@ -15,7 +15,8 @@ from fps_schema import (AB_STATUS, BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
 from analyzer import Sessions
-from record import CHUNK, MAX_BYTES, Pages, export, read_file, scan_image, validate_row, validate_visit_transition
+from record import (CHUNK, MAX_BYTES, Pages, export, read_file, scan_image,
+                    validate_ab_transition, validate_row, validate_visit_transition)
 from report import _path_evidence, _route_summary, _unassigned, render
 
 ROOT = Path(os.environ.get("SENSUS_TEST_ROOT", Path(__file__).resolve().parents[2] / "build" / "test"))
@@ -111,6 +112,94 @@ STEP_B_DIRECT = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
 
 
 class Protocol(unittest.TestCase):
+    def test_cp30_naver_drag(self):
+        # Five 2s snapshots. Bit 11 of the first slot carries 2048, the
+        # second slot records 21 positions by 4s, then an UP at 4050ms.
+        header = struct.pack("<4s4BIhhI", b"CP30", 1, 0, 10, 5, 24, 100, 150, 1)
+        start = AB + bytes.fromhex("00 08 00 10 80 20 02")
+        moves = (bytes(19) + bytes.fromhex("c2 00 02 02 28") + bytes(10)
+                 + bytes.fromhex("00 00 1b a8 04 2a 02 28 e0 03 f0 2e 02"))
+        release = (bytes(19) + bytes.fromhex("02 0d 02 02 02 04") + bytes(10)
+                   + bytes.fromhex("00 00 a5 47 02 02 02 02 04 02 02 a4 3f"))
+        wire = header + start + moves + release + bytes(35) + bytes(19) + bytes.fromhex("02 00 02") + bytes(14)
+        batch = Sessions()
+        for i in (2, 1, 2):
+            part = base64.b32encode(wire[CHUNK*(i-1):CHUNK*i]).decode().rstrip("=")
+            pages = batch.add(f"CP30:{zlib.crc32(wire):08X}:{i:03}:002:{part}")
+        self.assertFalse(batch.problem(pages))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], meta["elapsed_ms"]), ("0.1.30", 10000))
+        self.assertEqual(FORMATS["CP30"][:248], FORMATS["CP24"])
+        self.assertEqual(len(set(FORMATS["CP30"])), 280)
+        self.assertEqual([r["naver_status"] for r in rows], [0, 2, 3, 3, 3])
+        last = rows[-1]
+        self.assertEqual([last[k] for k in FORMATS["CP30"][248:]], [0]*11 + [2048] + [0]*4 +
+                         [3, 21, 1, 1, 20, 1, 0, 1, 2, 1, 1, 240, 1, 3000, 4050, 1])
+        with TemporaryDirectory() as tmp:
+            path = export(pages, tmp)
+            html = path.read_text(encoding="utf-8")
+            with path.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as fp:
+                sample = list(csv.DictReader(fp))[-1]
+            self.assertTrue(all(sample[k] == str(last[k]) for k in FORMATS["CP30"][248:]))
+            self.assertFalse(any(k.startswith(("local_", "panel_", "ce_")) or k == "qt_ctors" for k in sample))
+            self.assertEqual(json.loads(path.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+        for text in ("CP30 · 0.1.30", "10초 NAVER drag", "드래그 요청 · 요청 완료",
+                     "mouse_event · 있음 · 시작 3초 · 종료 4.05초", "누름 요청 1/1회 · 이동 요청 20/20회 · 해제 요청 1/1회",
+                     "오른쪽 요청 거리 240/240px", "Qt 관측 · 누름 1회 · 이동 20회 · 해제 1회 · 취소 0회",
+                     "DiPO 관측 · 접촉 1건 · 전달 호출 2회 · 반환값 0은 1회, 0 이외는 1회",
+                     "아이폰 수신 여부는 미확인", "실제 지도 이동을 화면에서 확인하세요"):
+            self.assertIn(text, html)
+        for text in ("SendInput", "QMouseEvent", "Qt + Local", "10초 A/B 시험", "입력 수락", "로컬 위젯"):
+            self.assertNotIn(text, html)
+        self.assertIn("유효한 표본이 없어 드래그 요청", render(meta, []))
+        self.assertIn("요청 완료", render(meta, [last, dict(last, fps=-1)]))
+
+    def test_cp30_observations_and_stops(self):
+        pages = Pages()
+        pages.add(one_page(b"CP30" + HEAD26[4:] + AB + bytes.fromhex("00 08 00 10 80 20 02")))
+        meta, (wait,) = pages.unpack()
+        active = dict(wait, naver_status=2, naver_sent=5, naver_down_requested=1,
+                      naver_delta_px=48, naver_start_ms=3000)
+        complete = dict(active, naver_status=3, naver_sent=21, naver_up=1, naver_delta_px=240, naver_end_ms=4050)
+        stopped = dict(active, naver_status=8, naver_up=1, naver_end_ms=3240)
+        missing = dict(wait, naver_status=4, naver_mouse_event=0, probe_state=6, probe_reason=1)
+        for r in (active, complete, stopped, missing, dict(wait, naver_status=5), dict(stopped, naver_status=5),
+                  dict(wait, naver_status=8, naver_mouse_event=0)):
+            validate_row(r, "CP30")
+        self.assertIn("mouse_event 함수 없음", render(meta, [missing]))
+        self.assertNotIn("SendInput", render(meta, [missing]))
+        self.assertIn("오른쪽 요청 거리 48/240px", render(meta, [stopped]))
+        self.assertNotIn("요청 완료", render(meta, [stopped]))
+        for move, forwarded, text in ((0, 0, "모두 확인되지 않았습니다"), (1, 0, "DiPO 전달 호출은 없습니다"),
+                                      (0, 1, "Qt 이동은 확인되지 않았습니다"), (2, 1, "모두 관측됐습니다")):
+            observed = dict(complete, naver_move_n=move, naver_forwarded=forwarded, naver_nonzero_n=forwarded)
+            validate_row(observed, "CP30")
+            validate_ab_transition(complete, observed, "CP30")
+            self.assertIn(text, render(meta, [observed]))
+        for field in FORMATS["CP30"][248:264]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_row({**wait, field: 1}, "CP30")
+        for change in (dict(naver_status=1), dict(naver_status=6), dict(naver_status=7), dict(naver_status=9),
+                       dict(naver_sent=22), dict(naver_sent=20, naver_delta_px=228), dict(naver_delta_px=239),
+                       dict(naver_up=0), dict(naver_down_requested=0), dict(naver_mouse_event=0),
+                       dict(naver_mouse_event=2), dict(naver_forwarded=1), dict(naver_start_ms=2999),
+                       dict(naver_start_ms=3151), dict(naver_end_ms=2999), dict(probe_mode=4), dict(probe_sent=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**complete, **change}, "CP30")
+        for invalid in (dict(stopped, naver_up=0), dict(stopped, naver_end_ms=2999), dict(active, naver_up=1),
+                        dict(wait, naver_mouse_event=0), dict(wait, naver_start_ms=3000), dict(wait, naver_status=4)):
+            with self.assertRaises(ValueError):
+                validate_row(invalid, "CP30")
+        for prev, current in ((wait, missing), (complete, active), (active, dict(active, naver_sent=4, naver_delta_px=36)),
+                              (complete, dict(complete, naver_end_ms=4049)), (stopped, complete)):
+            with self.assertRaises(ValueError):
+                validate_ab_transition(prev, current, "CP30")
+        for fmt, tail in ((b"CP30", "00 08 00 00 fe 1f"), (b"CP29", "00 08 00 10 80 20 02")):
+            pages = Pages()
+            pages.add(one_page(fmt + HEAD26[4:] + AB + bytes.fromhex(tail)))
+            with self.assertRaises(ValueError):
+                pages.unpack()
+
     def local_sample(self):
         # CP29 uses two format bits and nine lookup bits. B is still waiting.
         pages = Pages()
@@ -845,7 +934,7 @@ class Protocol(unittest.TestCase):
     def test_probe_transport_limit(self):
         for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
                                  ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287),
-                                 ("CP28", 106016, 287), ("CP29", 106016, 287)):
+                                 ("CP28", 106016, 287), ("CP29", 106016, 287), ("CP30", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -1587,7 +1676,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(pages.unpack(), self.check_record(scenario))
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 30)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 31)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1597,15 +1686,18 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 visit = name.startswith("probe_visit_") or name == "recordrecover25"
-                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27", "recordrecover28", "recordrecover29")
+                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27", "recordrecover28",
+                                                             "recordrecover29", "recordrecover30")
                 self.assertEqual(meta["requested_s"], 24 if visit else 10)
                 if ab:
                     if name.startswith("recordrecover"):
                         self.assertEqual(meta["version"], "0.1." + name[-2:])
-                    elif "SENSUS_TEST_ROOT" in os.environ:
-                        self.assertIn(meta["version"], ("0.1.26", "0.1.27", "0.1.28", "0.1.29"))
-                    else:
+                    elif name == "probe_ab_recover29":
                         self.assertEqual(meta["version"], "0.1.29")
+                    elif "SENSUS_TEST_ROOT" in os.environ:
+                        self.assertIn(meta["version"], ("0.1.26", "0.1.27", "0.1.28", "0.1.29", "0.1.30"))
+                    else:
+                        self.assertEqual(meta["version"], "0.1.30")
                 elif visit:
                     self.assertEqual(meta["version"], "0.1.25")
                 elif name.startswith("recordrecover"):
@@ -1627,9 +1719,30 @@ class RoundTrip(unittest.TestCase):
                         self.assertIn("실제 지도 이동을 화면에서 확인하세요", html)
                     if ab:
                         self.assertEqual((last["probe_mode"], last["probe_attempts"]), (5, 0))
-                        self.assertIn("10초 A/B 시험", html)
+                        self.assertIn("10초 NAVER drag" if meta["version"] == "0.1.30" else "10초 A/B 시험", html)
                         self.assertNotIn("SendInput 미시도", html)
-                        if meta["version"] == "0.1.29":
+                        if meta["version"] == "0.1.30":
+                            self.assertEqual(last["cp30_marker"], 2048)
+                            self.assertIn(f'오른쪽 요청 거리 {last["naver_delta_px"]}/240px', html)
+                            self.assertNotIn("SendInput", html)
+                            self.assertNotIn("QMouseEvent", html)
+                            self.assertNotIn("Qt + Local", html)
+                            if name in ("probe_ab_success", "probe_ab_no_feedback", "probe_ab_qt_only"):
+                                self.assertEqual((last["naver_status"], last["naver_sent"], last["naver_up"],
+                                                  last["naver_delta_px"]), (3, 21, 1, 240))
+                            if name == "probe_ab_success":
+                                self.assertEqual([last["naver_" + key] for key in
+                                                  ("down_n", "move_n", "release_n", "contacts", "forwarded")],
+                                                 [1, 20, 1, 1, 1])
+                            if name == "probe_ab_no_feedback":
+                                self.assertIn("Qt 이동과 DiPO 전달 호출이 모두 확인되지 않았습니다", html)
+                            if name == "probe_ab_qt_only":
+                                self.assertIn("DiPO 전달 호출은 없습니다", html)
+                            if name == "probe_ab_missing":
+                                self.assertEqual((last["naver_status"], last["naver_mouse_event"]), (4, 0))
+                            if name == "probe_ab_stop":
+                                self.assertEqual(last["naver_status"], 8)
+                        elif meta["version"] == "0.1.29":
                             self.assertIn("Qt + Local", html)
                             self.assertIn("QMouseEvent 생성자", html)
                             self.assertIn(f'오른쪽 이동 {last["local_delta_px"]}/240px', html)

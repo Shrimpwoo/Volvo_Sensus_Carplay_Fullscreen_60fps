@@ -61,6 +61,13 @@ def check(what, ok, seen=""):
 
 
 app = QGuiApplication(sys.argv[:1])
+if os.name == "nt":
+    # Some PySide6 Windows offscreen builds expose no system fonts.
+    from PySide6.QtGui import QFont, QFontDatabase
+    if not QFontDatabase.families():
+        for face in ("segoeui", "segoeuib", "arial", "arialbd", "malgun", "malgunbd"):
+            QFontDatabase.addApplicationFont(os.path.join(os.environ["WINDIR"], "Fonts", face + ".ttf"))
+        app.setFont(QFont("Segoe UI"))
 if os.environ.get("S90_TEST_FONT"):
     from PySide6.QtGui import QFont, QFontInfo
     app.setFont(QFont(os.environ["S90_TEST_FONT"]))
@@ -627,11 +634,11 @@ tap("testArm"); did("cancel an armed touch trial", (4, 0))
 tell(testState=0, probeMode=0)
 tap("probeEntry"); did("new check after cancelling manual", (10, 1))
 preflight(0); tap("probeAB"); tap("probeParked")
-look("Touch test - Qt and Local")
+look("Touch test - NAVER")
 tap("probeArm"); did("arm only the requested trial", (8, 5))
 tell(testState=1, probeMode=5)
 look("Touch test - armed")
-tap("testBack"); check("arm status is visible outside the panel", "Qt + Local armed" in says())
+tap("testBack"); check("arm status is visible outside the panel", "NAVER drag armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42, testElapsed=0)
 wait(550); did("connecting never starts an armed touch trial")
 look("Touch test - hold")
@@ -654,24 +661,27 @@ def hold_up():
     wait(30)
 
 
-hold_down(); wait(1050); hold_up(); did("a short hold is ignored")
+hold_down(); wait(1300); hold_up(); did("even a full hold requires a clear map confirmation")
+tap("naverCheck"); hold_down(); wait(1050); hold_up(); did("a short hold is ignored")
 hold_down(); QTest.mouseMove(view, hold_point + QPoint(112,0)); QTest.mouseMove(view, hold_point)
 wait(1280); hold_up(); did("leaving and returning to the button cancels the hold")
 hold_down(); wait(100); tell(directStatus=11); tell(directStatus=0); wait(1240); hold_up()
 did("a temporary display failure invalidates the hold")
+check("display loss clears live confirmation", not part("naverCheck").property("checked"))
+tap("naverCheck")
 hold_down(); wait(1300)
 check("a complete hold prompts for release", part("probeActionLabel").property("text") == "Release")
 did("no test starts under a finger")
 hold_up(); did("only a valid release starts the trial", (9, 1))
 tell(testState=2, probeState=1)
-check("the two-second countdown has a local stop button",
-      part("probeActionLabel").property("text") == "STOP" and "2 s" in phase.property("text"))
+check("the three-second countdown has a local stop button",
+      part("probeActionLabel").property("text") == "STOP" and "3 s" in phase.property("text"))
 hold_down(); did("STOP is immediate on press", (9, 0))
 hold_up(); did("STOP release does not restart or reach CarPlay")
-tell(probeState=2, testElapsed=2)
+tell(probeState=2, testElapsed=3, abCeStatus=2)
 look("Touch test - active")
-check("Qt trial calls for no touch", "Hands off" in probe_text("ABTimer"))
-tap("touch"); did("Qt has no manual coordinate report", (3, 1), (3, 0))
+check("NAVER trial calls for no touch", "Hands off" in probe_text("ABTimer"))
+tap("touch"); did("NAVER has no manual coordinate report", (3, 1), (3, 0))
 tell(testState=1, probeMode=1, probeState=0, testElapsed=0)
 tap("touch"); did("map setup is outside a manual recording", (3, 1), (3, 0))
 hold_down(); wait(1300); hold_up()
@@ -1016,104 +1026,122 @@ check_qr("qrNext", 2); check_qr("qrNext", 3)
 check("review before leaving", "Last page" in part("qrGuide").property("text"))
 look("One visit - QR")
 
-# CP29 keeps A's Qt check and drives B's local track from app state alone.
+# CP30 is opt-in, with the checkbox on the live map separate from Start.
 tap("testBack"); tap("probeEntry")
-did("A/B setup starts with the existing read-only check", (10, 1))
+did("NAVER setup only requests a read-only check", (10, 1))
 preflight(3, flags=30, route=2, size=(1, 1))
-check("A/B appears first but never defaults to automatic motion",
+check("NAVER appears first but defaults to a guided session",
       part("probeAB").x() < part("probeVisit").x() and panel.property("probeChoice") == 4)
 tap("probeParked"); tap("probeAB"); tap("probeArm")
-did("switching to A/B cannot reuse another selection's consent")
-check("the setup distinguishes the Qt check from the hands-off local drag",
+did("switching to NAVER cannot reuse another selection's consent")
+check("the plan lists the direction, distance, cadence and STOP",
       not probe_arm.isEnabled() and panel.property("probeChoice") == 5 and not part("probeInfo").isVisible()
-      and "Qt API" in probe_text("Result") and "Hands off" in probe_text("Outcome")
-      and "in this app" in probe_text("Outcome")
-      and "2 s" in probe_text("PlanA") and "Auto left" in probe_text("PlanA")
-      and "5 s" in probe_text("PlanB") and "Auto right" in probe_text("PlanB") and "240 px" in probe_text("PlanB")
-      and "slider" in probe_text("Guide") and "STOP" in probe_text("Guide"))
-tap("probeParked"); look("AB - setup")
-check("parked Qt and Local is available with 1 by 1 metrics",
-      probe_arm.isEnabled() and probe_arm.property("label") == "Arm Qt + Local")
+      and "NAVER Map" in probe_text("Result") and "automatic drag" in probe_text("Result")
+      and "3 s" in probe_text("PlanA") and "240 px to the right" in probe_text("PlanA")
+      and "20 moves of 12 px" in probe_text("PlanB") and "50 ms" in probe_text("PlanB")
+      and "top right" in probe_text("Guide") and "STOP" in probe_text("Guide"))
+tap("probeParked"); look("NAVER - setup")
+check("parked trial can be armed", probe_arm.isEnabled() and probe_arm.property("label") == "Arm NAVER drag")
 tap("testBack"); tap("probeEntry")
-check("back clears A/B and consent", panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
+check("back clears the selection and consent", panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
 preflight(3, flags=30, route=2, size=(1, 1))
 tap("probeAB"); tap("probeParked"); tap("probeArm")
-did("A/B arms only after fresh confirmation", (10, 1), (8, 5))
+did("NAVER arms only after fresh confirmation", (10, 1), (8, 5))
 tell(testDuration=10, probeMode=5, testElapsed=0, probeState=0, probeReason=0, testState=1)
-check("A/B armed state explains the hold and allows cancellation",
-      "Qt + Local" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
+check("the armed test explains the hold and allows cancellation",
+      "NAVER Map" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
 tap("testBack")
-check("the disconnected screen names the armed test", "Qt + Local armed" in says())
+check("the disconnected screen names the armed test", "NAVER drag armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
-wait(550); look("AB - hold")
-check("the live map requires a deliberate local start",
-      action.isVisible() and "Parked" in probe_text("Phase") and not any(i.isVisible() for i in (badge, start, timer)))
+wait(550); look("NAVER - confirm")
+ab_timer, ab_badge = part("probeABTimer"), part("probeBadge")
+consent, label = part("naverCheck"), part("naverConsent")
+check("a separate parked and clear map confirmation fits in the FPS cutout",
+      consent.isVisible() and not consent.property("checked") and not action.property("canStart")
+      and "parked" in label.property("text") and "clear" in label.property("text")
+      and ab_badge.boundingRect().contains(label.mapRectToItem(ab_badge, label.boundingRect()))
+      and not any(i.isVisible() for i in (badge, start, timer, phase)))
+tap("naverCheck"); tap("naverCheck"); tap("probeAction")
+did("connecting and unchecking cannot start the test or touch the map")
+tap("naverCheck"); tap("touch")
+did("a manual map change is forwarded normally", (3, 1), (3, 0))
+check("a new view of the map requires confirmation", not consent.property("checked"))
+tap("naverCheck"); tell(pictureHeight=855); tell(pictureHeight=856)
+check("an interrupted session clears consent", not consent.property("checked"))
+tap("naverCheck"); look("NAVER - ready")
+check("the live checkbox enables only the hold", consent.property("checked") and action.property("canStart"))
 tap("probeAction"); hold_down(); wait(1300)
-did("neither connecting nor holding sends input")
-hold_up(); did("A/B starts on release without a point report", (9, 1))
-tell(testState=2, probeState=1)
-ab_timer = part("probeABTimer")
-ab_badge = part("probeBadge")
-local_view, knob = part("localDragView"), part("localDragKnob")
+did("neither a tap nor a held finger starts the test")
+hold_up(); did("NAVER starts on release without a point report", (9, 1))
+check("starting consumes the confirmation", not consent.property("checked"))
+tell(testState=2, probeState=1, abCeStatus=0, abCeSent=0, abQtMask=2048)
 
 
-def check_ab_cue(title, seconds, *, pixels=None):
-    local = pixels is not None
-    expected = "%s · %d px · %d s" % (title, pixels, seconds) if local else title
-    check(expected + " fits the badge with STOP available",
-          probe_text("Phase") == expected and local_view.isVisible() == local and ab_timer.isVisible() != local
-          and (local or probe_text("ABTimer") == "Hands off · %d s left" % seconds)
+def check_naver_cue(title, seconds):
+    check(title + " fits the badge with STOP available",
+          probe_text("Phase") == title and ab_timer.isVisible() and not consent.isVisible()
+          and probe_text("ABTimer") == "Hands off · %d s left" % seconds
           and part("probeActionLabel").property("text") == "STOP" and all(
               ab_badge.boundingRect().contains(item.mapRectToItem(ab_badge, item.boundingRect()))
-              for item in (phase, local_view if local else ab_timer)),
-          (probe_text("Phase"), probe_text("ABTimer")))
+              for item in (phase, ab_timer)), (probe_text("Phase"), probe_text("ABTimer")))
 
 
-check_ab_cue("A · Qt in 2 s", 10)
-tell(testElapsed=2, probeState=2, abQtStatus=2)
-check_ab_cue("A · Qt left", 8)
-QTest.mouseMove(view, QPoint(504, 484))
-did("no hover report during the Qt drag")
-tell(testElapsed=3, probeState=3, abQtStatus=3)
-check_ab_cue("A · Qt sent · Watch map", 7)
-look("AB - Qt")
-tell(abQtStatus=4)
-check_ab_cue("A · Qt · No API", 7)
-tell(testElapsed=4)
-check_ab_cue("B · Get ready", 6)
-tell(testElapsed=5, abCeStatus=2, abCeDown=1, abCeSent=1, abLocalPixels=0, probeState=2)
-origin = knob.x()
-for moves, second in ((0, 5), (10, 5), (20, 6)):
-    pixels = moves * 12
-    tell(abCeMove=moves, abCeSent=moves + 1, abLocalPixels=pixels, testElapsed=second)
-    check_ab_cue("B · Local drag", 10 - second, pixels=pixels)
-    check("the local knob tracks %d px without a physical swipe" % pixels,
-          knob.isVisible() and knob.x() == origin + pixels
-          and local_view.boundingRect().contains(knob.mapRectToItem(local_view, knob.boundingRect())))
-    if moves == 10: look("AB - local drag")
-tell(abCeStatus=3, abCeRelease=1, abCeUp=1, testElapsed=9, probeState=3)
-check_ab_cue("B · Local done", 1, pixels=240)
-check("the local track holds its final position after release",
-      knob.isVisible() and knob.x() == origin + 240)
-look("AB - local complete")
-did("the automatic B animation sends no touch, coordinate or direction commands")
-hold_down(); did("STOP immediately interrupts A/B", (9, 0))
-hold_up(); did("STOP cannot start another trial")
+for second in range(3):
+    tell(testElapsed=second)
+    check_naver_cue("Right drag in %d s" % (3 - second), 10 - second)
+look("NAVER - countdown")
+check("there is no slider on the map", part("localDragView") is None)
+for positions in (1, 11, 21):
+    tell(testElapsed=3, probeState=2, abCeStatus=2, abCeSent=positions, abCeMove=0)
+    check_naver_cue("Requesting %d / 21 positions" % positions, 7)
+look("NAVER - active")
+tell(testElapsed=5, probeState=3, abCeStatus=3)
+check_naver_cue("Requested · Watch map", 5)
+for status, caption in ((4, "API missing"), (5, "Focus lost"), (8, "Stopped")):
+    tell(abCeStatus=status)
+    check_naver_cue(caption, 5)
+did("the HUD issues no automatic commands")
+hold_down(); did("STOP interrupts on press", (9, 0))
+hold_up(); did("STOP cannot restart a trial")
 tell(probeState=6, probeReason=6)
-check("aborted A/B hides the timer and the local track",
-      "Stopped (6)" in probe_text("Phase") and not ab_timer.isVisible() and not local_view.isVisible())
-QTest.mouseMove(view, QPoint(264, 484))
-did("an aborted test cannot report any more hover points")
+check("a stopped trial hides the countdown", "Stopped (6)" in probe_text("Phase") and not ab_timer.isVisible())
 tell(probeMode=0, testState=3)
-check("saving A/B waits for disk status", notice.isVisible() and "Saving" in notice.property("text")
-      and not local_view.isVisible())
+check("saving waits for disk status", notice.isVisible() and "Saving" in notice.property("text"))
 tell(testState=0)
-check("an earlier One visit result cannot report A/B saved", "Check results" in notice.property("text"))
+check("an earlier One visit result cannot report a saved NAVER run", "Check results" in notice.property("text"))
+tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=5500, resultSamples=5,
+     abQtMask=2048, abTouchReady=1, abTouchDown=1, abCeStatus=8, abCeSent=11, abCeDown=1, abCeMove=5, abCeRelease=0,
+     abCeUp=1, abPanelContacts=2, abCeForwarded=3, abPanelZero=2, abPanelNonzero=1)
+check("a partial NAVER result has the unplug cue", "Partial saved" in notice.property("text"))
+tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1, resultProbeAttempts=-1)
+tap("fpsTest"); look("NAVER - stopped")
+check("the stopped summary has the reason and QR", "NAVER drag" in probe_text("Result")
+      and "Stop pressed" in probe_text("ResultDetail") and qr.isEnabled())
+tap("probeInfo"); look("NAVER - details")
+check("CP30 separates requested events from observed counts",
+      part("probeNaverDetails").isVisible() and not part("probePanelDetails").isVisible()
+      and not part("probeABDetails").isVisible()
+      and [probe_text("Requested%d" % i) for i in range(5)] == ["Available", "Stopped", "Yes", "11 / 21", "Yes"]
+      and [probe_text("Observed%d" % i) for i in range(7)] == ["1", "5", "0", "2", "3", "2", "1"])
+tell(abTouchReady=0, abTouchDown=0, abCeStatus=4, abCeSent=0, abCeUp=0, resultProbeState=5, resultProbeReason=1)
+check("missing mouse_event has no requests", [probe_text("Requested%d" % i) for i in range(5)] ==
+      ["Missing", "API missing", "No", "0 / 21", "No"] and "mouse_event" in probe_text("ResultDetail"))
+tell(abTouchReady=1, abTouchDown=1, abCeStatus=3, abCeSent=21, abCeUp=1, resultProbeState=4, resultProbeReason=0,
+     abCeDown=0, abCeMove=0, abCeRelease=0, abPanelContacts=0, abCeForwarded=0, abPanelZero=0, abPanelNonzero=0,
+     resultPartial=0, resultSamples=10, resultMs=10000)
+look("NAVER - no observations")
+check("a complete request can have no observed input", probe_text("Requested3") == "21 / 21"
+      and all(probe_text("Observed%d" % i) == "0" for i in range(7)))
+tap("testBack"); look("NAVER - result")
+check("no claim of iPhone delivery", "Requested" in probe_text("Outcome")
+      and "visually" in probe_text("ResultDetail") and "Qt moves 0" in probe_text("Outcome"))
+check_qr("testQr", 1)
+tap("testBack"); tap("testBack")
+
+# Saved CP29 still uses the original local slider result, including constructor details.
 tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=5500, resultSamples=5,
      abQtMask=1536, abQtStatus=4, abCeStatus=8, abCeSent=11, abCeDown=1, abCeMove=10, abCeRelease=0,
      abCeUp=0, abLocalPixels=120, abLocalCancel=1)
-check("a partial A/B result has the unplug cue", "Partial saved" in notice.property("text"))
-tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1, resultProbeAttempts=-1)
 tap("fpsTest"); look("Qt and Local - stopped")
 check("a stopped CP29 result keeps the reason and QR",
       "Qt + Local" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail") and qr.isEnabled())

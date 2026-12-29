@@ -1,137 +1,120 @@
-/* CP29: optional Qt drag on the app window, then a rightward drag on
- * the app's own slider. Only A gets a Qt event dispatch callback. */
-static int ab_target(void)
+/* CP30. One user-armed attempt on the projected map. No Qt mouse
+ * construction or per-process input injection. The CE API returns void.
+ * Record requests separately from observations, including an empty result. */
+enum { CE_TOUCH = 0x00100000u, CE_ABS_DOWN = 0x8003u, CE_ABS_UP = 0x8005u };
+
+static int drag_target(POINT point)
 {
   HWND w = probe.own_window;
   if (!w || !probe.gui || !input_api.foreground || !input_api.owner ||
-      input_api.foreground() != w || input_api.owner(w, 0) != probe.gui) return 0;
-  RECT rect;
-  return path_api.client && path_api.client(w, &rect) &&
-         !rect.left && !rect.top && rect.right == P_SCREEN_W && rect.bottom == P_SCREEN_H;
+      input_api.foreground() != w || input_api.owner(w, 0) != probe.gui ||
+      !path_api.client || !path_api.map || !input_api.rect || !input_api.at) return 0;
+  RECT client, frame;
+  POINT origin = {0, 0};
+  if (!path_api.client(w, &client) || client.left || client.top ||
+      client.right != P_SCREEN_W || client.bottom != P_SCREEN_H ||
+      !input_api.rect(w, &frame) || frame.left || frame.top ||
+      !path_api.map(w, &origin)) return 0;
+  /* CE may report 1x1 for both the desktop and GDI. Do not scale by it.
+   * The CP29 IHU has a decorated window and a full-panel client area. */
+  int decorated = frame.right == 774 && frame.bottom == 1051 &&
+                  origin.x == 3 && origin.y == 24;
+  int plain = frame.right == P_SCREEN_W && frame.bottom == P_SCREEN_H &&
+              !origin.x && !origin.y;
+  if (!plain && !decorated) return 0;
+  int tiny = probe.info.width == 1 && probe.info.height == 1;
+  if (!tiny && (probe.info.width != P_SCREEN_W || probe.info.height != P_SCREEN_H)) return 0;
+  HWND raw = input_api.at(point);
+  POINT mapped = point;
+  if (!path_api.map(w, &mapped) || mapped.x != point.x + origin.x ||
+      mapped.y != point.y + origin.y) return 0;
+  HWND hit = input_api.at(mapped);
+  if ((raw && raw != w) || (hit && hit != w)) return 0;
+  return tiny || raw == w || hit == w;
 }
 
-/* Qt enters our event filter and QML synchronously. The observer, STOP
- * and the touch worker must always be able to acquire probe_lock. */
-static int ab_send_qt(ab_dispatch send, void *ctx, int type, int step)
+static int drag_guard(u32 now, POINT p)
 {
-  POINT p = probe_point(step);
-  probe.dispatching = 1;
-  lock_out(&probe_lock);
-  int handled = send && send(ctx, type, p.x, p.y);
-  lock_in(&probe_lock);
-  probe.dispatching = 0;
-  if (handled) ++probe.ab[0].accepted;
-  return handled;
+  if (!probe_owned(now)) return P_OWNER;
+  if (!probe.worker_at || (int)(now - probe.worker_at) > P_LIMIT_MS) return P_LATE;
+  if (!drag_target(p)) return P_FOCUS;
+  u32 tick = GetTickCount();
+  if (tick - now > 50 || (probe.needs_up && tick - probe.previous > P_LIMIT_MS)) return P_LATE;
+  if (!probe_owned(tick)) return P_OWNER;
+  return 0;
 }
 
-static void ab_qt_release(ab_dispatch send, void *ctx)
+/* Reuse the CP29 B displacement and timing. The origin is now the left
+ * end of our existing centre test path, inside the 748x856 projection.
+ * CE requires TOUCH to be sent alone. Use separate absolute button
+ * transitions, not undocumented flag combinations. No retries or taps. */
+static void drag_step(u32 now)
 {
-  if (!probe.qt_up || probe.dispatching) return;
-  probe.qt_up = 0;
-  ab_result *a = probe.ab;
-  a->up = ab_send_qt(send, ctx, 3, a->sent - 1);
-  if ((!a->up && a->down_n) || probe.held) {
-    ab_finish(a, AB_UP_FAILED, GetTickCount());
-    probe_stop(GetTickCount(), P_UP_FAILED);
-  }
-}
-
-static void ab_qt(u32 now, ab_dispatch send, void *ctx)
-{
-  ab_result *a = probe.ab;
-  if (a->status == AB_WAIT) {
-    a->start = now - probe.origin;
-    if (!send) { ab_finish(a, AB_MISSING, now); return; }
-    if (probe.held || (input_api.key && (input_api.key(1) & 0x8000))) {
-      probe_stop(now, P_HELD);
-      return;
-    }
-    a->status = AB_DRAG;
-    probe.state = P_DRAG;
-  } else if (now - probe.previous < 16) return;
-  if (a->sent == P_STEPS + 1) {
-    ab_qt_release(send, ctx);
-    if (probe.state != P_ABORT) ab_finish(a, AB_SENT, GetTickCount());
+  ab_result *b = probe.ab + 1;
+  const int up = b->sent == P_STEPS + 1;
+  const int step = up ? P_STEPS : b->sent;
+  POINT p = probe_point(P_STEPS);
+  int delta = step * DRAG_TRAVEL / P_STEPS;
+  p.x += delta;
+  if (b->status == AB_DRAG && now - probe.previous < DRAG_STEP_MS) return;
+  int reason = drag_guard(now, p);
+  if (reason) { probe_stop(GetTickCount(), reason); return; }
+  if (!step && (probe.held || (input_api.key(1) & 0x8000))) {
+    probe_stop(now, P_HELD);
     return;
   }
-  probe.previous = now;
-  int step = a->sent++;
-  probe.qt_up = 1;
-  int handled = ab_send_qt(send, ctx, step ? 5 : 2, step);
-  if (probe.state == P_ABORT) return;
-  if (!handled || !probe.held) {
-    ab_finish(a, !handled ? AB_REJECT : AB_NO_PRESS, GetTickCount());
-    ab_qt_release(send, ctx);
+  DWORD nx = (p.x * 65535u + 383) / (P_SCREEN_W - 1);
+  DWORD ny = (p.y * 65535u + 511) / (P_SCREEN_H - 1);
+  if (up) {
+    probe.needs_up = 0;
+    input_api.mouse(CE_ABS_UP, nx, ny, 0, 0);
+    b->up = 1;
+    ab_finish(b, AB_SENT, GetTickCount());
+    probe.state = P_OBSERVE;
+    return;
   }
-}
-
-/* The sender knows the fixed track, not the widget's resulting position.
- * One event per GUI tick, even when rendering is late. */
-static void ab_slider(u32 now)
-{
-  ab_result *b = &probe.ab[1];
-  if (b->status == AB_WAIT) {
-    if (probe.held || (input_api.key && (input_api.key(1) & 0x8000))) {
-      probe_stop(now, P_HELD);
+  u32 start = GetTickCount();
+  if (!step && start - probe.origin > DRAG_DELAY_MS + P_LIMIT_MS) {
+    probe_stop(start, P_LATE);
+    return;
+  }
+  input_api.mouse(CE_TOUCH, nx, ny, 0, 0);
+  if (!step) {
+    /* The CE call is global. Check focus again before pressing. */
+    reason = drag_guard(now, p);
+    if (reason || (input_api.key(1) & 0x8000)) {
+      probe_stop(GetTickCount(), reason ? reason : P_HELD);
       return;
     }
-    b->start = now - probe.origin;
+    b->start = start - probe.origin;
     b->status = AB_DRAG;
     probe.state = P_DRAG;
-  } else if (now - probe.previous > P_LIMIT_MS) {
-    probe_stop(now, P_LATE);
-    return;
-  } else if (now - probe.previous < LOCAL_STEP_MS) return;
-  probe.previous = now;
-  int step = b->sent;
-  int release = step > P_STEPS;
-  int event = release ? PROBE_RELEASE : step ? PROBE_MOVE : PROBE_PRESS;
-  int x = 8 + (release ? LOCAL_TRAVEL : step * LOCAL_TRAVEL / P_STEPS);
-  if (!release) ++b->sent;
-  if (!slider_receive(&probe.slider, b, event, x)) {
-    ab_finish(b, AB_REJECT, now);
-    probe_stop(now, P_INTERNAL);
-    return;
+    probe.needs_up = b->requested = 1;
+    input_api.mouse(CE_ABS_DOWN, nx, ny, 0, 0);
   }
-  if (release) {
-    b->up = 1;
-    if (b->pixels != LOCAL_TRAVEL || b->down_n != 1 || b->move_n != P_STEPS || b->release_n != 1) {
-      ab_finish(b, AB_REJECT, now);
-      probe_stop(now, P_INTERNAL);
-      return;
-    }
-    ab_finish(b, AB_SENT, now);
-    probe.state = P_OBSERVE;
-  }
+  ++b->sent;
+  b->pixels = delta;
+  probe.previous = GetTickCount();
 }
 
-void carplay_ab_tick(u32 now, int stop_reason, ab_dispatch send, void *ctx)
+void carplay_ab_tick(u32 now, int stop_reason)
 {
   lock_in(&probe_lock);
-  if (probe.mode != PROBE_AB) { lock_out(&probe_lock); return; }
+  if (probe.mode != PROBE_AB || probe.state >= P_DONE) { lock_out(&probe_lock); return; }
   u32 elapsed = now - probe.origin;
+  ab_result *b = probe.ab + 1;
   if (stop_reason) probe_stop(now, stop_reason);
-  if (probe.state < P_DONE && !probe_owned(now)) probe_stop(now, P_OWNER);
-  if (probe.state < P_DONE && !ab_target()) probe_stop(now, P_FOCUS);
-  if (probe.state < P_DONE && !probe.dispatching) {
-    ab_result *qt = probe.ab, *local = qt + 1;
-    if (probe.qt_up && now - probe.previous > P_LIMIT_MS)
-      probe_stop(now, P_LATE);
-    else if (elapsed >= 2000 && qt->status < AB_SENT) {
-      if ((qt->status == AB_WAIT && elapsed > 2150) || elapsed > 3500)
-        probe_stop(now, P_LATE);
-      else ab_qt(now, send, ctx);
-      if (probe.state < P_DONE && qt->status >= AB_SENT) probe.state = P_OBSERVE;
-    } else if (elapsed >= FPS_PROBE_SECONDS * 1000u) {
-      if (probe.held) probe_stop(now, P_HELD);
-      else if (local->status != AB_SENT) probe_stop(now, P_LATE);
-      else probe.state = P_DONE;
-    } else if (elapsed >= LOCAL_MS && local->status < AB_SENT) {
-      if (local->status == AB_WAIT && elapsed > LOCAL_MS + P_LIMIT_MS)
-        probe_stop(now, P_LATE);
-      else ab_slider(now);
-    }
+  else if (!probe_owned(now)) probe_stop(now, P_OWNER);
+  else if (probe.needs_up && now - probe.previous > P_LIMIT_MS) probe_stop(now, P_LATE);
+  else if (b->status < AB_SENT && input_api.foreground &&
+           input_api.foreground() != probe.own_window) probe_stop(now, P_FOCUS);
+  else if (elapsed >= FPS_PROBE_SECONDS * 1000u) {
+    if (probe.held || probe.needs_up) probe_stop(now, P_HELD);
+    else if (b->status != AB_SENT) probe_stop(now, P_LATE);
+    else probe.state = P_DONE;
+  } else if (elapsed >= DRAG_DELAY_MS && b->status < AB_SENT) {
+    if (!b->sent && elapsed > DRAG_DELAY_MS + P_LIMIT_MS) probe_stop(now, P_LATE);
+    else drag_step(now);
   }
-  if (probe.state == P_ABORT) ab_qt_release(send, ctx);
   lock_out(&probe_lock);
 }

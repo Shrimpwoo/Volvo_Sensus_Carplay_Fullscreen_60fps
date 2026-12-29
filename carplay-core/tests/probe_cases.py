@@ -1,7 +1,7 @@
 """Exercise the release ARM probe with independent CE, Qt and DiPO doubles.
 
-The retired automatic CE gesture may neither be armed nor queried. Old
-automatic results must still restore without invoking the original API.
+CP30 mouse_event requests stay inside the ARM mock. The retired SendInput
+and synthetic Qt paths must never be queried, including on restore.
 """
 SCREEN_CASES = (
     "probe_screen_1x1", "probe_screen_change", "probe_screen_absent", "probe_screen_invalid",
@@ -33,7 +33,7 @@ class ProbeInput:
     display = ("GetDC", "GetDeviceCaps", "ReleaseDC", "GetWindowRect")
     path = ("GetClientRect", "ClientToScreen", "ScreenToClient", "IsChild")
     geometry = tuple(f"?{name}@QWindow@@QBAHXZ" for name in ("x", "y", "width", "height"))
-    qt = {qt_id: "qt5core.dll", win_id: "qt5gui.dll", **dict.fromkeys(geometry, "qt5gui.dll"), **ABInput.qt}
+    qt = {qt_id: "qt5core.dll", win_id: "qt5gui.dll", **dict.fromkeys(geometry, "qt5gui.dll")}
     missing = {
         "probe_missingcheck": ("WindowFromPoint",),
         "probe_no_metrics": ("GetSystemMetrics",), "probe_no_owner": ("GetWindowThreadProcessId",),
@@ -55,10 +55,11 @@ class ProbeInput:
     words = [None] * 96
     path_reads, point_reads = 0, 0
     transition = float("inf")
-    held = False
+    held = bad_client = wrong_owner = blocked = False
 
     @classmethod
     def offset(cls):
+        if STORY == "probe_ab_plain": return 0, 0
         if STORY in PANEL_CASES: return 3, 24
         if STORY == "probe_screen_change" and now >= cls.transition: return 12, 24
         if STORY in MANUAL_CASES: return 8, 4
@@ -70,7 +71,8 @@ class ProbeInput:
         assert arg(0) == 0x123 and arg(1)
         cls.path_reads += 1
         if api == "GetClientRect":
-            w32(arg(1), 0, 0, 65536 if STORY == "probe_screen_invalid" else 768, 1024)
+            width = 65536 if STORY == "probe_screen_invalid" else 767 if cls.bad_client else 768
+            w32(arg(1), 0, 0, width, 1024)
             return 1
         if api == "IsChild":
             assert arg(1) in (0x235, 0x236, 0x237, 0x238)
@@ -95,6 +97,9 @@ class ProbeInput:
     def window_at(cls, x, y):
         assert current is gui and Car.phone()
         cls.point_reads += 1
+        if STORY in AB_CASES:
+            if cls.blocked and y == (508 if STORY == "probe_ab_mapped" else 484): return 0x237
+            if STORY == "probe_ab_hit": return cls.window
         if STORY in PANEL_CASES: return 0
         dx, dy = cls.offset()
         if (x, y) == (82, 88) or (x - dx, y - dy) == (82, 88):
@@ -119,7 +124,6 @@ class ProbeInput:
     @classmethod
     def call(cls, api):
         assert STORY in PROBE_CASES and api not in cls.missing.get(STORY, ())
-        if api in ABInput.qt: return ABInput.qt_call(api)
         if api in cls.path: return cls.path_call(api)
         if api == cls.qt_id:
             if current is not gui: return 0x567
@@ -129,7 +133,7 @@ class ProbeInput:
             return 0x123
         if api in cls.geometry:
             assert current is gui and arg(0)
-            if STORY in PANEL_CASES: return (3, 24, 768, 1024)[cls.geometry.index(api)]
+            if STORY in PANEL_CASES: return (*cls.offset(), 768, 1024)[cls.geometry.index(api)]
             values = {"probe_screen_offset": (-6, 3, 750, 1018), "probe_screen_invalid": (0, 0, -1, 65536)}
             return values.get(STORY, (0, 0, 768, 1024))[cls.geometry.index(api)]
         if api in cls.display:
@@ -152,7 +156,8 @@ class ProbeInput:
                 return 1
             assert api == "GetWindowRect" and arg(0) == 0x123 and arg(1)
             rect = {"probe_screen_offset": (-8, 5, 752, 1015), "probe_screen_invalid": (5, 5, 4, 50)}
-            if STORY in PANEL_CASES: rect[STORY] = (0, 0, 774, 1051)
+            if STORY in PANEL_CASES and STORY != "probe_ab_plain": rect[STORY] = (0, 0, 774, 1051)
+            if STORY == "probe_ab_bad_window": rect[STORY] = (0, 0, 774, 1050)
             w32(arg(1), *rect.get(STORY, (0, 0, 768, 1024)))
             return 1
         if api == "GetSystemMetrics":
@@ -170,7 +175,7 @@ class ProbeInput:
         if api == "GetWindowThreadProcessId":
             assert arg(0) in (0x123, 0x235, 0x237, 0x238, cls.window) and not arg(1)
             if arg(0) == 0x238: return 0
-            return 0x567 if arg(0) == 0x237 else 0x456
+            return 0x567 if cls.wrong_owner or arg(0) == 0x237 else 0x456
         if api == "GetAsyncKeyState":
             assert arg(0) == 1
             # Check the high bit of SHORT, regardless of upper register bits.
@@ -416,7 +421,7 @@ def probe_run():
           now_is("testState", "testElapsed") == (1, 0) and not (Car.touches or Car.fingers or p.attempts), props)
     p.transition = now + 2500
     # Reject coordinates outside the local control, or any nonstandard
-    # Start in the automatic A/B test. A 9,1 command has no point observation.
+    # Start in the NAVER drag test. A 9,1 command has no point observation.
     press(9, 2 + 504 + 1024 * 484)
     if mode == 5: press(9, 2 + 82 + 1024 * 88)
     check("an invalid Start cannot start a run or query a press", props["testState"] == 1 and not p.path_reads, props)
@@ -424,7 +429,8 @@ def probe_run():
     started = now
     advance(1200)
     check("no input in countdown and no Start tap sent to the phone",
-          props["testState"] == 2 and not (p.attempts or Car.touches or Car.fingers), props)
+          props["testState"] == (0 if STORY == "probe_ab_missing" else 2)
+          and not (p.attempts or Car.touches or Car.fingers), props)
     if mode == 4:
         return visit_run(started)
     if mode == 5:

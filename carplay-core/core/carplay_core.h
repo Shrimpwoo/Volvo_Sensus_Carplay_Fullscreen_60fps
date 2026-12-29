@@ -143,11 +143,13 @@ int screen_viewport(int *out, int live);
 void carplay_probe_preflight(const probe_identity *id, probe_info *info);
 void carplay_probe_begin(int mode, unsigned now, const probe_identity *id);
 int carplay_probe_note(int event);  /* false withholds a press outside the armed gesture */
+enum { PROBE_QML_MOVE = 5 };
+void carplay_probe_observe(int event); /* GUI only, never routes or consumes an event */
 void carplay_probe_tick(unsigned now, int stop_reason);
 /* Only the GUI may advance the one-shot, parked NAVER drag. */
 void carplay_ab_tick(unsigned now, int stop_reason);
 void carplay_probe_direction(int bit);
-void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 or 32 CP26..30 fields */
+void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 or 32 CP26..31 fields */
 void carplay_probe_finish(void);
 
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */

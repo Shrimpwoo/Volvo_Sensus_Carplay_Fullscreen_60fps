@@ -682,6 +682,16 @@ tell(probeState=2, testElapsed=3, abCeStatus=2)
 look("Touch test - active")
 check("NAVER trial calls for no touch", "Hands off" in probe_text("ABTimer"))
 tap("touch"); did("NAVER has no manual coordinate report", (3, 1), (3, 0))
+QTest.mouseMove(view, QPoint(388, 484))
+did("a hover on NAVER produces no move report")
+QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, QPoint(388, 484))
+QTest.mouseMove(view, QPoint(402, 484))
+QTest.mouseMove(view, QPoint(415, 486))
+did("only pressed QML moves are counted without coordinates", (3, 1), (14, 1), (14, 1))
+tell(probeState=6)
+QTest.mouseMove(view, QPoint(427, 486))
+QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, QPoint(427, 486))
+did("stopping during contact leaves only the normal release", (3, 0))
 tell(testState=1, probeMode=1, probeState=0, testElapsed=0)
 tap("touch"); did("map setup is outside a manual recording", (3, 1), (3, 0))
 hold_down(); wait(1300); hold_up()
@@ -1066,6 +1076,10 @@ did("connecting and unchecking cannot start the test or touch the map")
 tap("naverCheck"); tap("touch")
 did("a manual map change is forwarded normally", (3, 1), (3, 0))
 check("a new view of the map requires confirmation", not consent.property("checked"))
+QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, QPoint(402, 484))
+QTest.mouseMove(view, QPoint(420, 484))
+QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, QPoint(420, 484))
+did("moving the map before Start does not count QML moves", (3, 1), (3, 0))
 tap("naverCheck"); tell(pictureHeight=855); tell(pictureHeight=856)
 check("an interrupted session clears consent", not consent.property("checked"))
 tap("naverCheck"); look("NAVER - ready")
@@ -1074,7 +1088,7 @@ tap("probeAction"); hold_down(); wait(1300)
 did("neither a tap nor a held finger starts the test")
 hold_up(); did("NAVER starts on release without a point report", (9, 1))
 check("starting consumes the confirmation", not consent.property("checked"))
-tell(testState=2, probeState=1, abCeStatus=0, abCeSent=0, abQtMask=2048)
+tell(testState=2, probeState=1, abCeStatus=0, abCeSent=0, abQtMask=4096)
 
 
 def check_naver_cue(title, seconds):
@@ -1135,6 +1149,89 @@ check("a complete request can have no observed input", probe_text("Requested3") 
 tap("testBack"); look("NAVER - result")
 check("no claim of iPhone delivery", "Requested" in probe_text("Outcome")
       and "visually" in probe_text("ResultDetail") and "Qt moves 0" in probe_text("Outcome"))
+check_qr("testQr", 1)
+tap("testBack")
+
+# The CP31 marker selects the new counters, preserving CP30's B fields.
+def trace_values(side, rows):
+    return [part("trace%s%d" % (side, i)).property("text") for i in range(rows)]
+
+
+def verdict():
+    return part("traceVerdict").property("text")
+
+
+tell(abQtMask=4096, abCeMove=18, qmlMoves=16, abCeDown=1, abCeRelease=1, abCeCancel=0,
+     diagFlags=1 | 2 | 4 | 8 | 16 | 32 | 128 | 512 | 1024 | 2048 | 4096,
+     winDown=1, winMove=21, winUp=1, winCancel=0, cursorSamples=23, cursorChanges=21,
+     keySamples=23, keyDowns=21, readAttempts=200, readOk=185, readFail=5, readBusy=10,
+     readSkip=37, abPanelContacts=1, abCeForwarded=1, abPanelZero=1, abPanelNonzero=0)
+look("CP31 - summary")
+check("CP31 summary uses independent QML moves", "QML moves 16" in probe_text("Outcome"))
+tap("probeInfo"); look("CP31 - overview")
+check("CP31 lists requests separately from QML and DiPO", part("probeTrace").isVisible()
+      and not part("probeNaverDetails").isVisible() and not part("probeABDetails").isVisible()
+      and trace_values("Left", 5) == ["Available", "Requested", "Yes", "21 / 21", "Yes"]
+      and trace_values("Right", 6) == ["1", "16", "1", "0", "1", "1"])
+tap("traceTab1"); look("CP31 - Windows CE")
+check("cursor changes and button samples stay separate",
+      trace_values("Left", 6) == ["Available", "23", "21", "Valid", "Valid", "Different"]
+      and trace_values("Right", 6) == ["Available", "23", "21", "Up", "Yes", "Up"])
+tap("traceTab2"); look("CP31 - Qt and QML")
+check("window events include unpressed moves while QML counts pressed moves",
+      trace_values("Left", 6) == ["1", "21", "1", "0", "18", "Available"]
+      and trace_values("Right", 4) == ["1", "16", "1", "0"])
+tell(abCeDown=0, abCeRelease=0, abCeCancel=1, qmlMoves=0, winCancel=1)
+check("an unmatched Qt press is distinct from a QML cancel", "QML recorded none" in verdict()
+      and trace_values("Right", 4) == ["0", "0", "0", "1"] and trace_values("Left", 4)[3] == "1")
+tell(abCeDown=1, abCeRelease=1, abCeCancel=0, qmlMoves=16, winCancel=0)
+tap("traceTab3"); look("CP31 - DiPO")
+check("busy and skipped reads stay distinct and returns are counts",
+      trace_values("Left", 6) == ["Seen", "200", "185", "5", "10", "37"]
+      and trace_values("Right", 5) == ["Yes", "1", "1", "1", "0"])
+tell(abPanelZero=0, abPanelNonzero=1)
+check("the return counters are independent", trace_values("Right", 5)[3:] == ["0", "1"])
+tell(abCeForwarded=0, abPanelZero=0, abPanelNonzero=0)
+check("contact does not imply forwarding", "No forward calls" in verdict())
+tell(abPanelContacts=0)
+check("successful idle reads can report zero contacts", "No contact observed" in verdict()
+      and trace_values("Right", 5) == ["Yes", "0", "0", "—", "—"])
+look("CP31 - idle")
+tell(diagFlags=2)
+check("reads outside the drag cannot validate the drag interval", "No successful reads during" in verdict())
+tell(readAttempts=15, readOk=0)
+check("failed and busy reads cannot establish idle", "No successful" in verdict()
+      and trace_values("Right", 2) == ["No", "—"])
+tell(readAttempts=0, readFail=0, readBusy=0)
+check("ready without reads stays distinct from unavailable", "No reads attempted" in verdict())
+tell(diagFlags=0, cursorSamples=0, cursorChanges=0, keySamples=0, keyDowns=0, abCeCancel=0,
+     abTouchDown=0, abCeSent=0, abCeUp=0, abCeStatus=8, abCeDown=0, abCeRelease=0, qmlMoves=0,
+     resultProbeState=6, resultProbeReason=2)
+look("CP31 - unavailable")
+check("unavailable DiPO is not idle", "never reported ready" in verdict())
+tap("traceTab2")
+check("missing filter never reports measured zeros", "unavailable" in verdict()
+      and trace_values("Left", 6) == ["—"] * 5 + ["Missing"])
+tell(diagFlags=1, winDown=0, winMove=0, winCancel=0, winUp=0, abCeMove=0)
+check("a present but idle filter reports measured zeros", trace_values("Left", 6) == ["0"] * 5 + ["Available"])
+tap("traceTab1"); look("CP31 - no OS readings")
+check("unavailable APIs are not zero samples", trace_values("Left", 6) == trace_values("Right", 6) == ["Missing"] + ["—"] * 5)
+tell(diagFlags=4 | 8 | 16 | 64 | 1024, keySamples=1, keyDowns=1, cursorSamples=1)
+check("missing follow-up samples cannot imply release or unchanged cursor",
+      trace_values("Left", 6) == ["Available", "1", "—", "Valid", "—", "—"]
+      and trace_values("Right", 6) == ["Available", "1", "1", "Down", "—", "—"])
+tell(diagFlags=4 | 8 | 16 | 32 | 256 | 1024 | 2048, keySamples=4, cursorSamples=4)
+check("valid unchanged cursor and button down after the trial",
+      trace_values("Left", 6) == ["Available", "4", "0", "Valid", "Valid", "Same"]
+      and trace_values("Right", 6) == ["Available", "4", "1", "Up", "No", "Down"])
+tap("testBack"); tap("probeInfo")
+check("reopening always starts with the overview", part("probeTrace").property("tab") == 0)
+tell(abTouchDown=0, abCeSent=0, abCeUp=0, abCeStatus=4, abTouchReady=0, resultProbeState=5, resultProbeReason=1)
+check("a skipped drag is not a missed observation", verdict() == "No press requested.")
+tell(abQtMask=2048)
+check("legacy CP30 has no diagnostic tabs", not part("probeTrace").isVisible() and part("probeNaverDetails").isVisible())
+tap("testBack"); tell(abQtMask=4096)
+did("reviewing the CP31 diagnostics never sends commands")
 check_qr("testQr", 1)
 tap("testBack"); tap("testBack")
 

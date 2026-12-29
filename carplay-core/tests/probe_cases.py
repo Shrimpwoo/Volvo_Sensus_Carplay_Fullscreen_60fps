@@ -1,6 +1,6 @@
 """Exercise the release ARM probe with independent CE, Qt and DiPO doubles.
 
-CP30 mouse_event requests stay inside the ARM mock. The retired SendInput
+CP31 mouse_event requests stay inside the ARM mock. The retired SendInput
 and synthetic Qt paths must never be queried, including on restore.
 """
 SCREEN_CASES = (
@@ -179,6 +179,7 @@ class ProbeInput:
         if api == "GetAsyncKeyState":
             assert arg(0) == 1
             # Check the high bit of SHORT, regardless of upper register bits.
+            if STORY in AB_CASES: return ABInput.key()
             return 0x8000 if cls.held else 0
         cls.attempts.append(api)
         raise AssertionError(f"unexpected input request: {api}")
@@ -429,7 +430,7 @@ def probe_run():
     started = now
     advance(1200)
     check("no input in countdown and no Start tap sent to the phone",
-          props["testState"] == (0 if STORY == "probe_ab_missing" else 2)
+          props["testState"] == (0 if STORY in ("probe_ab_missing", "probe_ab_no_key") else 2)
           and not (p.attempts or Car.touches or Car.fingers), props)
     if mode == 4:
         return visit_run(started)

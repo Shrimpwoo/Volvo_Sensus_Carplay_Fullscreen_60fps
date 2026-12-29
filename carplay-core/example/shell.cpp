@@ -161,9 +161,25 @@ public:
    * ahead of a queued picture or timer, use that turn for the newest buffer. */
   bool eventFilter(QObject *watched, QEvent *e) override
   {
-    if (eventType && pressed && !changing && allowed && shown && last.layoutState == 4 &&
-        watched == view->object() && (fps_status()->state == FPS_ACTIVE || seen != video_buffered())) {
-      QEvent::Type type = eventType(e);
+    if (!eventType) return false;
+    bool trace = probeMode == PROBE_AB && probeActive();
+    bool delivery = pressed && !changing && allowed && shown && last.layoutState == 4 &&
+                    (fps_status()->state == FPS_ACTIVE || seen != video_buffered());
+    if ((!trace && !delivery) || watched != view->object()) return false;
+    QEvent::Type type = eventType(e);
+    // Pre-QML events include synthesized mouse events and unpressed motion.
+    // Do not turn them into extra presses or adjust video scheduling.
+    if (trace) {
+      switch (type) {
+        case QEvent::MouseButtonPress: case QEvent::MouseButtonDblClick: case QEvent::TouchBegin:
+          carplay_probe_observe(PROBE_PRESS); break;
+        case QEvent::MouseMove: case QEvent::TouchUpdate: carplay_probe_observe(PROBE_MOVE); break;
+        case QEvent::MouseButtonRelease: case QEvent::TouchEnd: carplay_probe_observe(PROBE_RELEASE); break;
+        case QEvent::TouchCancel: carplay_probe_observe(PROBE_CANCEL); break;
+        default: break;
+      }
+    }
+    if (delivery) {
       if (type == QEvent::MouseMove || type == QEvent::TouchUpdate) {
         ++moves;
         if (probeActive()) carplay_probe_note(PROBE_MOVE);
@@ -380,27 +396,33 @@ public:
            fps_status()->duration == (probeMode == PROBE_VISIT ? FPS_VISIT_SECONDS : FPS_PROBE_SECONDS);
   }
 
-  int abCache[27] = {};
+  int abCache[43] = {};
 
   void publishAB(const int *ab)
   {
     // Legacy records keep their original meanings. CP30 counts
     // submitted coordinates and independently observed events.
-    enum { both, legacy, local, touch, observed };
+    enum { both, legacy, local, touch, observed, diag, originalA };
     static const struct { const char *name; unsigned char index, scope; } fields[] = {
-        {"abQtStatus",0,both}, {"abQtSent",1,both}, {"abQtUp",2,both}, {"abQtDown",3,both},
-        {"abQtMove",4,both}, {"abQtRelease",5,both}, {"abQtForwarded",8,both},
+        {"abQtStatus",0,originalA}, {"abQtSent",1,originalA}, {"abQtUp",2,originalA}, {"abQtDown",3,originalA},
+        {"abQtMove",4,originalA}, {"abQtRelease",5,originalA}, {"abQtForwarded",8,originalA},
         {"abCeStatus",16,both}, {"abCeSent",17,both}, {"abCeUp",18,both}, {"abCeDown",19,both},
         {"abCeMove",20,both}, {"abCeRelease",21,both}, {"abCeForwarded",24,observed}, {"abCeHover",27,legacy},
-        {"abQtMask",11,both}, {"abQtContacts",7,both}, {"abPanelContacts",23,observed}, {"abPanelFlags",27,legacy},
+        {"abQtMask",11,both}, {"abQtContacts",7,originalA}, {"abPanelContacts",23,observed}, {"abPanelFlags",27,legacy},
         {"abWithheld",28,legacy}, {"abPanelZero",25,observed}, {"abPanelNonzero",26,observed},
         {"abTouchReady",28,touch}, {"abTouchDown",31,touch},
-        {"abLocalPixels",27,local}, {"abLocalCancel",22,local}, {"abQtCtors",12,local} };
+        {"abLocalPixels",27,local}, {"abLocalCancel",22,local}, {"abQtCtors",12,local},
+        {"winDown",0,diag}, {"winMove",1,diag}, {"winUp",2,diag}, {"winCancel",3,diag},
+        {"qmlMoves",4,diag}, {"readAttempts",5,diag}, {"readOk",6,diag}, {"readFail",7,diag},
+        {"readBusy",8,diag}, {"readSkip",9,diag}, {"diagFlags",10,diag}, {"cursorSamples",12,diag},
+        {"cursorChanges",13,diag}, {"keySamples",14,diag}, {"keyDowns",15,diag}, {"abCeCancel",22,diag} };
     static_assert(sizeof fields / sizeof *fields == sizeof abCache / sizeof *abCache, "combined test fields");
-    int scope = ab[11] == 2048 ? touch : (ab[11] & 1024) ? local : legacy;
+    bool cp31 = ab[11] == CP31_MARKER;
+    int scope = (cp31 || ab[11] == 2048) ? touch : (ab[11] & 1024) ? local : legacy;
     for (unsigned i = 0; i < sizeof fields / sizeof *fields; ++i) {
       bool used = fields[i].scope == both || fields[i].scope == scope ||
-                  (fields[i].scope == observed && scope != local);
+                  (fields[i].scope == observed && scope != local) ||
+                  (fields[i].scope == diag && cp31) || (fields[i].scope == originalA && !cp31);
       updateProperty(fields[i].name, used ? ab[fields[i].index] : 0, abCache[i]);
     }
   }
@@ -516,7 +538,7 @@ public:
   {
     if (!a || !a[1] || !a[2]) return;
     int what = *(int *)a[1], v = *(int *)a[2];
-    if (what != 3 && what != 9 && what != 11 && what != 12 && what != 13) LOG("[view] command %d, %d", what, v);
+    if (what != 3 && what != 9 && what != 11 && what != 12 && what != 13 && what != 14) LOG("[view] command %d, %d", what, v);
     if (what == 1 && v == 1) {
       carplay_resize();                                /* worker checks the disconnected state again */
       lastRestore = carplay_restore_status();
@@ -537,6 +559,9 @@ public:
         released = true;
         touchEnd = GetTickCount();
       }
+    }
+    else if (what == 14 && v == 1 && probeMode == PROBE_AB && probeActive() && pressed) {
+      carplay_probe_observe(PROBE_QML_MOVE);
     }
     else if (what == 12 && probeMode == PROBE_VISIT && probeActive() && pressed) {
       carplay_probe_direction(v);

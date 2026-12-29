@@ -942,21 +942,34 @@ static DWORD fingers(void *unused)
   for (;; Sleep(carplay_live == LIVE_YES ? 8 : 200)) {
     u32 k[4] = { 0 }, thread, now = GetTickCount();
     int n = 0, i, from = -1;
-    if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE)) probe_watch(now);
+    int observe = __atomic_load_n(&probe_running, __ATOMIC_ACQUIRE) && probe_watch();
     if (__atomic_load_n(&touches_paused, __ATOMIC_ACQUIRE) ||
         (S90_DIRECT && carplay_live == LIVE_YES && full == PLACE_FULL && screen_direct_status())) {
+      if (observe) probe_read_result(now, READ_SKIP);
       mode = PLACE_NONE; done = presses; waits = 0; continue;  /* discard contacts under an overlay, even if the layout stayed full */
     }
     if (full != mode) { mode = full; done = presses; waits = 0; before = now | 1; }      /* what was touched in the other place is not for this one */
     if (carplay_live == LIVE_YES && !tried++) name_finger = finger_call();
-    if (carplay_live != LIVE_YES || !name_finger) { waits = 0; done = presses; continue; }
-    if (full != PLACE_FULL) { waits = 0; done = presses; continue; }      /* in the tile a tap is for the page, and a swipe for the unit */
-    int pressed = done != presses;
-    thread = word(is.input + 8);
-    if (thread && peek(thread + 0x100, k, 16) && !k[0]) {
-      n = (int)(k[3] - k[2]) / (int)sizeof(touch);
-      if (n < 1 || n > 64 || !peek(k[2], t, (u32)n * sizeof(touch))) n = 0;
+    if (carplay_live != LIVE_YES || !name_finger || full != PLACE_FULL) {
+      if (observe) probe_read_result(now, READ_SKIP);
+      waits = 0; done = presses; continue;      /* in the tile a tap is for the page */
     }
+    int pressed = done != presses;
+    int outcome = READ_FAIL;
+    thread = word(is.input + 8);
+    if (thread && peek(thread + 0x100, k, 16)) {
+      if (k[0]) outcome = READ_BUSY;
+      else {
+        u32 bytes = k[3] - k[2];
+        if (!bytes) outcome = READ_OK; /* an idle, readable panel */
+        else if (k[3] > k[2] && bytes <= sizeof t && bytes % sizeof(touch) == 0 &&
+                 peek(k[2], t, bytes)) {
+          n = (int)(bytes / sizeof(touch));
+          outcome = READ_OK;
+        }
+      }
+    }
+    if (observe) probe_read_result(now, outcome);
     if (k[0]) { done = presses; waits = 0; continue; } /* one is being passed on, and all further ones of that number */
     for (i = n - 1; i >= 0 && t[i].finger == t[n - 1].finger && (!before || (int)(whole(t[i].time) - before) > 0); i--) {
       if (t[i].down) from = i; else if (from >= 0) break;      /* the touch before, of the same number */

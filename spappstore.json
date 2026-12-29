@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.30",
-      "versionCode": 32,
-      "summary": "IHU 3.2. Parked NAVER Map test. Confirm a clear map, hold Start then release. One 240 px drag attempt. Watch for movement. Close Lysview.",
+      "version": "0.1.31",
+      "versionCode": 33,
+      "summary": "IHU 3.2. Parked NAVER drag. One 240 px attempt with Windows CE, Qt/QML and DiPO diagnostics. Confirm a clear map. Close Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.30.zip",
-      "size": 150810,
-      "sha256": "c431edfcc8fed60d0685d6902dd22b1be1498510f7a1f17bab7ced14278ed199",
+      "url": "packages/0x000000DB-0.1.31.zip",
+      "size": 154357,
+      "sha256": "83a573b9a04cca54ea5ecf04d1cc35710c42d2ee7329b9b56a94fd55bc42f285",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.30",
+          "versionCode": 32,
+          "url": "packages/0x000000DB-0.1.30.zip",
+          "size": 150810,
+          "sha256": "c431edfcc8fed60d0685d6902dd22b1be1498510f7a1f17bab7ced14278ed199",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.29",
           "versionCode": 31,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.19.zip",
           "size": 117315,
           "sha256": "2efd8b10e92f369e10c93237480475e69ee74e0e015d10eb6488a04b3a30503f",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.18",
-          "versionCode": 20,
-          "url": "packages/0x000000DB-0.1.18.zip",
-          "size": 116074,
-          "sha256": "01b96614b797d95b45150939db124c31f2922a2c5cec9eb9d95a1041317ba813",
           "ihu": [
             "3.2"
           ]

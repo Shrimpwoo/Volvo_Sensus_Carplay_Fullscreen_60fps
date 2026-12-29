@@ -1,4 +1,4 @@
-/* Private to carplay.c. CP30 makes a single opt-in CE touch-origin drag.
+/* Private to carplay.c. CP31 observes a single opt-in CE touch-origin drag.
  * Regular touches, One visit and all diagnostic modes are independent. */
 static lock probe_lock;
 enum { P_COUNT = 1, P_DRAG, P_OBSERVE, P_DONE, P_UNSUPPORTED, P_ABORT, P_FAILED };
@@ -16,6 +16,7 @@ static struct {
   HWND (*foreground)(void);
   HWND (*at)(POINT);
   DWORD (*owner)(HWND, DWORD *);
+  BOOL (*cursor)(POINT *);
   DWORD (*key)(int); /* Use only bit 15, regardless of ARM result extension. */
   HDC (*dc)(HWND);
   int (*caps)(HDC, int);
@@ -23,7 +24,7 @@ static struct {
   BOOL (*rect)(HWND, RECT *);
 } input_api;
 enum { DRAG_DELAY_MS = 3000, DRAG_STEP_MS = 50, DRAG_TRAVEL = 240 };
-/* Same 32 words as the old combined tests. CP30 only uses row 2.
+/* Same 32 words as the old combined tests. CP31 uses row 1 for diagnostics.
  * API calls are requests. Qt and DiPO counters are independent observations. */
 enum { AB_WAIT, AB_DRAG = 2, AB_SENT, AB_MISSING, AB_TARGET, AB_STOP = 8 };
 typedef struct {
@@ -40,7 +41,10 @@ static struct {
   int down_n, move_n, release_n, cancel_n, contacts, forwarded, held;
   u32 origin, first, last, gui, previous, contact_tick;
   HWND window, own_window;
-  ab_result ab[2];
+  drag_diagnostics diag;
+  ab_result drag;
+  POINT cursor_before, cursor_last; /* transient only */
+  int after_sampled;
   u32 worker_at;
   int needs_up;
   int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
@@ -361,7 +365,7 @@ static void drag_release(void)
   if (!probe.needs_up) return;
   probe.needs_up = 0;
   input_api.mouse(4, 0, 0, 0, 0);
-  probe.ab[1].up = 1;
+  probe.drag.up = 1;
 }
 
 static void probe_stop(u32 now, int reason)
@@ -370,7 +374,7 @@ static void probe_stop(u32 now, int reason)
   probe.reason = reason;
   if (probe.mode == PROBE_AB) {
     drag_release();
-    ab_result *b = probe.ab + 1;
+    ab_result *b = &probe.drag;
     if (b->status < AB_SENT)
       ab_finish(b, reason == P_FOCUS ? AB_TARGET : reason == P_NO_INPUT ? AB_MISSING : AB_STOP, now);
     probe.state = P_ABORT;
@@ -383,13 +387,40 @@ static void probe_stop(u32 now, int reason)
 
 /* Only the GUI advances the path. The existing touch worker can release
  * a pending press if the GUI stalls or the phone session goes away. */
-static void probe_watch(u32 now)
+static int probe_watch(void)
 {
+  u32 now;
   lock_in(&probe_lock);
   probe.worker_at = now = GetTickCount();
   if (probe.needs_up) {
     if (!probe_owned(now)) probe_stop(now, P_OWNER);
     else if ((int)(now - probe.previous) > P_LIMIT_MS) probe_stop(now, P_LATE);
+  }
+  int observe = probe.mode == PROBE_AB && probe.state < P_DONE;
+  lock_out(&probe_lock);
+  return observe;
+}
+
+/* Classify the existing worker's outcomes without additional panel reads.
+ * Skipped iterations never count as a successful observation. */
+enum { READ_SKIP, READ_FAIL, READ_BUSY, READ_OK };
+static void probe_read_result(u32 started, int outcome)
+{
+  lock_in(&probe_lock);
+  if (probe.mode == PROBE_AB && probe.state < P_DONE && (int)(started - probe.origin) >= 0) {
+    drag_diagnostics *d = &probe.diag;
+    if (outcome == READ_SKIP) ++d->skipped;
+    else {
+      d->flags |= D_PANEL;
+      ++d->attempts;
+      if (outcome == READ_BUSY) ++d->busy;
+      else if (outcome == READ_FAIL) ++d->failures;
+      else {
+        ++d->ok;
+        if (probe.state == P_DRAG && probe.needs_up && started - probe.origin >= (u32)probe.drag.start)
+          d->flags |= D_PANEL_DURING;
+      }
+    }
   }
   lock_out(&probe_lock);
 }
@@ -429,7 +460,7 @@ static int probe_contact(u32 down, int x, int y)
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
     if (probe.mode == PROBE_AB) {
-      ab_result *b = probe.ab + 1;
+      ab_result *b = &probe.drag;
       ++b->contacts;
       POINT start = probe_point(P_STEPS);
       if (probe.state != P_DRAG || !probe.needs_up || b->contacts != 1 ||
@@ -454,7 +485,7 @@ static void probe_forward(u32 down, int result)
   if ((int)(down - probe.origin) > 0) {
     ++probe.forwarded;
     if (probe.mode == PROBE_AB) {
-      ab_result *a = probe.ab + 1;
+      ab_result *a = &probe.drag;
       ++a->forwarded;
       if (result) ++a->nonzero; else ++a->zero;
     }
@@ -487,8 +518,11 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id)
   if (mode == PROBE_AB) {
     path_load();
     input_api.mouse = input_api.ce ? GetProcAddressW(input_api.ce, L"mouse_event") : 0;
-    probe.ab[0].flags = 2048;
-    probe.ab[1].available = !!input_api.mouse;
+    input_api.cursor = input_api.ce ? GetProcAddressW(input_api.ce, L"GetCursorPos") : 0;
+    probe.diag.marker = CP31_MARKER;
+    probe.diag.flags = (info.apis & PROBE_FILTER ? D_WINDOW : 0) |
+                       (input_api.cursor ? D_CURSOR : 0) | (input_api.key ? D_KEY : 0);
+    probe.drag.available = !!input_api.mouse;
     if (!input_api.mouse) probe_stop(now, P_NO_INPUT);
     else if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
     else if (!input_api.key || !input_api.at || !(info.apis & PROBE_FILTER))
@@ -497,13 +531,22 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id)
   lock_out(&probe_lock);
 }
 
+/* Written and snapshotted only by the GUI. Never consume an event
+ * or re-enter the input lock from this observer. */
+void carplay_probe_observe(int event)
+{
+  if (probe.mode != PROBE_AB) return;
+  if (event == PROBE_QML_MOVE) ++probe.diag.qml_moves;
+  else if (event >= PROBE_PRESS && event <= PROBE_CANCEL) ++probe.diag.window[event - 1];
+}
+
 int carplay_probe_note(int event)
 {
   lock_in(&probe_lock);
   u32 now = GetTickCount();
   int pass = 1;
   if (probe.mode == PROBE_AB) {
-    ab_result *b = probe.ab + 1;
+    ab_result *b = &probe.drag;
     if (event == PROBE_PRESS) {
       if (++b->down_n > 1 || probe.state != P_DRAG || !probe.needs_up) {
         pass = 0;
@@ -590,7 +633,10 @@ void carplay_probe_snapshot(int *v, int *visit)
   v[16] = probe.info.apis; v[17] = probe.info.checks; v[18] = probe.info.route;
   v[19] = probe.info.width; v[20] = probe.info.height;
   v[21] = v[22] = v[23] = 0;
-  if (visit && probe.mode == PROBE_AB) memcpy(visit, probe.ab, sizeof probe.ab);
+  if (visit && probe.mode == PROBE_AB) {
+    memcpy(visit, &probe.diag, sizeof probe.diag);
+    memcpy(visit + 16, &probe.drag, sizeof probe.drag);
+  }
   else if (visit) {
     for (int i = 0; i < 6; ++i) {
       visit[i] = probe.visit_counts[i];
@@ -607,5 +653,6 @@ void carplay_probe_finish(void)
   lock_in(&probe_lock);
   __atomic_store_n(&probe_running, 0u, __ATOMIC_RELEASE);
   probe_stop(GetTickCount(), P_LAYOUT);
+  probe.cursor_before = probe.cursor_last = (POINT){0, 0};
   lock_out(&probe_lock);
 }

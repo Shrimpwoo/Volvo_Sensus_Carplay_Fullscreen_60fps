@@ -13,7 +13,7 @@ enum { ROWS = 121, ORIGINAL = 32, FIELDS13 = 48, FIELDS14 = 72, FIELDS16 = 80, F
        CP16 = 0x36315043u, CP17 = 0x37315043u, CP18 = 0x38315043u, CP19 = 0x39315043u,
        CP20 = 0x30325043u, CP21 = 0x31325043u, CP22 = 0x32325043u, CP23 = 0x33325043u,
        CP24 = 0x34325043u, CP25 = 0x35325043u, CP26 = 0x36325043u, CP27 = 0x37325043u,
-       CP28 = 0x38325043u, CP29 = 0x39325043u, CP30 = 0x30335043u };
+       CP28 = 0x38325043u, CP29 = 0x39325043u, CP30 = 0x30335043u, CP31 = 0x31335043u };
 typedef struct {
   u32 magic, sequence, seconds, hidden, n, intervals;
   int p95, p99;
@@ -118,7 +118,7 @@ static int field_count(u32 magic)
   if (magic == CP22) return FIELDS22;
   if (magic == CP23) return FIELDS23;
   if (magic == CP24) return FIELDS24;
-  if (magic == CP25 || magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30) return FPS_FIELDS;
+  if (magic == CP25 || magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30 || magic == CP31) return FPS_FIELDS;
   return 0;
 }
 
@@ -383,15 +383,45 @@ static int naver_ok(const int *a)
   }
 }
 
+/* Read the CP31 diagnostics separately: its first 16 words are not
+ * an input method. Counts are cumulative; flags can only be added. */
+_Static_assert(sizeof(drag_diagnostics) == 16 * sizeof(int), "CP31 diagnostics");
+static int drag_diag_ok(const int *a, const int *prev)
+{
+  drag_diagnostics d;
+  memcpy(&d, a, sizeof d);
+  int f = d.flags;
+  if (d.marker != CP31_MARKER || f > D_ALL || d.attempts != d.ok + d.failures + d.busy ||
+      (d.attempts && !(f & D_PANEL)) || ((f & D_PANEL_DURING) && !d.ok)) return 0;
+  if (!(f & D_WINDOW) && (a[0] || a[1] || a[2] || a[3])) return 0;
+  if (d.cursor_samples > 23 || (d.cursor_changes && d.cursor_changes >= d.cursor_samples) ||
+      (d.cursor_samples && !(f & D_CURSOR)) ||
+      ((f & (D_CURSOR_PRE | D_CURSOR_POST)) && !d.cursor_samples) ||
+      ((f & D_CURSOR_DIFF) && (!(f & D_CURSOR_PRE) || !(f & D_CURSOR_POST) || !d.cursor_changes))) return 0;
+  if (d.key_samples > 23 || d.key_downs > d.key_samples || (d.key_samples && !(f & D_KEY)) ||
+      ((f & (D_KEY_PRE | D_KEY_POST)) && !d.key_samples) ||
+      ((f & D_DOWN_PRE) && !(f & D_KEY_PRE)) || ((f & D_DOWN_POST) && !(f & D_KEY_POST)) ||
+      !!(f & (D_DOWN_PRE | D_DOWN_DURING | D_DOWN_POST)) != !!d.key_downs) return 0;
+  if (prev) {
+    if ((prev[10] & ~f) || ((prev[10] ^ f) & (D_WINDOW | D_CURSOR | D_KEY))) return 0;
+    for (int j = 0; j < 16; ++j) if (a[j] < prev[j]) return 0;
+  }
+  return 1;
+}
+
 static int ab_ok(const int *v, const int *previous, u32 magic)
 {
   if (v[152] != PROBE_AB || v[164] || v[165] || v[242] || v[245]) return 0;
   for (int i = FIELDS24; i < FPS_FIELDS; i += 16) {
     const int *a = v + i;
+    if (magic == CP31 && i == FIELDS24) {
+      if (!drag_diag_ok(a, previous ? previous + i : 0)) return 0;
+      continue;
+    }
     int panel = magic == CP28 && i != FIELDS24;
     if (a[0] > 10 || a[1] > 21 || a[2] > 1 || a[9] + a[10] != a[8] ||
         (a[14] && a[14] < a[13]) || (a[2] && !a[1])) return 0;
-    if (magic == CP30) {
+    if (magic == CP30 || magic == CP31) {
       if (i == FIELDS24) {
         for (int j = 0; j < 16; ++j) if (a[j] != (j == 11 ? 2048 : 0)) return 0;
       } else if (!naver_ok(a) || (previous && previous[i + 12] != a[12])) return 0;
@@ -482,7 +512,7 @@ static void read_slot(u32 index)
     if (fields >= FIELDS23 && !displays_ok(v, previous)) return;
     if (fields >= FIELDS24 && !path_ok(v, previous)) return;
     if (magic == CP25 && (v[152] != PROBE_VISIT || !visit_ok(v, previous))) return;
-    if ((magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30) && !ab_ok(v, previous, magic)) return;
+    if ((magic == CP26 || magic == CP27 || magic == CP28 || magic == CP29 || magic == CP30 || magic == CP31) && !ab_ok(v, previous, magic)) return;
     if (v[78] != first[78] || v[79] != first[79]) return;
     previous = v;
   }
@@ -564,7 +594,7 @@ static void describe(void)
         result.probe_contacts = v[162];
         result.probe_forwarded = v[163];
         result.probe_nonzero = saved.magic == CP25 ? v[261] : -1;
-        if (saved.magic == CP26 || saved.magic == CP27 || saved.magic == CP28 || saved.magic == CP29 || saved.magic == CP30) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
+        if (saved.magic == CP26 || saved.magic == CP27 || saved.magic == CP28 || saved.magic == CP29 || saved.magic == CP30 || saved.magic == CP31) memcpy(result.ab, v + FIELDS24, sizeof result.ab);
         if (fields >= FIELDS24) memcpy(result.path, v + FIELDS23, sizeof result.path);
       }
     }
@@ -616,7 +646,7 @@ static int export_page(int page)
                        saved.magic == CP26 ? "CP26:%08x:%03d:%03d:" :
                        saved.magic == CP27 ? "CP27:%08x:%03d:%03d:" :
                        saved.magic == CP28 ? "CP28:%08x:%03d:%03d:" : saved.magic == CP29 ? "CP29:%08x:%03d:%03d:" :
-                       "CP30:%08x:%03d:%03d:";
+                       saved.magic == CP30 ? "CP30:%08x:%03d:%03d:" : "CP31:%08x:%03d:%03d:";
   int n = fmt(text, sizeof text, prefix, packet_id, page, result.pages);
   for (int i = 5; i < 13; ++i)
     if (text[i] >= 'a' && text[i] <= 'f') text[i] -= 'a' - 'A';
@@ -734,7 +764,7 @@ int fps_begin(int start_pressed)
 
 void fps_begin_ab(void)
 {
-  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP30;
+  if (ui.state == FPS_ACTIVE && !session.n && session.magic == CP24) session.magic = CP31;
 }
 
 void fps_capture(const int values[FPS_FIELDS])

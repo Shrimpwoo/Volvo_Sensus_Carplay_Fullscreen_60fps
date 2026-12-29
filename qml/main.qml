@@ -65,7 +65,23 @@ Item {
     property int probeState: 0
     property int probeReason: 0
     // Saved comparisons use the same two rows. The mask distinguishes
-    // CP26/27 (CE), CP28 (panel), CP29 (app-local slider) and CP30 (NAVER).
+    // CP26/27 (CE), CP28 (panel), CP29 (app-local slider), CP30/31 (NAVER).
+    // CP31 uses the first row for observations during the test. No coordinates.
+    property int winDown: 0
+    property int winMove: 0
+    property int winUp: 0
+    property int winCancel: 0
+    property int qmlMoves: 0
+    property int readAttempts: 0
+    property int readOk: 0
+    property int readFail: 0
+    property int readBusy: 0
+    property int readSkip: 0
+    property int diagFlags: 0
+    property int cursorSamples: 0
+    property int cursorChanges: 0
+    property int keySamples: 0
+    property int keyDowns: 0
     property int abTouchReady: 0
     property int abTouchDown: 0
     property int abLocalPixels: 0
@@ -91,6 +107,7 @@ Item {
     property int abCeDown: 0
     property int abCeMove: 0
     property int abCeRelease: 0
+    property int abCeCancel: 0
     property int abCeForwarded: 0
     property int abCeHover: 0
     // Read-only, disconnected checks. The shell publishes the reason last.
@@ -346,7 +363,8 @@ Item {
             property int probeChoice: 4
             property bool parked: false
             property bool abResult: !planning && plane.resultProbeMode === 5
-            property bool naverResult: abResult && plane.abQtMask === 2048
+            property bool traceResult: abResult && plane.abQtMask === 4096
+            property bool naverResult: abResult && (plane.abQtMask === 2048 || traceResult)
             property bool localResult: abResult && (plane.abQtMask & 1024) !== 0
             property bool panelResult: abResult && !localResult && (plane.abQtMask & 512) !== 0
             property bool apiResult: localResult || panelResult
@@ -373,7 +391,7 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : naverView.visible ? "NAVER drag" :
+                text: tests.page ? "Test results" : traceView.visible ? "Input details" : naverView.visible ? "NAVER drag" :
                       panelView.visible ? (tests.localResult ? "Qt + Local" : "Qt + DiPO") : abView.visible ? "A/B details"
                       : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? "Test checks"
                       : tests.planning ? "Touch test" : "FPS test"
@@ -489,6 +507,8 @@ Item {
                     return plane.probeDetail(plane.preflightReason, checks)
                 }
                 function outcome() {
+                    if (tests.traceResult)
+                        return plane.dragStatus() + " · " + plane.abCeSent + "/21 positions · QML moves " + plane.qmlMoves
                     if (tests.naverResult)
                         return plane.dragStatus() + "   ·   Positions " + plane.abCeSent + " / 21   ·   Qt moves " + plane.abCeMove
                     if (tests.localResult)
@@ -560,11 +580,163 @@ Item {
                     }
                 }
             }
+            // CP31 adds observations to the same one-shot NAVER test. Its
+            // detail tabs only read the saved record and never start a test.
+            Text {
+                visible: traceView.visible
+                anchors.right: back.left; anchors.rightMargin: 22; anchors.verticalCenter: back.verticalCenter
+                font.pixelSize: 22; color: T.text2; text: "CP31"
+            }
+            Item {
+                id: traceView
+                objectName: "probeTrace"
+                visible: tests.details && tests.traceResult
+                anchors.fill: parent
+                property int tab: 0
+                onVisibleChanged: if (!visible) tab = 0
+                function has(bit) { return (plane.diagFlags & bit) !== 0 }
+                function api(bit) { return has(bit) ? "Available" : "Missing" }
+                function reading(valid, value) { return valid ? String(value) : "—" }
+                function contactCount() { return reading(plane.readOk || plane.abPanelContacts, plane.abPanelContacts) }
+                property bool attempted: plane.abTouchDown || plane.abCeSent
+                property bool cursorPair: has(16) && has(32)
+                property bool keyDuring: plane.keySamples > (has(1024) ? 1 : 0) + (has(2048) ? 1 : 0)
+                function rows(right) {
+                    if (tab === 0) {
+                        if (right) return [
+                            ["QML presses", plane.abCeDown], ["QML moves", plane.qmlMoves],
+                            ["QML releases", plane.abCeRelease], ["QML cancels", plane.abCeCancel],
+                            ["DiPO contacts", contactCount()], ["Forward calls", plane.abCeForwarded]]
+                        return [
+                            ["mouse_event", plane.abTouchReady ? "Available" : "Missing"],
+                            ["Status", plane.dragStatus()], ["Press", plane.abTouchDown ? "Yes" : "No"],
+                            ["Positions", plane.abCeSent + " / 21"], ["Release", plane.abCeUp ? "Yes" : "No"]]
+                    }
+                    if (tab === 1) {
+                        if (right) return [
+                            ["Button API", api(8)], ["Samples", reading(has(8), plane.keySamples)],
+                            ["Down samples", reading(plane.keySamples, plane.keyDowns)],
+                            ["Before drag", reading(has(1024), has(64) ? "Down" : "Up")],
+                            ["Down during drag", reading(keyDuring, has(128) ? "Yes" : "No")],
+                            ["After drag", reading(has(2048), has(256) ? "Down" : "Up")]]
+                        return [
+                            ["Cursor API", api(4)], ["Valid samples", reading(has(4), plane.cursorSamples)],
+                            ["Changes", reading(plane.cursorSamples > 1, plane.cursorChanges)],
+                            ["Before drag", reading(has(16), "Valid")], ["After drag", reading(has(32), "Valid")],
+                            ["End vs. start", reading(cursorPair, has(512) ? "Different" : "Same")]]
+                    }
+                    if (tab === 2) {
+                        if (right) return [
+                            ["Presses", plane.abCeDown], ["Moves while pressed", plane.qmlMoves],
+                            ["Releases", plane.abCeRelease], ["Cancels", plane.abCeCancel]]
+                        return [
+                            ["Presses", reading(has(1), plane.winDown)], ["All moves", reading(has(1), plane.winMove)],
+                            ["Releases", reading(has(1), plane.winUp)], ["Cancels", reading(has(1), plane.winCancel)],
+                            ["Moves while pressed", reading(has(1), plane.abCeMove)], ["Window filter", api(1)]]
+                    }
+                    if (right) return [
+                        ["Valid during drag", reading(attempted, has(4096) ? "Yes" : "No")],
+                        ["Contacts", contactCount()], ["Forward calls", plane.abCeForwarded],
+                        ["Zero returns", reading(plane.abCeForwarded, plane.abPanelZero)],
+                        ["Nonzero returns", reading(plane.abCeForwarded, plane.abPanelNonzero)]]
+                    return [
+                        ["Interface ready", has(2) ? "Seen" : "Not seen"], ["Attempts", plane.readAttempts],
+                        ["Successful", plane.readOk], ["Failed", plane.readFail],
+                        ["Busy", plane.readBusy], ["Skipped", plane.readSkip]]
+                }
+                function verdict() {
+                    if (tab === 1) {
+                        if (!plane.cursorSamples && !plane.keySamples) return "No cursor or button samples available."
+                        if (!cursorPair) return "No before-and-after cursor comparison."
+                        return has(512) ? "The cursor ended at a different position." : "The cursor ended where it started."
+                    }
+                    if (tab === 2) {
+                        if (!has(1)) return "Qt window filter unavailable."
+                        if (!plane.winDown) return plane.abCeDown ? "Only QML recorded a press." : "Neither Qt nor QML recorded a press."
+                        return plane.abCeDown ? "Qt and QML both recorded presses." : "Qt recorded a press. QML recorded none."
+                    }
+                    if (tab === 3) {
+                        if (!plane.readAttempts) return has(2) ? "DiPO was ready. No reads attempted." : "DiPO never reported ready."
+                        if (!plane.readOk) return "No successful DiPO reads."
+                        if (plane.abCeForwarded) return "DiPO forwarding calls recorded."
+                        if (plane.abPanelContacts) return "DiPO contact recorded. No forward calls."
+                        if (attempted && !has(4096)) return "No successful reads during the drag."
+                        return "Successful reads. No contact observed."
+                    }
+                    if (!attempted) return "No press requested."
+                    if (!plane.abCeUp) return "No release request recorded."
+                    if (plane.abCeCancel) return "QML recorded a cancelled contact."
+                    return plane.abCeDown ? "QML recorded a press." : "QML recorded no press."
+                }
+                Row {
+                    y: 206; spacing: 8
+                    Repeater {
+                        model: traceView.visible ? 4 : 0
+                        Rectangle {
+                            objectName: "traceTab" + index
+                            width: 163; height: 66; radius: 12
+                            property bool selected: traceView.tab === index
+                            color: chooseTab.pressed ? T.primaryDown : selected ? "#322959" : "#26262b"
+                            border.width: selected ? 2 : 0; border.color: "#a998ff"
+                            Text {
+                                anchors.centerIn: parent; font.pixelSize: 22; font.bold: parent.selected
+                                color: T.text; text: ["Overview", "Windows CE", "Qt / QML", "DiPO"][index]
+                            }
+                            MouseArea { id: chooseTab; anchors.fill: parent; onClicked: traceView.tab = index }
+                        }
+                    }
+                }
+                Repeater {
+                    model: traceView.visible ? 2 : 0
+                    Item {
+                        id: traceColumn
+                        property bool rightSide: index === 1
+                        property var readings: traceView.rows(rightSide)
+                        x: index * 344; y: 296; width: 332
+                        Text {
+                            x: 10; font.pixelSize: 24; font.bold: true
+                            color: traceColumn.rightSide ? "#d0c6ff" : "#91efb3"
+                            text: traceColumn.rightSide ? ["Observed", "Left button", "QML map", "Contact and calls"][traceView.tab]
+                                                       : ["Requested", "Cursor", "Qt window", "DiPO reads"][traceView.tab]
+                        }
+                        Repeater {
+                            model: traceColumn.readings.length
+                            Rectangle {
+                                y: 46 + index * 50; width: parent.width; height: 50
+                                color: index % 2 ? "transparent" : "#222227"
+                                Text {
+                                    x: 10; anchors.verticalCenter: parent.verticalCenter; font.pixelSize: 21; color: T.text
+                                    text: traceColumn.readings[index][0]
+                                }
+                                Text {
+                                    objectName: (traceColumn.rightSide ? "traceRight" : "traceLeft") + index
+                                    anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
+                                    font.pixelSize: 21; font.bold: true; color: text === "—" ? T.text2 : T.text
+                                    text: traceColumn.readings[index][1]
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle { y: 658; width: parent.width; height: 1; color: "#39393e" }
+                Text {
+                    objectName: "traceVerdict"
+                    x: 10; y: 677; font.pixelSize: 24; font.bold: true; color: "#ffbe55"
+                    text: traceView.verdict()
+                }
+                Text {
+                    x: 10; y: 730; font.pixelSize: 21; color: T.text2; lineHeight: 1.2
+                    text: ["21 positions include the start and 20 moves.\nCheck NAVER Map visually to confirm movement.",
+                           "A dash means no reading. Changes compare consecutive\nvalid cursor samples. No coordinates are saved.",
+                           "Qt counts touch and mouse events before QML, including\nrepeats and moves without a press. A dash means no reading.",
+                           "Idle reads count as successful. Skips are not attempts.\nForward calls do not confirm delivery to the phone."][traceView.tab]
+                }
+            }
             // CP30 records requests separately from Qt and DiPO observations.
             Item {
                 id: naverView
                 objectName: "probeNaverDetails"
-                visible: tests.details && tests.naverResult
+                visible: tests.details && tests.naverResult && !tests.traceResult
                 anchors.fill: parent
                 Repeater {
                     model: naverView.visible ? 2 : 0
@@ -1697,6 +1869,11 @@ Item {
                     }
                 }
             }
+            // Count only position changes in an active, pressed map contact.
+            // This observation is independent of the Qt window event filter.
+            onPositionChanged: if (tracking && pressed && probeContact && box.probe && plane.probeMode === 5 &&
+                                   plane.testState === 2 && plane.probeState < 4 && !plane.directStatus)
+                                   plane.command(14, 1)
             onReleased: {
                 if (tracking && probeContact && manualRecording && plane.probeMode === 4 &&
                         plane.probeState < 4 && swipeOrigin.x >= 0)

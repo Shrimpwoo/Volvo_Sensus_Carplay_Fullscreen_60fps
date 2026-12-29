@@ -32,7 +32,23 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * events do not contribute to the hardware counters. CP30 stores 2048 at 259,
  * the live NAVER test at 264..279 (observations at 267..274; requested
  * distance 275, API 276, start/end 277/278, DOWN requested 279).
+ * CP31 preserves the B row and reuses the 16 reserved fields at 248:
+ * window press/move/release/cancel, QML moves, panel read attempts, OK,
+ * failures, busy, skips, flags, marker, valid cursor samples, changes,
+ * key samples, samples with the button down. No pointer positions on disk.
  * Other 10 s probes use CP24. */
+enum {
+  CP31_MARKER = 4096,
+  D_WINDOW = 1, D_PANEL = 2, D_CURSOR = 4, D_KEY = 8,
+  D_CURSOR_PRE = 16, D_CURSOR_POST = 32, D_DOWN_PRE = 64, D_DOWN_DURING = 128,
+  D_DOWN_POST = 256, D_CURSOR_DIFF = 512, D_KEY_PRE = 1024, D_KEY_POST = 2048,
+  D_PANEL_DURING = 4096, D_ALL = 8191
+};
+typedef struct {
+  int window[4], qml_moves;
+  int attempts, ok, failures, busy, skipped;
+  int flags, marker, cursor_samples, cursor_changes, key_samples, key_downs;
+} drag_diagnostics;
 /* IDs 1..3 use QFlags, 4..6 use uint. Each group takes 1, 2 or 3 points.
  * Prefer explicit screen coordinates, then fall back to local-only. */
 static inline int qt_ctor_choice(unsigned found)

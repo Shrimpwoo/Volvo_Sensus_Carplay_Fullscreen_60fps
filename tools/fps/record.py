@@ -11,7 +11,7 @@ import zlib
 from fps_schema import (AB_FORMATS, AB_STATUS, BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS,
                         COORD_FIELDS, CP17_FLAGS, CP30_RESERVED, DISPLAY_SOURCES,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
-                        LOCAL_RESERVED, LOCAL_STATUS, MANUAL_FIELDS, MAPPED_FIELDS, NAVER_STATUS, PANEL_STATUS,
+                        LOCAL_RESERVED, LOCAL_STATUS, MANUAL_FIELDS, MAPPED_FIELDS, NAVER_FORMATS, NAVER_STATUS, PANEL_STATUS,
                         PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
                         PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, QT_CTOR_PRIORITY, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
                         ROUTE_COUNTS, START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS, VISIT_COUNTS, VISIT_DIRS,
@@ -244,9 +244,34 @@ def validate_local(row):
         require((sent, down, move, release, cancel) == (21, 1, 20, 1, 0))
 
 
-def validate_naver(row):
-    """CP30 mouse_event requests have no acknowledgement. Observations are independent."""
-    require(all(row[k] == (2048 if k == "cp30_marker" else 0) for k in CP30_RESERVED))
+def validate_diagnostics(row):
+    """CP31 counters are cumulative and independent of mouse_event requests."""
+    flags = row["diag_flags"]
+    require(row["cp31_marker"] == 4096 and flags <= 8191)
+    require(flags & 1 or not (row["win_down_n"] or row["win_move_n"] or row["win_up_n"] or row["win_cancel_n"]))
+    require(row["read_attempts"] == row["read_ok"] + row["read_fail"] + row["read_busy"])
+    require(not row["read_attempts"] or flags & 2)
+    require(not flags & 4096 or row["read_ok"])
+    samples, changes = row["cursor_samples"], row["cursor_changes"]
+    require(samples <= 23 and changes <= max(0, samples - 1))
+    require(not samples or flags & 4)
+    require(not flags & (16 | 32) or samples)
+    require(not flags & 512 or (flags & 48 == 48 and changes))
+    samples, downs = row["key_samples"], row["key_downs"]
+    require(downs <= samples <= 23)
+    require(not samples or flags & 8)
+    require(not flags & (1024 | 2048) or samples)
+    require(not flags & 64 or flags & 1024)
+    require(not flags & 256 or flags & 2048)
+    require(bool(flags & (64 | 128 | 256)) == bool(downs))
+
+
+def validate_naver(row, fmt):
+    """CP30 and CP31 have a common request record with no acknowledgement."""
+    if fmt == "CP31":
+        validate_diagnostics(row)
+    else:
+        require(all(row[k] == (2048 if k == "cp30_marker" else 0) for k in CP30_RESERVED))
     status, sent, up = row["naver_status"], row["naver_sent"], row["naver_up"]
     available, down = row["naver_mouse_event"], row["naver_down_requested"]
     start, end = row["naver_start_ms"], row["naver_end_ms"]
@@ -272,8 +297,8 @@ def validate_ab(row, fmt):
     """Distinguish dispatch counts from local observations and forwarding calls."""
     require(not any(row[k] for k in START_FIELDS + MANUAL_FIELDS + ["probe_start_ms", "probe_end_ms"]))
     require(all(row[k] >= 0 for k in FORMATS[fmt][248:]))
-    if fmt == "CP30":
-        validate_naver(row)
+    if fmt in NAVER_FORMATS:
+        validate_naver(row, fmt)
         return
     for p in AB_FORMATS[fmt]:
         sent, up, accepted = row[p + "sent"], row[p + "up"], row[p + "accepted"]
@@ -312,7 +337,10 @@ def validate_ab(row, fmt):
 
 def validate_ab_transition(prev, row, fmt):
     # A failed release can supersede the reason the drag stopped.
-    if fmt == "CP30":
+    if fmt == "CP31":
+        require(row["diag_flags"] & prev["diag_flags"] == prev["diag_flags"])
+        require(not (row["diag_flags"] ^ prev["diag_flags"]) & (1 | 4 | 8))
+    if fmt in NAVER_FORMATS:
         require(row["naver_mouse_event"] == prev["naver_mouse_event"])
     if fmt in ("CP28", "CP29"):
         require(row["qt_api_mask"] == prev["qt_api_mask"])
@@ -567,7 +595,7 @@ def read_file(name, hz=4):
     if path.suffix.lower() in VIDEO_EXTENSIONS:
         return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP25 through CP30 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP25 through CP31 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

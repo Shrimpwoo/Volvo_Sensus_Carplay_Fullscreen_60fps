@@ -3,7 +3,7 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (AB_FORMATS, AB_METHODS, AB_STATUS, LOCAL_STATUS, NAVER_STATUS, PANEL_STATUS,
+from fps_schema import (AB_FORMATS, AB_METHODS, AB_STATUS, LOCAL_STATUS, NAVER_FORMATS, NAVER_STATUS, PANEL_STATUS,
                         BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, COORD_FIELDS, DIRECT_ONLY, FORMATS,
                         DISPLAY_SOURCES, VISIT_COUNTS, VISIT_DIRS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, MAPPED_FIELDS, RAW_FIELDS,
@@ -283,7 +283,7 @@ def _probe_dependencies(rows, fmt):
 
     def api_list(available):
         return ", ".join(label for i, label in enumerate(PROBE_APIS)
-                         if (fmt not in ("CP28", "CP29", "CP30") or i) and bool(apis & (1 << i)) == available) or _DASH
+                         if (fmt not in ("CP28", "CP29", *NAVER_FORMATS) or i) and bool(apis & (1 << i)) == available) or _DASH
 
     def check(run, bit):
         return ("통과" if checks & bit else "실패") if run else "미실행"
@@ -298,7 +298,7 @@ def _probe_dependencies(rows, fmt):
              f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>')
     if r["probe_mode"] == 3:
         gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
-    elif fmt == "CP30":
+    elif fmt in NAVER_FORMATS:
         gates = ("<p>mouse_event 사용 가능 여부와 요청 횟수는 위의 NAVER drag 결과에서 확인하세요. "
                  "아래 목록은 창과 입력 상태를 확인하는 데 쓰는 기능입니다.</p>")
     elif fmt == "CP29":
@@ -758,22 +758,73 @@ def _qt_constructors(r):
         '다른 필수 함수가 없어도 선택 번호는 기록됩니다. 선택만으로 생성자 호출이나 아이폰 수신을 확인할 수 없습니다.</p>')
 
 
+def _naver_diagnostics(r):
+    """CP31. Missing readings are distinct from a valid sample with a clear button bit."""
+    flags = r["diag_flags"]
+
+    def seen(bit):
+        return "확인" if flags & bit else "미확인"
+
+    def button(sampled, down):
+        if not flags & sampled:
+            return "표본 없음"
+        return "눌림" if flags & down else "눌리지 않음"
+
+    def events(label, fields):
+        cells = "".join(f'<td>{r[key]:,}</td>' for key in fields)
+        return f'<tr><th scope="row">{label}</th>{cells}</tr>'
+
+    cursor = ("다름" if flags & 512 else "같음") if flags & 48 == 48 else "비교 불가"
+    during = "눌림 확인" if flags & 128 else "눌림 미확인"
+    window = events("Qt 창", ("win_down_n", "win_move_n", "win_up_n", "win_cancel_n"))
+    qml = events("QML", ("naver_down_n", "qml_move_n", "naver_release_n", "naver_cancel_n"))
+    return (
+        '<div id="diagnostics"><h3>커서와 왼쪽 버튼</h3>'
+        f'<p>커서 조회 기능 {seen(4)} · 유효 표본 {r["cursor_samples"]}개 · 직전 표본과 다른 위치 {r["cursor_changes"]}회</p>'
+        f'<p>커서 위치 · 누르기 전 {seen(16)} · 해제 후 {seen(32)} · 전후 위치 {cursor}</p>'
+        f'<p>버튼 조회 기능 {seen(8)} · 표본 {r["key_samples"]}개 · 눌림 표본 {r["key_downs"]}개</p>'
+        f'<p>왼쪽 버튼 · 누르기 전 {button(1024, 64)} · 드래그 중 {during} · 해제 후 {button(2048, 256)}</p>'
+        '<p class="foot">커서 좌표는 저장하지 않습니다. 표본 수는 버튼을 누른 횟수와 다릅니다.</p>'
+        '<h3>Qt 창과 QML에서 관측한 입력</h3>'
+        '<div class="scroll"><table aria-label="Qt 창과 QML 입력 횟수"><thead><tr>'
+        '<th>관측 위치</th><th>누름</th><th>이동</th><th>해제</th><th>취소</th></tr></thead>'
+        f'<tbody>{window}{qml}</tbody></table></div>'
+        f'<p>Qt 창 필터 {seen(1)} · 기존 Qt 필터의 누름 중 이동 {r["naver_move_n"]:,}회</p>'
+        '<p class="foot">Qt 창은 누르지 않은 상태의 이동도 셉니다. 터치와 마우스 이벤트가 중복될 수 있습니다. '
+        'QML은 누른 동안의 이동을 따로 셉니다. 각 관측값을 더하지 마세요.</p>'
+        '<h3>DiPO 읽기와 전달</h3>'
+        f'<p>인터페이스 준비 {seen(2)} · 드래그 중 읽기 성공 {seen(4096)}</p>'
+        f'<p>읽기 시도 {r["read_attempts"]:,}회 · 성공 {r["read_ok"]:,}회 · 실패 {r["read_fail"]:,}회 · '
+        f'사용 중 {r["read_busy"]:,}회 · 시도 전 건너뜀 {r["read_skip"]:,}회</p>'
+        '<p class="foot">읽기 성공에는 접촉이 없는 응답도 포함됩니다. 준비 전이나 일시 정지 중 건너뛴 횟수는 '
+        '읽기 시도에서 제외합니다.</p></div>')
+
+
 def _naver_summary(r):
-    """CP30. Keep request progress, Qt observations and DiPO calls distinct."""
+    """CP30 and CP31. Keep request progress, input observations and DiPO calls distinct."""
     status = NAVER_STATUS[r["naver_status"]]
     down, sent, up = r["naver_down_requested"], r["naver_sent"], r["naver_up"]
     start, end = (_seconds(r[k]) if r[k] else _DASH for k in ("naver_start_ms", "naver_end_ms"))
     available = "있음" if r["naver_mouse_event"] else "없음"
-    if not sent:
-        observation = "누름 요청이 기록되지 않았습니다."
-    elif r["naver_move_n"] and r["naver_forwarded"]:
-        observation = "Qt 이동과 DiPO 전달 호출이 모두 관측됐습니다."
-    elif r["naver_move_n"]:
-        observation = "Qt 이동이 관측됐습니다. DiPO 전달 호출은 없습니다."
-    elif r["naver_forwarded"]:
-        observation = "DiPO 전달 호출이 관측됐습니다. Qt 이동은 확인되지 않았습니다."
+    if "diag_flags" in r:
+        inputs = _naver_diagnostics(r)
+        observation = ("누름 요청이 기록되지 않았습니다." if not sent else
+                       "DiPO 전달 호출이 관측됐습니다." if r["naver_forwarded"] else
+                       "DiPO 전달 호출은 없습니다.")
     else:
-        observation = "Qt 이동과 DiPO 전달 호출이 모두 확인되지 않았습니다."
+        inputs = ('<h3>입력 경로에서 관측한 값</h3>'
+                  f'<p>Qt 관측 · 누름 {r["naver_down_n"]:,}회 · 이동 {r["naver_move_n"]:,}회 · '
+                  f'해제 {r["naver_release_n"]:,}회 · 취소 {r["naver_cancel_n"]:,}회</p>')
+        if not sent:
+            observation = "누름 요청이 기록되지 않았습니다."
+        elif r["naver_move_n"] and r["naver_forwarded"]:
+            observation = "Qt 이동과 DiPO 전달 호출이 모두 관측됐습니다."
+        elif r["naver_move_n"]:
+            observation = "Qt 이동이 관측됐습니다. DiPO 전달 호출은 없습니다."
+        elif r["naver_forwarded"]:
+            observation = "DiPO 전달 호출이 관측됐습니다. Qt 이동은 확인되지 않았습니다."
+        else:
+            observation = "Qt 이동과 DiPO 전달 호출이 모두 확인되지 않았습니다."
     return (
         '<div id="naver" class="transfer">'
         f'<h3>드래그 요청 · {status}</h3>'
@@ -782,9 +833,7 @@ def _naver_summary(r):
         f'오른쪽 요청 거리 {r["naver_delta_px"]}/240px</p>'
         '<p class="foot">계획된 동작은 3초 대기 후 50ms 이상 간격으로 오른쪽으로 12px씩 20회 이동하는 것입니다. '
         '요청 거리는 이동 요청 횟수에 12px를 곱한 값입니다.</p>'
-        '<h3>입력 경로에서 관측한 값</h3>'
-        f'<p>Qt 관측 · 누름 {r["naver_down_n"]:,}회 · 이동 {r["naver_move_n"]:,}회 · '
-        f'해제 {r["naver_release_n"]:,}회 · 취소 {r["naver_cancel_n"]:,}회</p>'
+        f'{inputs}'
         f'<p>DiPO 관측 · 접촉 {r["naver_contacts"]:,}건 · 전달 호출 {r["naver_forwarded"]:,}회 · '
         f'반환값 0은 {r["naver_zero_n"]:,}회, 0 이외는 {r["naver_nonzero_n"]:,}회</p>'
         f'<p id="verdict" class="notice">{observation} 실제 지도 이동을 화면에서 확인하세요. '
@@ -927,7 +976,7 @@ def _probe_summary(rows, incomplete, fmt):
     ab_heading = "10초 A/B 시험 · " + {"CP29": "Qt + Local", "CP28": "Qt와 DiPO"}.get(fmt, "Qt와 SendInput")
     cp23 = "live_mask" in FORMATS[fmt]
     title = '<section id="probe"><h2>10초 터치 시험'
-    if fmt == "CP30":
+    if fmt in NAVER_FORMATS:
         ab_heading = "10초 NAVER drag · 네이버 지도"
         if not rows:
             return (f'<section id="probe"><h2>{ab_heading}</h2>'
@@ -975,7 +1024,7 @@ def _probe_summary(rows, incomplete, fmt):
         warnings.append("기록이 일부만 남았거나 최종 상태가 확인되지 않았습니다.")
     if state >= 5 or reason:
         explanation = PROBE_REASONS[reason]
-        if fmt == "CP30" and reason == 1:
+        if fmt in NAVER_FORMATS and reason == 1:
             explanation = "mouse_event 함수 없음"
         if ab and reason == 10:
             explanation = "입력 해제 실패"
@@ -985,7 +1034,8 @@ def _probe_summary(rows, incomplete, fmt):
     if auto and r["probe_sent"] and (not r["probe_up"] or r["probe_sent"] != r["probe_expected"]):
         warnings.append("자동 입력의 전체 동작과 해제 기록을 확인하세요.")
     if r["probe_active"] or r["probe_cancel_n"]:
-        warnings.append("Qt에서 접촉이 남아 있거나 취소가 관측됐습니다.")
+        source = "QML" if fmt == "CP31" else "Qt"
+        warnings.append(f"{source}에서 접촉이 남아 있거나 취소가 관측됐습니다.")
     if screen and not cp24:
         warnings.append("화면 진단에서는 자동 드래그를 실행하지 않습니다. 진단이 끝나도 자동 입력 가능 여부는 별도 확인이 필요합니다.")
     elif not cp24 and not r["probe_move_n"]:
@@ -1000,7 +1050,7 @@ def _probe_summary(rows, incomplete, fmt):
     if not screen and not cp24:
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
-    if fmt == "CP30":
+    if fmt in NAVER_FORMATS:
         diagnosis = _naver_summary(r)
         totals = '<h3>시험 전체 관측값</h3>'
     elif fmt == "CP29":
@@ -1012,12 +1062,17 @@ def _probe_summary(rows, incomplete, fmt):
     else:
         diagnosis = (_visit_summary(rows) if visit else "") + (_coordinate_verdict(rows) if cp24 else "")
         totals = f'<p><b>운영체제</b> · {sent}</p>'
+    if fmt == "CP31":
+        counts = (f'<p><b>QML</b> · 눌림 {r["probe_down_n"]:,}회 · 해제 {r["probe_release_n"]:,}회 · '
+                  f'취소 {r["probe_cancel_n"]:,}회 · 마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
+                  f'<p><b>Qt</b> · 누름 중 이동 {r["probe_move_n"]:,}회</p>')
+    else:
+        counts = (f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
+                  f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
+                  f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>')
     return (
         f'{title}<p><b>{PROBE_STATES[state]}</b> · 마지막 유효 시점 {_seconds(r["end_ms"])}{timing}</p>'
-        f'{diagnosis}<div class="transfer">{totals}'
-        f'<p><b>Qt</b> · 눌림 {r["probe_down_n"]:,}회 · 이동 {r["probe_move_n"]:,}회 · '
-        f'해제 {r["probe_release_n"]:,}회 · 취소 {r["probe_cancel_n"]:,}회 · '
-        f'마지막 접촉 {"유지" if r["probe_active"] else "없음"}</p>'
+        f'{diagnosis}<div class="transfer">{totals}{counts}'
         f'<p><b>DiPO</b> · 새 접촉 {r["probe_contacts"]:,}건 · 전달 호출 {r["probe_forwarded"]:,}회</p></div>'
         f'{warning}'
         f'{_coordinate_summary(rows) if cp24 else ""}'

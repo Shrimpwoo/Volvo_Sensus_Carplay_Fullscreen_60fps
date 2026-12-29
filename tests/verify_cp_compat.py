@@ -1,7 +1,7 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.29
-or 0.1.28 tools/fps folder or its analyzer.py. Optionally supply historical record.json
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.30
+tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
 import argparse
@@ -83,6 +83,25 @@ def compare_slot(folder, fmt, meta, rows):
                 f"Slot row {i + 1} differs from QR")
 
 
+def compare_diagnostics(html, last):
+    require(last["cp31_marker"] == 4096 and 'id="diagnostics"' in html, "CP31 diagnostics")
+    for label, keys in (("Qt 창", ("win_down_n", "win_move_n", "win_up_n", "win_cancel_n")),
+                        ("QML", ("naver_down_n", "qml_move_n", "naver_release_n", "naver_cancel_n"))):
+        cells = "".join(f"<td>{last[k]:,}</td>" for k in keys)
+        require(f'<th scope="row">{label}</th>{cells}' in html, "CP31 event counts " + label)
+    for text in (f'기존 Qt 필터의 누름 중 이동 {last["naver_move_n"]:,}회',
+                 f'유효 표본 {last["cursor_samples"]}개 · 직전 표본과 다른 위치 {last["cursor_changes"]}회',
+                 f'표본 {last["key_samples"]}개 · 눌림 표본 {last["key_downs"]}개',
+                 f'읽기 시도 {last["read_attempts"]:,}회 · 성공 {last["read_ok"]:,}회 · 실패 {last["read_fail"]:,}회 · '
+                 f'사용 중 {last["read_busy"]:,}회 · 시도 전 건너뜀 {last["read_skip"]:,}회',
+                 '읽기 성공에는 접촉이 없는 응답도 포함됩니다.', '터치와 마우스 이벤트가 중복될 수 있습니다.'):
+        require(text in html, "CP31 missing diagnostic " + text)
+    for bit, label in ((1, "Qt 창 필터"), (2, "인터페이스 준비"), (4, "커서 조회 기능"), (8, "버튼 조회 기능"),
+                       (4096, "드래그 중 읽기 성공")):
+        require(f'{label} {"확인" if last["diag_flags"] & bit else "미확인"}' in html, "CP31 flag " + label)
+    require('Qt 관측 · 누름' not in html, "CP31 must distinguish QML from the Qt window")
+
+
 def compare_timings(html, valid, fmt):
     def total(key):
         return sum(r[key] for r in valid)
@@ -121,24 +140,28 @@ def compare_timings(html, valid, fmt):
         elif last["probe_mode"] == 3:
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
-        elif fmt == "CP30":
+        elif fmt in ("CP30", "CP31"):
             require(last["probe_mode"] == 5 and 'id="naver"' in html and "10초 NAVER drag" in html,
-                    "Missing CP30 NAVER drag")
+                    "Missing NAVER drag")
             require(all(old not in html for old in ("SendInput", "QMouseEvent", "Qt + Local", "10초 A/B 시험")),
-                    "Legacy dispatch diagnostics in CP30")
-            require(last["cp30_marker"] == 2048 and all(not last[k] for k in FORMATS[fmt][248:264]
-                                                         if k != "cp30_marker"), "Incorrect CP30 marker")
+                    "Legacy dispatch diagnostics in NAVER drag")
+            if fmt == "CP31":
+                compare_diagnostics(html, last)
+            else:
+                require(last["cp30_marker"] == 2048 and all(not last[k] for k in FORMATS[fmt][248:264]
+                                                             if k != "cp30_marker"), "Incorrect CP30 marker")
+                require(f'Qt 관측 · 누름 {last["naver_down_n"]:,}회 · 이동 {last["naver_move_n"]:,}회 · '
+                        f'해제 {last["naver_release_n"]:,}회 · 취소 {last["naver_cancel_n"]:,}회' in html,
+                        "Missing CP30 Qt observations")
             down, sent = last["naver_down_requested"], last["naver_sent"]
             require(down == int(sent > 0) and last["naver_delta_px"] == (sent-down) * 12, "Requested travel")
             for text in (f'누름 요청 {down}/1회', f'이동 요청 {sent-down}/20회', f'해제 요청 {last["naver_up"]}/1회',
                          f'오른쪽 요청 거리 {last["naver_delta_px"]}/240px',
                          'mouse_event · ' + ("있음" if last["naver_mouse_event"] else "없음"),
-                         f'Qt 관측 · 누름 {last["naver_down_n"]:,}회 · 이동 {last["naver_move_n"]:,}회 · '
-                         f'해제 {last["naver_release_n"]:,}회 · 취소 {last["naver_cancel_n"]:,}회',
                          f'DiPO 관측 · 접촉 {last["naver_contacts"]:,}건 · 전달 호출 {last["naver_forwarded"]:,}회 · '
                          f'반환값 0은 {last["naver_zero_n"]:,}회, 0 이외는 {last["naver_nonzero_n"]:,}회'):
-                require(text in html, "Missing CP30 request or observation " + text)
-            require(("드래그 요청 · 요청 완료" in html) == (last["naver_status"] == 3), "CP30 completion verdict")
+                require(text in html, "Missing NAVER request or observation " + text)
+            require(("드래그 요청 · 요청 완료" in html) == (last["naver_status"] == 3), "NAVER completion verdict")
             require("네이버 지도가 움직인 거리도 QR로 알 수 없습니다." in html, "Missing NAVER caveat")
         elif fmt == "CP29":
             require(last["probe_mode"] == 5 and 'id="ab"' in html and "Qt + Local" in html, "Missing local summary")
@@ -268,9 +291,11 @@ def compare_timings(html, valid, fmt):
 
 
 @lru_cache(maxsize=1)
-def baseline_has_cp29(program):
-    help_text = subprocess.run([sys.executable, "-B", str(program), "--help"], check=True, capture_output=True).stdout
-    return b"CP29" in help_text
+def baseline_formats(program):
+    # Earlier pinned baselines (.28 and .29) cannot decode all later formats.
+    help_text = subprocess.run([sys.executable, "-X", "utf8", "-B", str(program), "--help"],
+                               check=True, capture_output=True).stdout
+    return {fmt for fmt in FORMATS if fmt.encode() in b"".join(help_text.split())}
 
 
 def compare(baseline, *, scenario=None, historical=None):
@@ -309,10 +334,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # CP30 is new. For any format predating the baseline, compare byte
+        # CP31 is new. For any format predating the baseline, compare byte
         # for byte in addition to the ARM slot and independent encoder above.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP30" and (pages.fmt != "CP29" or baseline_has_cp29(baseline)):
+        if pages.fmt != "CP31" and (pages.fmt not in ("CP29", "CP30") or pages.fmt in baseline_formats(baseline)):
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -369,7 +394,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 31)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 32)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

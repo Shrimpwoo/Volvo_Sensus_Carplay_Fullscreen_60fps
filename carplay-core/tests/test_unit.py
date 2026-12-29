@@ -103,7 +103,8 @@ with open(os.path.join(PKG, "qml", "main.qml"), encoding="utf-8") as page:
     FPS_PROPS = {name for name in INT_PROPS if name.endswith("Fps")}
     QML_DEFAULTS = {name: int(default) for name, default in
                        re.findall(r"^\s*property\s+int\s+(\w+):\s*(-?\d+)\b", qml, re.M)
-                       if name in TIMING_KEYS or name.startswith(("abQt", "abCe", "abPanel", "abWithheld", "abLocal", "abTouch"))}
+                       if name in TIMING_KEYS or name in AB_DIAGNOSTICS
+                       or name.startswith(("abQt", "abCe", "abPanel", "abWithheld", "abLocal", "abTouch"))}
 HAS_FPS = "videoFps" in FPS_PROPS
 HOME = "\\HDD3\\Qt\\%s\\" % APP_ID
 STUBS, HEAP, HEAP_SIZE, STACKS, STACK, BACK, SHARED = 0x70000000, 0x20000000, 0x08000000, 0x60000000, 0x100000, 0x700FFF00, 0x58000000
@@ -657,6 +658,8 @@ def on_call(_uc, at, _size, _):
         assert symbol != "SendInput", "retired API must not even be queried"
         assert not symbol.startswith(("??0QMouseEvent@", "??1QMouseEvent@", "?sendEvent@QCoreApplication@",
                                       "?notifyInternal@QCoreApplication@", "?x@QQuickItem@")), symbol
+        if symbol == "GetCursorPos":
+            assert files[arg(0)].lower() == "coredll.dll"
         if symbol == "mouse_event":
             assert files[arg(0)].lower() == "coredll.dll"
             assert STORY in AB_CASES and current is gui and Car.phone(), "CE drag requires a live armed probe"
@@ -684,6 +687,7 @@ def on_call(_uc, at, _size, _):
         if STORY == "egl_shared_missing" and symbol == "eglCreateImageKHR": r = 0
     elif n == "GetCurrentThreadId":
         r = 0 if STORY == "probe_zero_id" else 0x456 if current is gui else 0x567
+    elif n == "GetCursorPos": r = ABInput.get_cursor()
     elif n == "mouse_event": r = ABInput.mouse_event()
     elif n in ProbeInput.functions or n in ProbeInput.qt or n in ProbeInput.display or n in ProbeInput.path:
         r = ProbeInput.call(n)
@@ -697,7 +701,8 @@ def on_call(_uc, at, _size, _):
         w32(arg(4), Textures.cpu_ticks, 0)
         r = int(STORY != "failedclock")
     elif n == "??_FIPI_ExternalInterface@@QAAXXZ": uc.mem_write(arg(0), b"\1" * 0x600); Car.interface = arg(0)
-    elif n == "?GetInstance@IPI_ExternalInterface@@KAPAV1@XZ": r = Car.interface
+    elif n == "?GetInstance@IPI_ExternalInterface@@KAPAV1@XZ":
+        r = 0 if STORY == "probe_ab_skip" else Car.interface
     elif n == "CreateToolhelp32Snapshot": r = handle([list(enumerate(running)), 0])
     elif n in ("Process32First", "Process32Next"):
         have, i = s = files[arg(0)]
@@ -708,7 +713,10 @@ def on_call(_uc, at, _size, _):
     elif n == "ReadProcessMemory":
         a, size = arg(1), arg(3)
         assert files[arg(0)] == "DiPO.exe"
-        if Car.status_unavailable and a == 0xC2ADC:
+        if (ABInput.button and a == Car.THREAD + 0x100 and size == 16 and
+                STORY in ("probe_ab_empty", "probe_ab_read_fail", "probe_ab_bad_count", "probe_ab_busy")):
+            r = ABInput.header(arg(2), arg(4))
+        elif Car.status_unavailable and a == 0xC2ADC:
             Car.status_failures += 1
             w32(arg(4), 0)
         elif Car.lives and Car.LOW <= a and a + size <= Car.HIGH: uc.mem_write(arg(2), bytes(Car.mem[a:a + size])); w32(arg(4), size); r = 1
@@ -2040,7 +2048,7 @@ def record_rows(seconds, expected=b"CP20"):
     check("record header, CRC and column layout match the displayed summary",
           (magic, seq, duration, hidden) == (expected, 1, abs(seconds), int(seconds < 0))
           and 1 <= n <= 121 and (intervals > 0 or (BUILD_DIRECT and STORY in BLOCKED_ROUTES)
-                                 or (STORY == "probe_ab_missing" and n == 1 and not intervals))
+                                 or (STORY in ("probe_ab_missing", "probe_ab_no_key") and n == 1 and not intervals))
           and (n, p95, p99) == now_is("resultSamples", "resultP95", "resultP99"))
     rows = list(layout.iter_unpack(data[32:32 + n * layout.size]))
     valid = [row for row in rows if row[0] <= 2500]
@@ -2058,7 +2066,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27", b"CP28", b"CP29", b"CP30"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27", b"CP28", b"CP29", b"CP30", b"CP31"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2280,7 +2288,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
                 b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280, b"CP27": 280,
-                b"CP28": 280, b"CP29": 280, b"CP30": 280}
+                b"CP28": 280, b"CP29": 280, b"CP30": 280, b"CP31": 280}
 
 
 def recordrecover16():

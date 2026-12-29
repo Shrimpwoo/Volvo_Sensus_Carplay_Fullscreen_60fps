@@ -1,4 +1,4 @@
-/* CP30. One user-armed attempt on the projected map. No Qt mouse
+/* CP31. One user-armed attempt on the projected map. No Qt mouse
  * construction or per-process input injection. The CE API returns void.
  * Record requests separately from observations, including an empty result. */
 enum { CE_TOUCH = 0x00100000u, CE_ABS_DOWN = 0x8003u, CE_ABS_UP = 0x8005u };
@@ -44,22 +44,56 @@ static int drag_guard(u32 now, POINT p)
   return 0;
 }
 
+/* Observe the previous request on the next GUI beat that advances the
+ * gesture. Retain only counts and comparisons in the diagnostic record.
+ * Missing cursor support does not change the CP30 drag decision. */
+enum { SAMPLE_PRE, SAMPLE_HELD, SAMPLE_POST };
+static int drag_sample(int phase)
+{
+  drag_diagnostics *d = &probe.diag;
+  POINT p;
+  if (input_api.cursor && input_api.cursor(&p)) {
+    if (d->cursor_samples && (p.x != probe.cursor_last.x || p.y != probe.cursor_last.y))
+      ++d->cursor_changes;
+    ++d->cursor_samples;
+    probe.cursor_last = p;
+    if (phase == SAMPLE_PRE) {
+      probe.cursor_before = p;
+      d->flags |= D_CURSOR_PRE;
+    } else if (phase == SAMPLE_POST) {
+      d->flags |= D_CURSOR_POST;
+      if ((d->flags & D_CURSOR_PRE) && (p.x != probe.cursor_before.x || p.y != probe.cursor_before.y))
+        d->flags |= D_CURSOR_DIFF;
+    }
+  }
+  int down = !!(input_api.key(1) & 0x8000);
+  ++d->key_samples;
+  if (phase == SAMPLE_PRE) d->flags |= D_KEY_PRE;
+  if (phase == SAMPLE_POST) d->flags |= D_KEY_POST;
+  if (down) {
+    ++d->key_downs;
+    d->flags |= phase == SAMPLE_PRE ? D_DOWN_PRE : phase == SAMPLE_POST ? D_DOWN_POST : D_DOWN_DURING;
+  }
+  return down;
+}
+
 /* Reuse the CP29 B displacement and timing. The origin is now the left
  * end of our existing centre test path, inside the 748x856 projection.
  * CE requires TOUCH to be sent alone. Use separate absolute button
  * transitions, not undocumented flag combinations. No retries or taps. */
 static void drag_step(u32 now)
 {
-  ab_result *b = probe.ab + 1;
+  ab_result *b = &probe.drag;
   const int up = b->sent == P_STEPS + 1;
   const int step = up ? P_STEPS : b->sent;
   POINT p = probe_point(P_STEPS);
   int delta = step * DRAG_TRAVEL / P_STEPS;
   p.x += delta;
   if (b->status == AB_DRAG && now - probe.previous < DRAG_STEP_MS) return;
+  int down = drag_sample(step ? SAMPLE_HELD : SAMPLE_PRE);
   int reason = drag_guard(now, p);
   if (reason) { probe_stop(GetTickCount(), reason); return; }
-  if (!step && (probe.held || (input_api.key(1) & 0x8000))) {
+  if (!step && (probe.held || down)) {
     probe_stop(now, P_HELD);
     return;
   }
@@ -102,7 +136,7 @@ void carplay_ab_tick(u32 now, int stop_reason)
   lock_in(&probe_lock);
   if (probe.mode != PROBE_AB || probe.state >= P_DONE) { lock_out(&probe_lock); return; }
   u32 elapsed = now - probe.origin;
-  ab_result *b = probe.ab + 1;
+  ab_result *b = &probe.drag;
   if (stop_reason) probe_stop(now, stop_reason);
   else if (!probe_owned(now)) probe_stop(now, P_OWNER);
   else if (probe.needs_up && now - probe.previous > P_LIMIT_MS) probe_stop(now, P_LATE);
@@ -115,6 +149,10 @@ void carplay_ab_tick(u32 now, int stop_reason)
   } else if (elapsed >= DRAG_DELAY_MS && b->status < AB_SENT) {
     if (!b->sent && elapsed > DRAG_DELAY_MS + P_LIMIT_MS) probe_stop(now, P_LATE);
     else drag_step(now);
+  } else if (b->status == AB_SENT && !probe.after_sampled &&
+             elapsed >= (u32)b->end + 150 && input_api.foreground() == probe.own_window) {
+    probe.after_sampled = 1;
+    drag_sample(SAMPLE_POST);
   }
   lock_out(&probe_lock);
 }

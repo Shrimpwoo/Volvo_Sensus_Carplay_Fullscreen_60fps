@@ -61,12 +61,15 @@ Item {
     property int testRemaining: 0
     property int testElapsed: 0                  // whole seconds since the accepted Start tap
     property int testHidden: 0
-    property int probeMode: 0                    // 1 manual, 2 saved only, 3 screen check, 4 guided manual, 5 Qt + DiPO
+    property int probeMode: 0                    // 1 manual, 2 saved only, 3 screen check, 4 guided manual, 5 Qt + Local
     property int probeState: 0
     property int probeReason: 0
-    // CP28 identifies the Qt API set and observes one physical DiPO swipe.
-    // A zero mask identifies a saved CP26/27 comparison with CE input.
+    // Saved comparisons use the same two rows. The mask distinguishes
+    // CP26/27 (CE), CP28 (panel) and CP29 (app-local slider).
+    property int abLocalPixels: 0
+    property int abLocalCancel: 0
     property int abQtMask: 0
+    property int abQtCtors: 0                    // CP29: bit 9 present, bits 6–8 choice, bits 0–5 found
     property int abQtContacts: 0
     property int abPanelContacts: 0
     property int abPanelFlags: 0
@@ -190,7 +193,7 @@ Item {
         if (!(x >= 10 && x < 758 && y >= 56 && y < 912) || (x < 154 && y < 120) !== start) return -1
         return x + 1024 * y
     }
-    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "Qt + DiPO"][mode] || "Manual" }
+    function probeName(mode) { return ["", "Manual", "Auto", "Screen check", "One visit", "Qt + Local"][mode] || "Manual" }
     function abStatus(status) {
         return ["Not run", "Hover only", "Partial", "Sent", "No API", "No target", "No match",
                 "Rejected", "Stopped", "No release", "No press"][status] || "Unknown"
@@ -336,7 +339,10 @@ Item {
             property int probeChoice: 4
             property bool parked: false
             property bool abResult: !planning && plane.resultProbeMode === 5
-            property bool panelResult: abResult && (plane.abQtMask & 512) !== 0
+            property bool localResult: abResult && (plane.abQtMask & 1024) !== 0
+            property bool panelResult: abResult && !localResult && (plane.abQtMask & 512) !== 0
+            property bool apiResult: localResult || panelResult
+            property string localStatus: plane.abCeStatus === 3 ? "Done" : plane.abStatus(plane.abCeStatus)
             function preflight() {
                 if (!visible || !canArm || !plane.canRestore) return
                 parked = false
@@ -359,7 +365,7 @@ Item {
             function interval(ms) { return ms < 0 ? "--" : ms + " ms" }
             Text {
                 anchors.verticalCenter: back.verticalCenter
-                text: tests.page ? "Test results" : panelView.visible ? "Qt + DiPO" : abView.visible ? "A/B details"
+                text: tests.page ? "Test results" : panelView.visible ? (tests.localResult ? "Qt + Local" : "Qt + DiPO") : abView.visible ? "A/B details"
                       : pathView.visible ? "Path" : displayView.visible ? "Display" : tests.details ? "Test checks"
                       : tests.planning ? "Touch test" : "FPS test"
                 color: T.text; font.pixelSize: pathSwitch.visible ? 34 : 44; font.bold: true
@@ -432,6 +438,8 @@ Item {
                 property string resultMessage: {
                     if (tests.abResult && plane.resultProbeReason === 10)
                         return "Release failed. Open Details to check each step."
+                    if (tests.localResult && !plane.resultProbeReason)
+                        return "B · App only    " + plane.abLocalPixels + " px    ·    " + plane.abCeMove + " moves"
                     if (tests.panelResult && !plane.resultProbeReason)
                         return "B · Contacts  " + plane.abPanelContacts + "     Forward calls  " + plane.abCeForwarded
                     if (tests.abResult && !plane.resultProbeReason)
@@ -466,6 +474,8 @@ Item {
                     return plane.probeDetail(plane.preflightReason, checks)
                 }
                 function outcome() {
+                    if (tests.localResult)
+                        return "A · Qt   " + plane.abStatus(plane.abQtStatus) + "     B · Local   " + tests.localStatus
                     if (tests.panelResult) {
                         var b = plane.abCeStatus === 0 ? "Not run" : plane.abCeStatus >= 4 ? "Stopped"
                               : plane.abCeForwarded ? "Forward called" : plane.abPanelContacts ? "Contact only" : "No contact"
@@ -494,17 +504,18 @@ Item {
                                           : tests.panelResult && !plane.abCeForwarded ? "#ffbe55"
                                           : tests.abResult && (plane.abQtStatus !== 3 || plane.abCeStatus !== 3) ? "#ffbe55"
                                           : plane.resultProbeState >= 5 ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "Qt API check and one manual swipe"
+                    text: probeSummary.abSetup ? "Qt API check and local drag"
                           : probeSummary.visitSetup ? "Five swipes  ·  One QR set"
                           : tests.planning ? "Read-only checks"
-                          : (tests.abResult && !tests.panelResult ? "A/B test" : plane.probeName(plane.resultProbeMode)) +
+                          : (tests.panelResult ? "Qt + DiPO" : tests.abResult && !tests.localResult ?
+                             "A/B test" : plane.probeName(plane.resultProbeMode)) +
                             "  ·  " + plane.probeStatus(plane.resultProbeState) +
                             (plane.resultProbeReason ? "  (" + plane.resultProbeReason + ")" : "")
                 }
                 Text {
                     objectName: "probeOutcome"
                     x: 20; y: 53; font.pixelSize: tests.abResult ? 21 : 22; color: probeSummary.abSetup ? "#ffbe55" : T.text
-                    text: probeSummary.abSetup ? "A may move the map. Wait for B to swipe."
+                    text: probeSummary.abSetup ? "Hands off. B moves a slider in this app."
                           : probeSummary.visitSetup ? "Follow the cues  ·  No automatic input"
                           : tests.planning ? probeSummary.issue() : probeSummary.outcome()
                 }
@@ -531,21 +542,30 @@ Item {
                     }
                 }
             }
-            // Panel input and Qt lookup results stay side by side on one screen.
+            // CP28 and the first CP29 records only checked one constructor.
             Item {
                 id: panelView
                 objectName: "probePanelDetails"
-                visible: tests.details && tests.panelResult
+                visible: tests.details && tests.apiResult
                 anchors.fill: parent
+                property bool ctorResult: tests.localResult && (plane.abQtCtors & 512) !== 0
                 function apiLabel(i) {
+                    if (ctorResult && i === 5) return "Any mouse ctor"
                     return ["Qt5Core.dll", "Qt5Gui.dll", "Qt5Quick.dll", "QQuickItem.x (dbl)", "QQuickItem.x (float)",
                             "QMouseEvent ctor", "QMouseEvent dtor", "sendEvent", "notifyInternal"][i]
                 }
                 function panelLabel(i) {
+                    if (tests.localResult)
+                        return ["Status", "Press + moves", "Presses", "Moves", "Releases", "Cancels",
+                                "Moved", "Release accepted", "Destination"][i]
                     return ["IPILib.dll", "GetInstance", "Initialize", "NotifyTouchEvent", "Interface ready",
                             "Buffer read", "Swipe detected", "Rightward", "Qt presses withheld"][i]
                 }
                 function value(panel, i) {
+                    if (panel && tests.localResult)
+                        return [tests.localStatus, plane.abCeSent + " / 21", String(plane.abCeDown), String(plane.abCeMove),
+                                String(plane.abCeRelease), String(plane.abLocalCancel), plane.abLocalPixels + " px",
+                                plane.abCeUp ? "Yes" : plane.abCeSent ? "No" : "—", "App only"][i]
                     var flags = panel ? plane.abPanelFlags : plane.abQtMask
                     if (panel && i === 8) return String(plane.abWithheld)
                     if (panel && i >= 4) return flags & (1 << i) ? "Yes" : "No"
@@ -564,7 +584,7 @@ Item {
                         Text {
                             x: 10; font.pixelSize: 22; font.bold: true
                             color: panelColumn.panel ? "#d0c6ff" : "#91efb3"
-                            text: panelColumn.panel ? "B · DiPO panel" : "A · Qt APIs"
+                            text: !panelColumn.panel ? "A · Qt APIs" : tests.localResult ? "B · Local drag" : "B · DiPO panel"
                         }
                         Repeater {
                             model: 9
@@ -576,11 +596,14 @@ Item {
                                     text: panelColumn.panel ? panelView.panelLabel(index) : panelView.apiLabel(index)
                                 }
                                 Text {
-                                    objectName: (panelColumn.panel ? "probePanelApi" : "probeQtApi") + index
+                                    objectName: (!panelColumn.panel ? "probeQtApi" : tests.localResult ? "probeLocalValue" : "probePanelApi") + index
                                     anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
                                     font.pixelSize: 20; font.bold: true
                                     text: panelView.value(panelColumn.panel, index)
-                                    color: text === "Found" || text === "Yes" ? "#91efb3" : text === "—" ? T.text2
+                                    color: panelColumn.panel && tests.localResult ?
+                                           (index === 8 ? "#d0c6ff" : index === 0 || index === 7 ?
+                                            (plane.abCeStatus === 3 ? "#91efb3" : "#ffbe55") : T.text)
+                                         : text === "Found" || text === "Yes" ? "#91efb3" : text === "—" ? T.text2
                                          : !panelColumn.panel && (((index === 3 || index === 4) && (plane.abQtMask & 24)) ||
                                            (index >= 7 && (plane.abQtMask & 384))) ? T.text2
                                          : panelColumn.panel && index === 8 ? T.text : "#ffbe55"
@@ -590,14 +613,56 @@ Item {
                     }
                 }
                 Rectangle { y: 583; width: parent.width; height: 1; color: "#39393e" }
+                Item {
+                    id: ctors
+                    objectName: "probeQtCtors"
+                    visible: panelView.ctorResult
+                    x: 10; y: 588; width: parent.width - 20; height: 96
+                    property int choice: (plane.abQtCtors >> 6) & 7
+                    function points(i) { return ["1 point", "2 points", "3 points"][i % 3] }
+                    Text {
+                        text: "A · QMouseEvent constructors"
+                        font.pixelSize: 21; font.bold: true; color: "#91efb3"
+                    }
+                    Text {
+                        objectName: "probeQtCtorChoice"
+                        anchors.right: parent.right; font.pixelSize: 21; color: T.text
+                        // Selection is independent of the other APIs and actual event delivery.
+                        text: "Selected    " + (!ctors.choice ? "None" : ctors.choice > 6 ? "Unknown" :
+                              (ctors.choice <= 3 ? "QFlags" : "uint") + " · " + ctors.points(ctors.choice - 1))
+                    }
+                    Repeater {
+                        model: 2
+                        Text {
+                            objectName: "probeQtCtorType" + index
+                            y: 32 + index * 32; font.pixelSize: 20; color: T.text
+                            text: index ? "uint" : "QFlags"
+                        }
+                    }
+                    Repeater {
+                        model: 6
+                        Item {
+                            x: 92 + (index % 3) * 192; y: 32 + Math.floor(index / 3) * 32
+                            Text { text: ctors.points(index); font.pixelSize: 20; color: T.text2 }
+                            Text {
+                                objectName: "probeQtCtor" + index
+                                x: 88; font.pixelSize: 20; font.bold: true
+                                text: !(plane.abQtMask & 2) ? "—" : plane.abQtCtors & (1 << index) ? "Found" : "Missing"
+                                color: text === "Found" ? "#91efb3" : text === "—" || ctors.choice ? T.text2 : "#ffbe55"
+                            }
+                        }
+                    }
+                }
                 Repeater {
-                    model: 4
+                    model: panelView.ctorResult ? 2 : 4
                     Text {
                         objectName: "probePanelLine" + index
-                        x: 10; y: 593 + index * 36; font.pixelSize: 21; color: T.text
+                        x: 10; y: panelView.ctorResult ? 686 + index * 32 : 593 + index * 36
+                        font.pixelSize: 21; color: T.text
                         text: ["A · Qt presses / moves / releases     " + plane.abQtDown + " / " + plane.abQtMove + " / " + plane.abQtRelease,
                                "A · DiPO contacts  " + plane.abQtContacts + "     Forward calls  " + plane.abQtForwarded,
-                               "B · Qt presses / moves / releases     " + plane.abCeDown + " / " + plane.abCeMove + " / " + plane.abCeRelease,
+                               (tests.localResult ? "B · Local" : "B · Qt") + " presses / moves / releases     " + plane.abCeDown + " / " + plane.abCeMove + " / " + plane.abCeRelease,
+                               tests.localResult ? "B moves the slider only. No input goes to the phone." :
                                "B · Forward calls  " + plane.abCeForwarded + "     Zero  " + plane.abPanelZero + "     Nonzero  " + plane.abPanelNonzero][index]
                     }
                 }
@@ -607,7 +672,8 @@ Item {
                 }
                 Text {
                     x: 10; y: 781; color: "#ffbe55"; font.pixelSize: 20
-                    text: "Check the map visually. B uses the physical screen."
+                    text: tests.localResult ? "Only A tests the map. Check map movement visually."
+                                            : "Check the map visually. B uses the physical screen."
                 }
             }
             // The saved CP26/27 steps have independent event counts. A skipped
@@ -615,7 +681,7 @@ Item {
             Item {
                 id: abView
                 objectName: "probeABDetails"
-                visible: tests.details && tests.abResult && !tests.panelResult
+                visible: tests.details && tests.abResult && !tests.apiResult
                 anchors.fill: parent
                 function value(ce, row) {
                     var status = ce ? plane.abCeStatus : plane.abQtStatus
@@ -1072,7 +1138,7 @@ Item {
                             Text {
                                 anchors.centerIn: parent; color: index ? T.text : "#91efb3"; font.pixelSize: index ? 20 : 22
                                 horizontalAlignment: Text.AlignHCenter; font.bold: parent.selected || !index
-                                text: ["Qt + DiPO", "One visit", "Manual\nreference", "Screen\ncheck"][index]
+                                text: ["Qt + Local", "One visit", "Manual\nreference", "Screen\ncheck"][index]
                             }
                             MouseArea {
                                 id: selectMode; anchors.fill: parent
@@ -1096,7 +1162,7 @@ Item {
                                 objectName: index ? "probePlanB" : "probePlanA"
                                 anchors.centerIn: parent; horizontalAlignment: Text.AlignHCenter
                                 color: index ? "#d0c6ff" : "#91efb3"; font.pixelSize: 21; font.bold: true
-                                text: index ? "B   5–10 s · DiPO\nSwipe right once" : "A   2 s · Qt mouse\nAuto left if available"
+                                text: index ? "B   5 s · Local drag\nAuto right · 240 px" : "A   2 s · Qt mouse\nAuto left if available"
                             }
                         }
                     }
@@ -1137,7 +1203,7 @@ Item {
                     objectName: "probeGuide"
                     y: 427; width: parent.width; color: T.text; font.pixelSize: 25
                     wrapMode: Text.WordWrap; lineHeight: 1.15
-                    text: tests.probeChoice === 5 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nA · Hands off. Watch for a left drag.\nB · Swipe right across the center once and lift.\nSTOP ends early. Unplug to see Details and QR."
+                    text: tests.probeChoice === 5 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nA · Hands off. Watch for a left drag.\nB · Watch the slider at the top right.\nSTOP ends early. Unplug to see Details and QR."
                          : tests.probeChoice === 4 ? "Arm, connect and open a clear map.\nHold at top left for 1.2 s, then release.\nFollow each 4 s cue. Lift after each swipe.\nWatch the map. Press STOP to end early.\nUnplug and capture all QR pages in FPS test."
                          : tests.probeChoice === 3 ? "Arm, connect and open a map.\nHold at top left for 1.2 s, then release.\nKeep hands off for 10 s. Press STOP to end early.\nUnplug and open FPS test → Details to compare\nwindow hits and display sizes."
                          : "Arm, connect and open a map you can pan.\nKeep the center clear of buttons and popups.\nHold for 1.2 s at top left, then release.\nWait for the cue, then drag once and release.\nPress STOP to interrupt the test."
@@ -1162,7 +1228,7 @@ Item {
                     y: 736; width: parent.width; height: 84
                     enabled: tests.canArm && tests.parked && [1, 3, 4, 5].indexOf(tests.probeChoice) >= 0
                     opacity: enabled ? 1 : 0.45
-                    label: tests.probeChoice === 5 ? "Arm Qt + DiPO" : tests.probeChoice === 4 ? "Arm one visit"
+                    label: tests.probeChoice === 5 ? "Arm Qt + Local" : tests.probeChoice === 4 ? "Arm one visit"
                          : tests.probeChoice === 3 ? "Arm screen check" : "Arm manual test"
                     onTapped: if (visible && enabled) {
                         var choice = tests.probeChoice
@@ -1571,13 +1637,13 @@ Item {
             property bool guided: plane.probeMode === 4 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
             property bool comparing: plane.probeMode === 5 && plane.testState === 2 && plane.probeState < 4 && !plane.directStatus
             property bool stepB: plane.abCeStatus > 0
-            property bool swipeNow: stepB && plane.abCeStatus === 2 && !plane.abCeRelease && !plane.abCeForwarded
+            property bool showSlider: comparing && (plane.abCeStatus === 2 || plane.abCeStatus === 3)
             property int abState: stepB ? plane.abCeStatus : plane.abQtStatus
             function abCue() {
                 if (stepB) {
                     if (abState >= 4) return "B · " + plane.abStatus(abState)
-                    if (plane.abCeDown && !plane.abCeRelease) return "B · Swipe right and lift"
-                    return swipeNow ? "B · Swipe right once" : "B · Watch map"
+                    return (abState === 3 ? "B · Local done" : "B · Local drag") +
+                           " · " + plane.abLocalPixels + " px · " + Math.max(0, 10 - plane.testElapsed) + " s"
                 }
                 if (plane.testElapsed >= 4) return "B · Get ready"
                 if (!abState) return "A · Qt in " + Math.max(0, 2 - plane.testElapsed) + " s"
@@ -1631,11 +1697,29 @@ Item {
             }
             Text {
                 objectName: "probeABTimer"
-                visible: probeHud.comparing
+                visible: probeHud.comparing && !probeHud.showSlider
                 anchors.horizontalCenter: parent.horizontalCenter; y: 26
                 color: T.text; font.pixelSize: 16; font.bold: true
-                text: (probeHud.stepB && (probeHud.swipeNow || (plane.abCeDown && !plane.abCeRelease)) ?
-                       "Center, then lift" : "Hands off") + " · " + Math.max(0, 10 - plane.testElapsed) + " s left"
+                text: "Hands off · " + Math.max(0, 10 - plane.testElapsed) + " s left"
+            }
+            // Keep both end stops inside the native 288 x 48 cutout. The
+            // receiver owns the position. There is no timer or touch handler.
+            Item {
+                id: localTrack
+                objectName: "localDragView"
+                visible: probeHud.showSlider
+                x: 16; y: 26; width: 256; height: 16
+                property int travel: Math.max(0, Math.min(240, plane.abLocalPixels))
+                property color ink: plane.abCeStatus === 3 ? "#91efb3" : "#c8baff"
+                Rectangle {
+                    x: 8; y: 5; width: 240; height: 6; radius: 3; color: "#484451"
+                    Rectangle { width: localTrack.travel; height: 6; radius: 3; color: localTrack.ink }
+                }
+                Rectangle {
+                    objectName: "localDragKnob"
+                    x: localTrack.travel; width: 16; height: 16; radius: 8
+                    color: "#ffffff"; border.color: localTrack.ink; border.width: 3
+                }
             }
         }
         Rectangle {

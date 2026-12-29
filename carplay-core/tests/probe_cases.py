@@ -55,6 +55,7 @@ class ProbeInput:
     words = [None] * 96
     path_reads, point_reads = 0, 0
     transition = float("inf")
+    held = False
 
     @classmethod
     def offset(cls):
@@ -173,7 +174,7 @@ class ProbeInput:
         if api == "GetAsyncKeyState":
             assert arg(0) == 1
             # Check the high bit of SHORT, regardless of upper register bits.
-            return 0x8000 if STORY == "probe_ab_held" else 0
+            return 0x8000 if cls.held else 0
         cls.attempts.append(api)
         raise AssertionError(f"unexpected input request: {api}")
 
@@ -415,7 +416,7 @@ def probe_run():
           now_is("testState", "testElapsed") == (1, 0) and not (Car.touches or Car.fingers or p.attempts), props)
     p.transition = now + 2500
     # Reject coordinates outside the local control, or any nonstandard
-    # Start in Qt + DiPO. A legacy 9,1 command has no point observation.
+    # Start in the automatic A/B test. A 9,1 command has no point observation.
     press(9, 2 + 504 + 1024 * 484)
     if mode == 5: press(9, 2 + 82 + 1024 * 88)
     check("an invalid Start cannot start a run or query a press", props["testState"] == 1 and not p.path_reads, props)
@@ -509,5 +510,5 @@ def probe_run():
 for probe_case in PROBE_CASES:
     if probe_case in PREFLIGHT_CASES:
         globals()[probe_case] = probe_preflight
-    elif not probe_case.startswith("recordrecover") and probe_case != "probe_restore":
+    elif not probe_case.startswith("recordrecover") and probe_case not in ("probe_restore", "probe_ab_recover29"):
         globals()[probe_case] = probe_run

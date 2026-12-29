@@ -84,10 +84,20 @@ AB_SUFFIXES = (
 AB_FIELDS = [prefix + name for prefix in AB_METHODS for name in AB_SUFFIXES]
 # CP28 replaces CE dispatch with a physical swipe. The former hover slots
 # now hold availability and observation data. Keep CP26/27 labels intact.
-PANEL_METHODS = ("qt_", "panel_")
-PANEL_FIELDS = ([f"qt_{k}" for k in AB_SUFFIXES[:11] + ["api_mask", "reserved"] + AB_SUFFIXES[13:]] +
-                [f"panel_{k}" for k in AB_SUFFIXES[:11] + ["flags", "withheld"] + AB_SUFFIXES[13:]])
+QT_FIELDS = [f"qt_{k}" for k in AB_SUFFIXES[:11] + ["api_mask", "reserved"] + AB_SUFFIXES[13:]]
+PANEL_FIELDS = QT_FIELDS + [f"panel_{k}" for k in AB_SUFFIXES[:11] + ["flags", "withheld"] + AB_SUFFIXES[13:]]
 PANEL_STATUS = {0: "대기", 2: "관측 중", 3: "관측 종료", 5: "대상 창 또는 포커스 확인 실패", 8: "중단"}
+# CP29 uses A's spare slot for QMouseEvent constructor lookups. A zero
+# value belongs to the prototype. The one-based IDs follow the wire bits.
+QT29_FIELDS = QT_FIELDS[:12] + ["qt_ctors"] + QT_FIELDS[13:]
+QT_CTOR_LABELS = tuple(f"{kind} · QPointF {points}개" for kind in ("QFlags", "uint") for points in (1, 2, 3))
+QT_CTOR_PRIORITY = (2, 3, 5, 6, 1, 4)
+# B belongs to the in-app test widget only.
+LOCAL_RESERVED = [f"local_reserved_{i}" for i in (7, 8, 9, 10, 12)]
+LOCAL_FIELDS = ([f"local_{k}" for k in AB_SUFFIXES[:7]] + LOCAL_RESERVED[:4] +
+                ["local_delta_px", LOCAL_RESERVED[4], "local_start_ms", "local_end_ms", "local_accepted"])
+LOCAL_STATUS = {0: "대기", 2: "드래그 중", 3: "완료", 5: "대상 확인 실패", 7: "입력 거절", 8: "중단"}
+AB_FORMATS = {"CP26": AB_METHODS, "CP27": AB_METHODS, "CP28": ("qt_", "panel_"), "CP29": ("qt_", "local_")}
 AB_STATUS = (
     "대기", "누르기 전 위치 확인 중", "드래그 중", "전송 종료", "필수 기능 없음", "대상 창 또는 포커스 확인 실패",
     "누르기 전 위치 미확인", "입력 거절", "중단", "해제 실패", "Qt 누름 미확인",
@@ -129,10 +139,12 @@ CP25_FIELDS = CP24_FIELDS + VISIT_FIELDS
 CP26_FIELDS = CP24_FIELDS + AB_FIELDS
 CP27_FIELDS = CP26_FIELDS  # Direct CE drag. Both hover counters are reserved at zero.
 CP28_FIELDS = CP24_FIELDS + PANEL_FIELDS
+CP29_FIELDS = CP24_FIELDS + QT29_FIELDS + LOCAL_FIELDS
 FORMATS = {"CP12": BASE_FIELDS, "CP13": CP13_FIELDS, "CP14": CP14_FIELDS,
            "CP16": CP17_FIELDS, "CP17": CP17_FIELDS, "CP18": CP18_FIELDS, "CP19": CP19_FIELDS,
            "CP20": CP20_FIELDS, "CP21": CP21_FIELDS, "CP22": CP22_FIELDS, "CP23": CP23_FIELDS, "CP24": CP24_FIELDS,
-           "CP25": CP25_FIELDS, "CP26": CP26_FIELDS, "CP27": CP27_FIELDS, "CP28": CP28_FIELDS}
+           "CP25": CP25_FIELDS, "CP26": CP26_FIELDS, "CP27": CP27_FIELDS, "CP28": CP28_FIELDS,
+           "CP29": CP29_FIELDS}
 VERSIONS = {fmt: "0.1." + fmt[2:] for fmt in FORMATS}
 EGL_STATES = ("꺼짐 또는 대기", "전체화면 대기", "EGL_SHARED 선택", "EGL_DIRECT 선택", "기존 GL 복귀")
 EGL_REASONS = (

@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.28",
-      "versionCode": 30,
-      "summary": "IHU 3.2. Parked Qt + DiPO test. Hands off for Qt, then swipe right once on the map when prompted. 10 s, CP28. Close Lysview.",
+      "version": "0.1.29",
+      "versionCode": 31,
+      "summary": "IHU 3.2. Parked Qt + Local test. Checks 6 constructors, one optional Qt drag, then an app-only slider. Hands off for 10 s. Close Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.28.zip",
-      "size": 148359,
-      "sha256": "ff3774c94fd7f5f53f86ded13b462f0c1085118b3c9dedb6b758503718bfe9f5",
+      "url": "packages/0x000000DB-0.1.29.zip",
+      "size": 150916,
+      "sha256": "2a927f708974a82f2240284f0fe81d6741638a2167a9da9a05ae208daf843357",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.28",
+          "versionCode": 30,
+          "url": "packages/0x000000DB-0.1.28.zip",
+          "size": 148359,
+          "sha256": "ff3774c94fd7f5f53f86ded13b462f0c1085118b3c9dedb6b758503718bfe9f5",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.27",
           "versionCode": 29,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.17.zip",
           "size": 114198,
           "sha256": "9ca26d4b746f7e24fa07878ce04f09af2b4d10d1f49c15348336c8272977e891",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.16",
-          "versionCode": 18,
-          "url": "packages/0x000000DB-0.1.16.zip",
-          "size": 113871,
-          "sha256": "7ac0099d715ee0dbcfa29a81c4dafc348e6b5e1b312b053efdcab6a1ae4a2e90",
           "ihu": [
             "3.2"
           ]

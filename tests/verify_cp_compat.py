@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.27
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.28
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -120,6 +120,38 @@ def compare_timings(html, valid, fmt):
         elif last["probe_mode"] == 3:
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
+        elif fmt == "CP29":
+            require(last["probe_mode"] == 5 and 'id="ab"' in html and "Qt + Local" in html, "Missing local summary")
+            require("SendInput" not in html and "NotifyTouchEvent" not in html and "QQuickItem::x()" in html,
+                    "Incorrect CP29 dependencies")
+            ctors = last["qt_ctors"]
+            if ctors:
+                labels = ("QFlags · QPointF 1개", "QFlags · QPointF 2개", "QFlags · QPointF 3개",
+                          "uint · QPointF 1개", "uint · QPointF 2개", "uint · QPointF 3개")
+                for bit, label in enumerate(labels):
+                    result = "찾음" if ctors & (1 << bit) else "찾지 못함"
+                    if not last["qt_api_mask"] & 2:
+                        result = "DLL 로드 실패로 조회 불가"
+                    require(f"{bit + 1}번 {label}</th><td>{result}</td>" in html, "Missing lookup " + label)
+                choice = (ctors >> 6) & 7
+                selected = f"{choice}번 {labels[choice - 1]}" if choice else "없음"
+                require("선택된 생성자 · " + selected in html and
+                        "선택만으로 생성자 호출이나 아이폰 수신을 확인할 수 없습니다." in html, "Constructor evidence")
+            else:
+                require("초기 CP29 기록" in html and "선택된 생성자" not in html, "Prototype has no choice")
+            require("B · Local drag" in html and "운영체제나 아이폰으로 입력을 보내지" in html and
+                    "시험 전체 관측값 · 로컬 위젯 제외" in html, "Missing local-only scope")
+            for title, key, limit, unit in (("누름·이동 요청", "sent", 21, "회"), ("해제 수락", "up", 1, "회"),
+                                            ("해제 포함 수락", "accepted", 22, "회"), ("오른쪽 이동", "delta_px", 240, "px")):
+                require(f'{title} {last["local_" + key]}/{limit}{unit}' in html, "Missing local count " + key)
+            events = ("down_n", "move_n", "release_n", "cancel_n")
+            cells = "".join("<td>" + " / ".join(str(last[p + key]) for key in events) + "</td>"
+                            for p in ("qt_", "local_"))
+            require(cells in html, "Qt and local event counts")
+            require(("드래그를 완료했습니다" in html) == (last["local_status"] == 3), "Local completion verdict")
+            require(f'<b>Qt</b> · 눌림 {last["probe_down_n"]:,}회 · 이동 {last["probe_move_n"]:,}회 · '
+                    f'해제 {last["probe_release_n"]:,}회 · 취소 {last["probe_cancel_n"]:,}회' in html,
+                    "Global Qt counters must exclude local events")
         elif fmt == "CP28":
             require(last["probe_mode"] == 5 and 'id="ab"' in html and "Qt와 DiPO" in html, "Missing panel summary")
             require("SendInput" not in html and "QQuickItem::x()" in html and "NotifyTouchEvent" in html,
@@ -173,7 +205,7 @@ def compare_timings(html, valid, fmt):
         if fmt == "CP21" and last["probe_reason"] == 2 and last["probe_mode"] == 2:
             require("SendInput 미시도" in html and "해상도와 창 소유권을 검사하지 않았습니다" in html,
                     "Legacy preflight must not imply rejection or a geometry mismatch")
-        if fmt in ("CP24", "CP25", "CP26", "CP27", "CP28"):
+        if "coord_flags" in last:
             require('id="coordinates"' in html and 'id="verdict"' in html and
                     '아이폰 수신 여부는 미확인' in html, "CP24 coordinate diagnosis")
             if last["probe_mode"] == 2:
@@ -186,7 +218,7 @@ def compare_timings(html, valid, fmt):
                 if last["coord_flags"] & 256:
                     require(f'왕복 변환 {last["coord_round_trips"]}/{mapped}점 일치' in html, "Round trips")
                 require(("첫 지도 누름" in html) == (last["probe_mode"] in (1, 4)), "Manual point only")
-        if fmt in ("CP23", "CP24", "CP25", "CP26", "CP27", "CP28"):
+        if "live_mask" in last:
             require('id="display"' in html and "연결 전후 화면과 창 비교" in html, "Display comparison")
             if last["live_target_flags"] & 16:
                 require(f'{last["live_path_matches"]}/21점 일치' in html, "Path match count")
@@ -220,6 +252,13 @@ def compare(baseline, *, scenario=None, historical=None):
         work = Path(tmp)
         if historical:
             original = json.loads(historical.read_bytes())
+            if original["meta"]["version"] == "0.1.29":
+                # Preserve the prototype's values when checking its older column name.
+                for row in original["rows"]:
+                    if "qt_reserved" in row:
+                        require("qt_ctors" not in row and row["qt_reserved"] == (0 if row["fps"] >= 0 else -1),
+                                "Invalid prototype constructor slot")
+                        row["qt_ctors"] = row.pop("qt_reserved")
             codes = list(restored_codes(original))
             text = work / "pages.txt"
             text.write_text("\n".join(reversed(codes)), encoding="utf-8")
@@ -244,10 +283,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.27 analyzer covers all prior formats. Check CP28 against
+        # The 0.1.28 analyzer covers all prior formats. Check CP29 against
         # the original ARM slot and an independent encoder instead.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP28":
+        if pages.fmt != "CP29":
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -257,7 +296,7 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP28":
+        if pages.fmt != "CP29":
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
         if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
@@ -304,7 +343,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 29)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 30)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

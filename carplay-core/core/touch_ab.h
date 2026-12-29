@@ -1,5 +1,5 @@
-/* CP28: one optional local Qt drag followed by a real panel swipe.
- * The second half observes the regular DiPO path without the Qt press hint. */
+/* CP29: optional Qt drag on the app window, then a rightward drag on
+ * the app's own slider. Only A gets a Qt event dispatch callback. */
 static int ab_target(void)
 {
   HWND w = probe.own_window;
@@ -12,7 +12,7 @@ static int ab_target(void)
 
 /* Qt enters our event filter and QML synchronously. The observer, STOP
  * and the touch worker must always be able to acquire probe_lock. */
-static int ab_local(ab_dispatch send, void *ctx, int type, int step)
+static int ab_send_qt(ab_dispatch send, void *ctx, int type, int step)
 {
   POINT p = probe_point(step);
   probe.dispatching = 1;
@@ -29,7 +29,7 @@ static void ab_qt_release(ab_dispatch send, void *ctx)
   if (!probe.qt_up || probe.dispatching) return;
   probe.qt_up = 0;
   ab_result *a = probe.ab;
-  a->up = ab_local(send, ctx, 3, a->sent - 1);
+  a->up = ab_send_qt(send, ctx, 3, a->sent - 1);
   if ((!a->up && a->down_n) || probe.held) {
     ab_finish(a, AB_UP_FAILED, GetTickCount());
     probe_stop(GetTickCount(), P_UP_FAILED);
@@ -57,11 +57,51 @@ static void ab_qt(u32 now, ab_dispatch send, void *ctx)
   probe.previous = now;
   int step = a->sent++;
   probe.qt_up = 1;
-  int handled = ab_local(send, ctx, step ? 5 : 2, step);
+  int handled = ab_send_qt(send, ctx, step ? 5 : 2, step);
   if (probe.state == P_ABORT) return;
   if (!handled || !probe.held) {
     ab_finish(a, !handled ? AB_REJECT : AB_NO_PRESS, GetTickCount());
     ab_qt_release(send, ctx);
+  }
+}
+
+/* The sender knows the fixed track, not the widget's resulting position.
+ * One event per GUI tick, even when rendering is late. */
+static void ab_slider(u32 now)
+{
+  ab_result *b = &probe.ab[1];
+  if (b->status == AB_WAIT) {
+    if (probe.held || (input_api.key && (input_api.key(1) & 0x8000))) {
+      probe_stop(now, P_HELD);
+      return;
+    }
+    b->start = now - probe.origin;
+    b->status = AB_DRAG;
+    probe.state = P_DRAG;
+  } else if (now - probe.previous > P_LIMIT_MS) {
+    probe_stop(now, P_LATE);
+    return;
+  } else if (now - probe.previous < LOCAL_STEP_MS) return;
+  probe.previous = now;
+  int step = b->sent;
+  int release = step > P_STEPS;
+  int event = release ? PROBE_RELEASE : step ? PROBE_MOVE : PROBE_PRESS;
+  int x = 8 + (release ? LOCAL_TRAVEL : step * LOCAL_TRAVEL / P_STEPS);
+  if (!release) ++b->sent;
+  if (!slider_receive(&probe.slider, b, event, x)) {
+    ab_finish(b, AB_REJECT, now);
+    probe_stop(now, P_INTERNAL);
+    return;
+  }
+  if (release) {
+    b->up = 1;
+    if (b->pixels != LOCAL_TRAVEL || b->down_n != 1 || b->move_n != P_STEPS || b->release_n != 1) {
+      ab_finish(b, AB_REJECT, now);
+      probe_stop(now, P_INTERNAL);
+      return;
+    }
+    ab_finish(b, AB_SENT, now);
+    probe.state = P_OBSERVE;
   }
 }
 
@@ -74,7 +114,7 @@ void carplay_ab_tick(u32 now, int stop_reason, ab_dispatch send, void *ctx)
   if (probe.state < P_DONE && !probe_owned(now)) probe_stop(now, P_OWNER);
   if (probe.state < P_DONE && !ab_target()) probe_stop(now, P_FOCUS);
   if (probe.state < P_DONE && !probe.dispatching) {
-    ab_result *qt = probe.ab, *panel = qt + 1;
+    ab_result *qt = probe.ab, *local = qt + 1;
     if (probe.qt_up && now - probe.previous > P_LIMIT_MS)
       probe_stop(now, P_LATE);
     else if (elapsed >= 2000 && qt->status < AB_SENT) {
@@ -84,15 +124,12 @@ void carplay_ab_tick(u32 now, int stop_reason, ab_dispatch send, void *ctx)
       if (probe.state < P_DONE && qt->status >= AB_SENT) probe.state = P_OBSERVE;
     } else if (elapsed >= FPS_PROBE_SECONDS * 1000u) {
       if (probe.held) probe_stop(now, P_HELD);
-      else if (panel->status == AB_WAIT) probe_stop(now, P_LATE);
-      else {
-        ab_finish(panel, AB_SENT, now);  /* observation ended, inspect contacts/forwarded */
-        probe.state = P_DONE;
-      }
-    } else if (elapsed >= PANEL_MS && panel->status == AB_WAIT) {
-      panel->start = elapsed;
-      panel->status = AB_DRAG;
-      probe.state = P_DRAG;
+      else if (local->status != AB_SENT) probe_stop(now, P_LATE);
+      else probe.state = P_DONE;
+    } else if (elapsed >= LOCAL_MS && local->status < AB_SENT) {
+      if (local->status == AB_WAIT && elapsed > LOCAL_MS + P_LIMIT_MS)
+        probe_stop(now, P_LATE);
+      else ab_slider(now);
     }
   }
   if (probe.state == P_ABORT) ab_qt_release(send, ctx);

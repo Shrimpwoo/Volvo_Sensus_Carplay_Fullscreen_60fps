@@ -25,6 +25,7 @@ namespace Qt {
 enum ConnectionType { AutoConnection, DirectConnection, QueuedConnection };
 enum TimerType { PreciseTimer, CoarseTimer, VeryCoarseTimer };
 enum KeyboardModifier { NoModifier };
+enum MouseButton { NoButton = 0, LeftButton = 1 };
 enum GlobalColor { transparent = 19 };
 }
 

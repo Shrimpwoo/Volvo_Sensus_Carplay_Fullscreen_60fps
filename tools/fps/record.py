@@ -8,12 +8,12 @@ import re
 import struct
 import zlib
 
-from fps_schema import (AB_FIELDS, AB_METHODS, AB_STATUS, BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS,
+from fps_schema import (AB_FORMATS, AB_STATUS, BEFORE_FIELDS, BOTTLENECK_FIELDS, BUFFER_RESULTS,
                         COORD_FIELDS, CP17_FLAGS, DISPLAY_SOURCES,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, FORMATS, GAP_FIELDS, HIT_KINDS, LIVE_FIELDS,
-                        MANUAL_FIELDS, MAPPED_FIELDS, PANEL_FIELDS, PANEL_METHODS, PANEL_STATUS,
+                        LOCAL_RESERVED, LOCAL_STATUS, MANUAL_FIELDS, MAPPED_FIELDS, PANEL_STATUS,
                         PROBE_CAPS, PROBE_COUNTERS, PROBE_DETAIL_FIELDS, PROBE_FIELDS,
-                        PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
+                        PROBE_REASONS, PROBE_STATES, PROFILE_FIELDS, QT_CTOR_PRIORITY, RAW_FIELDS, REASONS, ROUNDS, SOURCES,
                         ROUTE_COUNTS, START_FIELDS, STOPS, UPDATE_FIELDS, VERSIONS, VISIT_COUNTS, VISIT_DIRS,
                         VISIT_FIELDS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts)
 from report import render
@@ -219,25 +219,57 @@ def validate_visit_transition(prev, row):
     require(all(prev[k] <= row[k] for k in ROUTE_COUNTS))
 
 
+def validate_qt_ctors(row):
+    """Selection follows discovery even if another required function is absent."""
+    packed = row["qt_ctors"]
+    if not packed:  # Prototype CP29 only recorded the aggregate bit.
+        return
+    require(512 <= packed < 1024)
+    found = packed & 63
+    choice = (packed >> 6) & 7
+    require(bool(found) == bool(row["qt_api_mask"] & 32))
+    require(not found or row["qt_api_mask"] & 2)  # Qt5Gui.dll
+    require(choice == next((i for i in QT_CTOR_PRIORITY if found & (1 << (i - 1))), 0))
+
+
+def validate_local(row):
+    """CP29 widget receipts are independent of the map and global Qt counters."""
+    status, sent, up = row["local_status"], row["local_sent"], row["local_up"]
+    down, move, release, cancel = (row[f"local_{k}_n"] for k in ("down", "move", "release", "cancel"))
+    require(status in LOCAL_STATUS and not any(row[k] for k in LOCAL_RESERVED))
+    require(sent <= 21 and release == up and release + cancel <= down <= 1)
+    require(move <= 20 * down and row["local_delta_px"] == 12 * move)
+    require(down + move <= sent and row["local_accepted"] == down + move + release)
+    if status == 3:
+        require((sent, down, move, release, cancel) == (21, 1, 20, 1, 0))
+
+
 def validate_ab(row, fmt):
     """Distinguish dispatch counts from local observations and forwarding calls."""
     require(not any(row[k] for k in START_FIELDS + MANUAL_FIELDS + ["probe_start_ms", "probe_end_ms"]))
-    panel = fmt == "CP28"
-    require(all(row[k] >= 0 for k in (PANEL_FIELDS if panel else AB_FIELDS)))
-    for p in (PANEL_METHODS if panel else AB_METHODS):
+    require(all(row[k] >= 0 for k in FORMATS[fmt][248:]))
+    for p in AB_FORMATS[fmt]:
         sent, up, accepted = row[p + "sent"], row[p + "up"], row[p + "accepted"]
         start, end = row[p + "start_ms"], row[p + "end_ms"]
         status = row[p + "status"]
-        require(row[p + "zero_n"] + row[p + "nonzero_n"] == row[p + "forwarded"])
         require(not end or start <= end)
+        if p == "local_":
+            validate_local(row)
+            continue
+        require(row[p + "zero_n"] + row[p + "nonzero_n"] == row[p + "forwarded"])
         if p == "panel_":
             require(status in PANEL_STATUS and not (sent or up or accepted))
             flags = row["panel_flags"]
             require(flags <= 255 and (not flags & 128 or flags & 64))
             require(row["panel_withheld"] == row["panel_down_n"])
             continue
-        if panel:
-            require(512 <= row["qt_api_mask"] <= 1023 and not row["qt_reserved"])
+        if fmt in ("CP28", "CP29"):
+            marker = 1536 if fmt == "CP29" else 512
+            require(marker <= row["qt_api_mask"] < marker + 512)
+            if fmt == "CP29":
+                validate_qt_ctors(row)
+            else:
+                require(not row["qt_reserved"])
             hover = 0
         else:
             hover, seen = row[p + "hover_sent"], row[p + "hover_seen"]
@@ -253,21 +285,23 @@ def validate_ab(row, fmt):
 
 def validate_ab_transition(prev, row, fmt):
     # A failed release can supersede the reason the drag stopped.
-    panel = fmt == "CP28"
-    if panel:
+    if fmt in ("CP28", "CP29"):
         require(row["qt_api_mask"] == prev["qt_api_mask"])
+    if fmt == "CP29":
+        require(row["qt_ctors"] == prev["qt_ctors"])
+    if fmt == "CP28":
         require(row["panel_flags"] & prev["panel_flags"] == prev["panel_flags"])
-    for p in (PANEL_METHODS if panel else AB_METHODS):
+    for p in AB_FORMATS[fmt]:
         old, new = prev[p + "status"], row[p + "status"]
         require(new >= old if old < 3 else new in (old, 9))
-    fields = PANEL_FIELDS if panel else AB_FIELDS
+    fields = FORMATS[fmt][248:]
     require(all(prev[k] <= row[k] for k in fields if not k.endswith("_status")))
 
 
 def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
-    if fmt in ("CP26", "CP27", "CP28"):
+    if fmt in AB_FORMATS:
         require(row["probe_mode"] == 5)
         validate_ab(row, fmt)
     elif fmt == "CP25":
@@ -421,7 +455,7 @@ class Pages:
                             require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
                         if self.fmt == "CP25":
                             validate_visit_transition(last_probe, row)
-                        elif self.fmt in ("CP26", "CP27", "CP28"):
+                        elif self.fmt in AB_FORMATS:
                             validate_ab_transition(last_probe, row, self.fmt)
                         if "coord_flags" in row:
                             fixed = COORD_FIELDS[:21] if row["probe_mode"] in (1, 5) else START_FIELDS
@@ -504,7 +538,7 @@ def read_file(name, hz=4):
     if path.suffix.lower() in VIDEO_EXTENSIONS:
         return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP25 through CP28 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP25 through CP29 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

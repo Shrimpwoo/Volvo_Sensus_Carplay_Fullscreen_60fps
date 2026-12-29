@@ -1,5 +1,5 @@
-/* Private to carplay.c. Only the GUI can send the fixed local Qt gesture.
- * Do not call Qt under this lock. The panel phase never invents a contact. */
+/* Private to carplay.c. Only A calls Qt, with the lock released.
+ * B sends pointer events exclusively to the built-in slider. */
 static lock probe_lock;
 enum { P_COUNT = 1, P_DRAG, P_OBSERVE, P_DONE, P_UNSUPPORTED, P_ABORT, P_FAILED };
 enum { P_NO_INPUT = 1, P_NO_CHECK, P_GEOMETRY, P_FOCUS, P_OWNER, P_STOP,
@@ -21,16 +21,20 @@ static struct {
   int (*release_dc)(HWND, HDC);
   BOOL (*rect)(HWND, RECT *);
 } input_api;
-enum { PANEL_MS = 5000 };
-/* CP28. One row per driver. Only observed events populate the Qt and
- * routing counters. No coordinates or handles enter the recording. */
+enum { LOCAL_MS = 5000, LOCAL_STEP_MS = 50, LOCAL_TRAVEL = 240 };
+/* CP29 keeps the Qt API mask in the first row. Row two describes
+ * the local widget only. Its displacement is relative to the rail. */
 enum { AB_WAIT, AB_DRAG = 2, AB_SENT, AB_MISSING, AB_TARGET,
        AB_REJECT = 7, AB_STOP, AB_UP_FAILED, AB_NO_PRESS };
 typedef struct {
   int status, sent, up, down_n, move_n, release_n, cancel_n, contacts, forwarded;
-  int zero, nonzero, flags, withheld, start, end, accepted;
+  int zero, nonzero;
+  union { int flags; int pixels; };
+  int qt_ctors, start, end, accepted;
 } ab_result;
 _Static_assert(sizeof(ab_result) == 16 * sizeof(int), "A/B method");
+#include "local_slider.h"
+
 static struct {
   int mode, state, reason, caps;
   probe_info info;
@@ -38,6 +42,7 @@ static struct {
   u32 origin, first, last, gui, previous, contact_tick;
   HWND window, own_window;
   ab_result ab[2];
+  local_slider slider;
   int qt_up, dispatching;
   int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
 } probe;
@@ -357,6 +362,7 @@ static void probe_stop(u32 now, int reason)
   if (probe.mode == PROBE_AB) {
     for (int i = 0; i < 2; ++i) {
       ab_result *a = probe.ab + i;
+      if (i && probe.slider.captured) slider_cancel(&probe.slider, a);
       if (a->status < AB_SENT)
         ab_finish(a, reason == P_FOCUS ? AB_TARGET : AB_STOP, now);
     }
@@ -366,18 +372,6 @@ static void probe_stop(u32 now, int reason)
   probe.state = reason == P_REJECT || reason == P_UP_FAILED ? P_FAILED :
                 reason == P_NO_INPUT || reason == P_NO_CHECK || reason == P_GEOMETRY ||
                 reason == P_NO_FILTER || reason == P_INTERNAL ? P_UNSUPPORTED : P_ABORT;
-}
-
-/* Sample only the already existing panel reader. No extra device reads,
- * no coordinates in the results. Direction is meaningful only for a swipe. */
-static int panel_evidence(u32 tick, int flags)
-{
-  lock_in(&probe_lock);
-  int active = probe.mode == PROBE_AB && probe.state < P_DONE &&
-               (int)(tick - probe.origin) >= PANEL_MS && tick - probe.origin < FPS_PROBE_SECONDS * 1000u;
-  if (active) probe.ab[1].flags |= flags | __atomic_load_n(&panel_apis, __ATOMIC_ACQUIRE);
-  lock_out(&probe_lock);
-  return active;
 }
 
 /* Six four-second windows. Derive the bucket from the observation tick,
@@ -406,17 +400,20 @@ void carplay_probe_direction(int bit)
 }
 
 /* Count only new eligible contact candidates after Start and outside
- * the reserved control. A routing call is not an iPhone acknowledgement. */
-static void probe_contact(u32 down)
+ * the reserved control. Return true to suppress a stray contact in B. */
+static int probe_contact(u32 down)
 {
   lock_in(&probe_lock);
+  int local = probe.mode == PROBE_AB && (int)(down - probe.origin) >= LOCAL_MS;
   if ((int)(down - probe.origin) > 0 && (!probe.contacts || down != probe.contact_tick)) {
     ++probe.contacts;
     if (probe.mode == PROBE_AB) {
-      int panel = down - probe.origin >= PANEL_MS;
-      ab_result *a = &probe.ab[panel];
-      if (++a->contacts > 1 || (!panel && (!a->sent || a->status != AB_DRAG)))
-        probe_stop(GetTickCount(), P_EXTRA);
+      if (local) probe_stop(GetTickCount(), P_EXTRA);
+      else {
+        ab_result *a = probe.ab;
+        if (++a->contacts > 1 || !a->sent || a->status != AB_DRAG)
+          probe_stop(GetTickCount(), P_EXTRA);
+      }
     }
     visit_count(down, 8);
     probe.contact_tick = down;
@@ -424,6 +421,7 @@ static void probe_contact(u32 down)
       probe_stop(GetTickCount(), P_EXTRA);
   }
   lock_out(&probe_lock);
+  return local;
 }
 
 static void probe_forward(u32 down, int result)
@@ -431,8 +429,8 @@ static void probe_forward(u32 down, int result)
   lock_in(&probe_lock);
   if ((int)(down - probe.origin) > 0) {
     ++probe.forwarded;
-    if (probe.mode == PROBE_AB) {
-      ab_result *a = &probe.ab[down - probe.origin >= PANEL_MS];
+    if (probe.mode == PROBE_AB && down - probe.origin < LOCAL_MS) {
+      ab_result *a = probe.ab;
       ++a->forwarded;
       if (result) ++a->nonzero; else ++a->zero;
     }
@@ -443,7 +441,7 @@ static void probe_forward(u32 down, int result)
   lock_out(&probe_lock);
 }
 
-void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int qt_api_mask)
+void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int qt_api_mask, int qt_ctors)
 {
   probe_info info;
   u32 gui = probe_inspect(id, &info);
@@ -463,8 +461,8 @@ void carplay_probe_begin(int mode, u32 now, const probe_identity *id, int qt_api
   __atomic_store_n(&probe_running, 1u, __ATOMIC_RELEASE);
   if (probe_owned(GetTickCount())) probe.caps |= 64;
   if (mode == PROBE_AB) {
-    probe.ab[0].flags = qt_api_mask;
-    probe.ab[1].flags = __atomic_load_n(&panel_apis, __ATOMIC_ACQUIRE);
+    probe.ab[0].flags = qt_api_mask | 1024; /* distinguish CP29 from saved CP28 */
+    probe.ab[0].qt_ctors = qt_ctors;
     if (!(probe.caps & 64)) probe_stop(now, P_OWNER);
   } else if (mode == 1 && !info.reason) probe_target(-1);
   lock_out(&probe_lock);
@@ -476,19 +474,19 @@ int carplay_probe_note(int event)
   u32 now = GetTickCount();
   int pass = 1;
   if (probe.mode == PROBE_AB) {
-    int panel = now - probe.origin >= PANEL_MS;
-    ab_result *a = &probe.ab[panel];
-    if (event == PROBE_PRESS) {
-      ++a->down_n;
-      if (panel) {
-        ++a->withheld;
-        pass = 0;
-      }
-      if (a->down_n > 1 || (!panel && (a->status != AB_DRAG || !a->sent || !probe.dispatching)))
-        probe_stop(now, P_EXTRA);
-    } else if (event == PROBE_MOVE) ++a->move_n;
-    else if (event == PROBE_CANCEL) ++a->cancel_n;
-    else ++a->release_n;
+    if (now - probe.origin >= LOCAL_MS) {
+      // No physical event counts toward the local receiver.
+      pass = 0;
+      if (event == PROBE_PRESS) probe_stop(now, P_EXTRA);
+    } else {
+      ab_result *a = probe.ab;
+      if (event == PROBE_PRESS) {
+        if (++a->down_n > 1 || a->status != AB_DRAG || !a->sent || !probe.dispatching)
+          probe_stop(now, P_EXTRA);
+      } else if (event == PROBE_MOVE) ++a->move_n;
+      else if (event == PROBE_CANCEL) ++a->cancel_n;
+      else ++a->release_n;
+    }
   }
   if (event == PROBE_PRESS) {
     ++probe.down_n;

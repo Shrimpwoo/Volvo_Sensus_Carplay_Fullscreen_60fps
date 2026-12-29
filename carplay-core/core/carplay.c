@@ -905,11 +905,6 @@ static DWORD worker(void *unused)
  * number of the finger and the time from when it counts. We take both from what it keeps. ---- */
 typedef struct { u32 finger, time, down, x, y; } touch;
 
-/* Published by the existing finger worker. Only availability, never addresses. */
-static u32 panel_apis;
-enum { PANEL_LIB = 1, PANEL_HAVE = 2, PANEL_INIT = 4, PANEL_NOTIFY = 8,
-       PANEL_READY = 16, PANEL_READ = 32, PANEL_SWIPE = 64, PANEL_RIGHT = 128 };
-
 /* IPILib needs its one IPI_ExternalInterface in the process and does not look whether it is there; without it the program ends at the first tap. */
 static int (*finger_call(void))(BYTE, const u32 *, u32)
 {
@@ -918,18 +913,11 @@ static int (*finger_call(void))(BYTE, const u32 *, u32)
   void *(*have)(void) = dll_function(ipi, "?GetInstance@IPI_ExternalInterface@@KAPAV1@XZ");
   void (*make)(void *) = dll_function(ipi, "??_FIPI_ExternalInterface@@QAAXXZ");
   int (*name)(BYTE, const u32 *, u32) = dll_function(ipi, "?NotifyTouchEvent@IPI_DiPO@@SA?AW4IPI_RESULT@@EPAKK@Z");
-  u32 found = (ipi ? PANEL_LIB : 0) | (have ? PANEL_HAVE : 0) |
-              (make ? PANEL_INIT : 0) | (name ? PANEL_NOTIFY : 0);
-  if (!have || !make || !name) {
-    __atomic_store_n(&panel_apis, found, __ATOMIC_RELEASE);
-    return 0;
-  }
+  if (!have || !make || !name) return 0;
   log_sync();
   if (!have()) make(room);
   LOG("[touch] IPILib's object: %x", (u32)have());
-  if (have()) found |= PANEL_READY;
-  __atomic_store_n(&panel_apis, found, __ATOMIC_RELEASE);
-  return (found & PANEL_READY) ? name : 0;
+  return have() ? name : 0;
 }
 
 /* The times are the lowest 16 bits of the unit's clock and begin anew every 65.5 seconds: here they are made whole. Compared as they
@@ -965,12 +953,6 @@ static DWORD fingers(void *unused)
     int pressed = done != presses;
     thread = word(is.input + 8);
     if (thread && peek(thread + 0x100, k, 16) && !k[0]) {
-      if (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE) && panel_evidence(now, PANEL_READ)) {
-        /* A GUI hint left pending by phase A must never authorize phase B.
-         * Only the normal swipe detector may route this physical contact. */
-        done = presses;
-        waits = pressed = 0;
-      }
       n = (int)(k[3] - k[2]) / (int)sizeof(touch);
       if (n < 1 || n > 64 || !peek(k[2], t, (u32)n * sizeof(touch))) n = 0;
     }
@@ -981,13 +963,15 @@ static DWORD fingers(void *unused)
     if (from >= 0 && (int)(now - whole(t[from].time)) > 1500) from = -1;      /* an old one, that was not for the picture */
     /* Qt consumes the Start click. DiPO also sees raw contacts and can infer
      * a swipe without Qt. Keep that gesture local even if it leaves the button
-     * or its first points roll out of the 60-event ring during a long drag. */
+     * or its first points roll out of the 60-event ring during a long drag.
+     * Also consume the entire contact if it interrupts the local slider. */
     if (from >= 0) {
       const touch *f = &t[from];
       u32 down = whole(f->time);
       if (on_start && (f->finger != start_finger || (int)(down - start_last) > 0)) on_start = 0;
       if (on_start || (f->x - FULL_X < START_W && f->y - FULL_Y < START_H &&
-                       screen_start_contact(now, down))) {
+                       screen_start_contact(now, down)) ||
+          (__atomic_load_n(&probe_running, __ATOMIC_ACQUIRE) && probe_contact(down))) {
         start_finger = f->finger;
         start_last = whole(t[n - 1].time);
         on_start = !!t[n - 1].down;
@@ -997,23 +981,13 @@ static DWORD fingers(void *unused)
         continue;
       }
     }
-    if (from >= 0 && __atomic_load_n(&probe_running, __ATOMIC_ACQUIRE))
-      probe_contact(whole(t[from].time));
-    int swipe = 0, right = 0;
+    int swipe = 0;
     if (from >= 0 && !pressed && now - named_at > 100) {       /* until then DiPO.exe may still have what was just passed on */
       const touch *f = &t[from];
-      for (i = from + 1; i < n; i++) if (t[i].down) {
-        int dx = apart(t[i].x, f->x), dy = apart(t[i].y, f->y);
-        if (dx + dy > 24) {
-          swipe = 1;
-          if (t[i].x > f->x && dx > dy) right = 1;
-        }
-      }
+      for (i = from + 1; i < n; i++) if (t[i].down && apart(t[i].x, f->x) + apart(t[i].y, f->y) > 24) swipe = 1;
       /* what is outside the picture is kept as "up, in its corner": this one came in from there */
       if (from && !f[-1].down && f[-1].x == (u32)carplay_x && f[-1].y == (u32)carplay_y && whole(f->time) - whole(f[-1].time) < 60) swipe = 0;
     }
-    if (swipe && __atomic_load_n(&probe_running, __ATOMIC_ACQUIRE))
-      panel_evidence(whole(t[from].time), PANEL_SWIPE | (right ? PANEL_RIGHT : 0));
     if (from < 0 || (!pressed && !swipe)) {
       if (pressed && ++waits > 50) {
         LOGD("[touch] a press that DiPO.exe does not have; %d kept, the last one %u ms ago, clock %u", n, n ? now - whole(t[n - 1].time) : 0, now);

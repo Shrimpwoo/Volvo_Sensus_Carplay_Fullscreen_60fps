@@ -24,9 +24,25 @@ enum { FPS_IDLE, FPS_ARMED, FPS_ACTIVE, FPS_SAVE, FPS_QR, FPS_LOAD };
  * CP25 is the 24 s parked visit. Six sets of stage counts and direction
  * masks (248..259), routing returns (260..261), Qt sync detail (262..267)
  * and two further long swap intervals (268..279). A sample over 2500 ms
- * stores -1 for every metric. 10 s Qt + DiPO uses CP28 with two groups of 16 at 248..279.
- * 259 is the Qt lookup mask, 275 the DiPO flags and 276 the withheld Qt presses.
- * CP26/27 remain readable. Other 10 s probes emit CP24. */
+ * stores -1 for every metric. CP26..29 use two groups of 16 at 248..279.
+ * CP28 uses 259 for the Qt API mask, 275 for panel flags and 276 for
+ * withheld Qt presses. CP29 adds 1024 to the mask. Index 260 records the six
+ * constructor lookups and selection (zero on early local builds). CP29
+ * stores local slider travel in 275 and reserves 271..274 and 276 as zero. These local widget
+ * events do not contribute to the hardware counters. Other 10 s probes use CP24. */
+/* IDs 1..3 use QFlags, 4..6 use uint. Each group takes 1, 2 or 3 points.
+ * Prefer explicit screen coordinates, then fall back to local-only. */
+static inline int qt_ctor_choice(unsigned found)
+{
+  static const unsigned char order[] = {2, 3, 5, 6, 1, 4};
+  for (unsigned i = 0; i < sizeof order; ++i)
+    if (found & (1u << (order[i] - 1))) return order[i];
+  return 0;
+}
+static inline int qt_ctor_record(unsigned found)
+{
+  return 512 | (qt_ctor_choice(found) << 6) | (int)found;
+}
 enum { FPS_FIELDS = 280 };
 enum { FPS_MANUAL_SECONDS = 60, FPS_PROBE_SECONDS = 10, FPS_VISIT_SECONDS = 24 };
 typedef struct {

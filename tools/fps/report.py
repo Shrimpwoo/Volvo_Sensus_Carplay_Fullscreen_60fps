@@ -3,11 +3,11 @@ from html import escape
 import json
 from string import Template
 
-from fps_schema import (AB_METHODS, AB_STATUS, PANEL_STATUS, BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES,
-                        COORD_FIELDS, DIRECT_ONLY, FORMATS,
+from fps_schema import (AB_FORMATS, AB_METHODS, AB_STATUS, LOCAL_STATUS, PANEL_STATUS,
+                        BUFFER_RESULTS, CP17_FIELDS, CP17_FLAGS, CP17_REASONS, CP17_STATES, COORD_FIELDS, DIRECT_ONLY, FORMATS,
                         DISPLAY_SOURCES, VISIT_COUNTS, VISIT_DIRS, VISIT_PHASE_MS, VISIT_PHASES, visit_counts,
                         EGL_FLAGS, EGL_POOLS, EGL_REASONS, EGL_STATES, MAPPED_FIELDS, RAW_FIELDS,
-                        PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, REASONS,
+                        PROBE_APIS, PROBE_CAPS, PROBE_REASONS, PROBE_ROUTES, PROBE_STATES, QT_CTOR_LABELS, REASONS,
                         ROUNDS, ROUTE_STOP, SOURCES, SOURCE_LABELS, STOPS, SYNC_FINISH, TRIAL_FIELDS, VERSIONS)
 
 _DASH = "—"
@@ -283,7 +283,7 @@ def _probe_dependencies(rows, fmt):
 
     def api_list(available):
         return ", ".join(label for i, label in enumerate(PROBE_APIS)
-                         if (fmt != "CP28" or i) and bool(apis & (1 << i)) == available) or _DASH
+                         if (fmt not in ("CP28", "CP29") or i) and bool(apis & (1 << i)) == available) or _DASH
 
     def check(run, bit):
         return ("통과" if checks & bit else "실패") if run else "미실행"
@@ -298,6 +298,9 @@ def _probe_dependencies(rows, fmt):
              f'드래그 경로 검사 {check(target and checks & 64, 128)}</p>')
     if r["probe_mode"] == 3:
         gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
+    elif fmt == "CP29":
+        gates = ("<p>A의 Qt 입력 준비 여부는 위의 함수 조회 결과를 확인하세요. "
+                 "B는 앱 내부 위젯에서만 실행하므로 화면 크기와 좌표 조회 결과는 참고용입니다.</p>")
     elif fmt == "CP28":
         gates = ("<p>Qt 입력 준비 여부는 위의 함수 조회 결과를 확인하세요. "
                  "이 화면 크기는 참고용이며 패널 접촉 관측 결과와 별개입니다.</p>")
@@ -369,6 +372,8 @@ def _display_summary(rows):
         reasons.append(f'연결 전후 GetSystemMetrics 변화 · {before[0]} → {live[0][0]}.')
     if "panel_flags" in rows[-1]:
         reasons.append("두 구간의 Qt 이벤트, 패널 접촉과 전달 호출은 위의 A/B 표를 확인하세요.")
+    elif "local_delta_px" in rows[-1]:
+        reasons.append("B의 이동 거리는 앱 내부 위젯의 좌표로 측정합니다.")
     elif rows[-1]["probe_mode"] == 5:
         reasons.append("화면 크기와 경로 조회는 참고 정보입니다. 각 방식의 실제 전송 여부는 위 A/B 표에서 확인하세요.")
     elif (1, 1) in metrics:
@@ -687,9 +692,9 @@ def _visit_gaps(data):
         '<p class="foot interactive">표본별 최장 공백의 종료 시각을 누르면 해당 표본의 세부 기록을 볼 수 있습니다.</p></section>')
 
 
-def _panel_summary(r):
-    """CP28. Display lookups, panel evidence and phone routing independently."""
-    m, f = r["qt_api_mask"], r["panel_flags"]
+def _qt_lookups(r):
+    """CP28 and CP29 share the same nine Qt lookup bits."""
+    m = r["qt_api_mask"]
     checks = (
         (1, "Qt5Core.dll", 0), (2, "Qt5Gui.dll", 0), (4, "Qt5Quick.dll", 0),
         (8, "QQuickItem::x() · double", 4), (16, "QQuickItem::x() · float", 4),
@@ -715,6 +720,75 @@ def _panel_summary(r):
     qt = ("확인되지 않은 필수 항목 · " + ", ".join(missing) if missing else
           "Qt 이벤트 생성과 전달에 필요한 함수 조합을 찾았습니다.")
     apis = "".join(api_row(*check) for check in checks)
+    return (
+        '<h3>A · Qt 함수 조회</h3>'
+        f'<p class="notice">{qt}</p>'
+        f'<p>누름·이동 요청 {r["qt_sent"]}회 · 해제 수락 {r["qt_up"]}회 · 해제 포함 수락 {r["qt_accepted"]}회</p>'
+        '<div class="scroll"><table aria-label="Qt 함수별 조회"><thead><tr><th>라이브러리 또는 함수</th>'
+        f'<th>조회 결과</th></tr></thead><tbody>{apis}</tbody></table></div>'
+        '<p class="foot">x()는 double과 float 중 하나가 필요합니다. sendEvent가 없을 때는 notifyInternal을 '
+        '사용할 수 있습니다. 조회 실패는 해당 이름과 형식의 함수를 찾지 못했다는 뜻입니다.</p>')
+
+
+def _qt_constructors(r):
+    """Only the CP29 release records a choice and all six lookup results."""
+    packed = r["qt_ctors"]
+    if not packed:
+        return '<p class="foot">초기 CP29 기록에는 QMouseEvent 생성자별 조회 결과와 선택 번호가 없습니다.</p>'
+    choice = (packed >> 6) & 7
+    selected = f"{choice}번 {QT_CTOR_LABELS[choice - 1]}" if choice else "없음"
+    rows = []
+    for i, label in enumerate(QT_CTOR_LABELS, 1):
+        result = "찾음" if packed & (1 << (i - 1)) else "찾지 못함"
+        if not r["qt_api_mask"] & 2:
+            result = "DLL 로드 실패로 조회 불가"
+        rows.append(f'<tr><th scope="row">{i}번 {label}</th><td>{result}</td></tr>')
+    return (
+        '<h3>QMouseEvent 생성자 6종</h3>'
+        f'<p class="notice">선택된 생성자 · {selected}</p>'
+        '<div class="scroll"><table aria-label="QMouseEvent 생성자별 조회"><thead><tr>'
+        '<th>번호 · 플래그 형식 · 좌표 수</th><th>조회 결과</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>'
+        '<p class="foot">찾은 형식 중 2 → 3 → 5 → 6 → 1 → 4번 순서로 하나를 선택합니다. '
+        '다른 필수 함수가 없어도 선택 번호는 기록됩니다. 선택만으로 생성자 호출이나 아이폰 수신을 확인할 수 없습니다.</p>')
+
+
+def _local_summary(r):
+    """CP29. Only the local widget can confirm B. Its counters never enter A or the totals."""
+    def times(prefix):
+        return " / ".join(_seconds(r[prefix + field]) if r[prefix + field] else _DASH
+                          for field in ("start_ms", "end_ms"))
+
+    def events(prefix):
+        return " / ".join(str(r[prefix + k + "_n"]) for k in ("down", "move", "release", "cancel"))
+
+    status = LOCAL_STATUS[r["local_status"]]
+    verdict = ("앱 내부 위젯에서 오른쪽 240px 드래그를 완료했습니다." if r["local_status"] == 3 else
+               f"로컬 드래그 {status} · 완료를 확인하지 못했습니다.")
+    return (
+        '<div id="ab" class="transfer"><div class="scroll"><table aria-label="Qt와 앱 내부 위젯의 입력 기록">'
+        '<thead><tr><th>확인 항목</th><th>A · Qt</th><th>B · Local drag</th></tr></thead><tbody>'
+        f'<tr><th scope="row">상태</th><td>{AB_STATUS[r["qt_status"]]}</td><td>{status}</td></tr>'
+        f'<tr><th scope="row">시작 / 종료</th><td>{times("qt_")}</td><td>{times("local_")}</td></tr>'
+        f'<tr><th scope="row">누름 / 이동 / 해제 / 취소</th><td>{events("qt_")}</td><td>{events("local_")}</td></tr>'
+        '</tbody></table></div>'
+        '<p class="foot">A는 약 2초에 왼쪽으로, B는 약 5초에 오른쪽으로 자동 드래그를 시도합니다. '
+        'A는 지도에서 관측한 Qt 이벤트, B는 앱 내부 위젯에서 받은 이벤트입니다.</p>'
+        f'{_qt_lookups(r)}{_qt_constructors(r)}'
+        f'<p>A 구간의 새 접촉 {r["qt_contacts"]}건 · 전달 호출 {r["qt_forwarded"]}회 · '
+        f'반환 0 / 그 외 {r["qt_zero_n"]} / {r["qt_nonzero_n"]}회</p>'
+        '<p class="foot">A의 아이폰 수신 여부는 미확인입니다. 실제 지도 이동을 화면에서 확인하세요.</p>'
+        '<h3>B · Local drag</h3>'
+        f'<p id="verdict" class="notice">{verdict}</p>'
+        f'<p>누름·이동 요청 {r["local_sent"]}/21회 · 해제 수락 {r["local_up"]}/1회 · '
+        f'해제 포함 수락 {r["local_accepted"]}/22회 · 오른쪽 이동 {r["local_delta_px"]}/240px</p>'
+        '<p class="foot">B는 위젯 안에서만 실행됩니다. 운영체제나 아이폰으로 입력을 보내지 않으며 '
+        'B의 이동 거리는 실제 지도 이동을 뜻하지 않습니다. 위젯 이벤트는 아래 집계에서 제외합니다.</p></div>')
+
+
+def _panel_summary(r):
+    """CP28. Display lookups, panel evidence and phone routing independently."""
+    f = r["panel_flags"]
     def observed(bit):
         return "확인" if f & bit else "미확인"
 
@@ -752,13 +826,7 @@ def _panel_summary(r):
         '<div id="ab" class="transfer"><div class="scroll"><table aria-label="Qt와 DiPO 관측">'
         '<thead><tr><th>확인 항목</th><th>A · Qt 자동 입력</th><th>B · 직접 밀기</th></tr></thead>'
         f'<tbody>{body}</tbody></table></div>'
-        '<h3>A · Qt 함수 조회</h3>'
-        f'<p class="notice">{qt}</p>'
-        f'<p>누름·이동 요청 {r["qt_sent"]}회 · 해제 수락 {r["qt_up"]}회 · 해제 포함 수락 {r["qt_accepted"]}회</p>'
-        '<div class="scroll"><table aria-label="Qt 함수별 조회"><thead><tr><th>라이브러리 또는 함수</th>'
-        f'<th>조회 결과</th></tr></thead><tbody>{apis}</tbody></table></div>'
-        '<p class="foot">x()는 double과 float 중 하나가 필요합니다. sendEvent가 없을 때는 notifyInternal을 '
-        '사용할 수 있습니다. 조회 실패는 해당 이름과 형식의 함수를 찾지 못했다는 뜻입니다.</p>'
+        f'{_qt_lookups(r)}'
         '<h3>B · DiPO 패널 접촉</h3>'
         f'<p>{ipi}</p><p>접촉 목록 상태 조회 {observed(32)} · 밀기 감지 {observed(64)} · 오른쪽 이동 {observed(128)}</p>'
         f'<p>전달 판단에서 제외한 Qt 누름 알림 {r["panel_withheld"]}회</p>'
@@ -815,8 +883,8 @@ def _ab_summary(r, fmt):
 
 def _probe_summary(rows, incomplete, fmt):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
-    ab, visit = fmt in ("CP26", "CP27", "CP28"), fmt == "CP25"
-    ab_heading = "10초 A/B 시험 · Qt와 DiPO" if fmt == "CP28" else "10초 A/B 시험 · Qt와 SendInput"
+    ab, visit = fmt in AB_FORMATS, fmt == "CP25"
+    ab_heading = "10초 A/B 시험 · " + {"CP29": "Qt + Local", "CP28": "Qt와 DiPO"}.get(fmt, "Qt와 SendInput")
     cp23 = "live_mask" in FORMATS[fmt]
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
@@ -885,7 +953,10 @@ def _probe_summary(rows, incomplete, fmt):
     if not screen and not cp24:
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
-    if ab:
+    if fmt == "CP29":
+        diagnosis = _local_summary(r)
+        totals = '<h3>시험 전체 관측값 · 로컬 위젯 제외</h3>'
+    elif ab:
         diagnosis = _panel_summary(r) if fmt == "CP28" else _ab_summary(r, fmt)
         totals = '<h3>시험 전체 관측값</h3>'
     else:

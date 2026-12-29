@@ -382,7 +382,7 @@ public:
   }
 
   AbMouse abMouse;
-  int abCache[22] = {};
+  int abCache[25] = {};
 
   static int sendLocal(void *ctx, int type, int x, int y)
   {
@@ -394,15 +394,23 @@ public:
 
   void publishAB(const int *ab)
   {
-    static const char *const names[] = {
-        "abQtStatus", "abQtSent", "abQtUp", "abQtDown", "abQtMove", "abQtRelease", "abQtForwarded",
-        "abCeStatus", "abCeSent", "abCeUp", "abCeDown", "abCeMove", "abCeRelease", "abCeForwarded", "abCeHover",
-        "abQtMask", "abQtContacts", "abPanelContacts", "abPanelFlags", "abWithheld", "abPanelZero", "abPanelNonzero" };
-    static const int indices[] = {0,1,2,3,4,5,8,16,17,18,19,20,21,24,27,11,7,23,27,28,25,26};
-    static_assert(sizeof names / sizeof *names == sizeof indices / sizeof *indices &&
-                  sizeof indices == sizeof abCache, "combined test fields");
-    for (unsigned i = 0; i < sizeof indices / sizeof *indices; ++i)
-      updateProperty(names[i], ab[indices[i]], abCache[i]);
+    // Output the original B fields when opening a pre-CP29 record.
+    // Never show a local displacement as old panel flags or CE hover data.
+    enum { both, legacy, local };
+    static const struct { const char *name; unsigned char index, scope; } fields[] = {
+        {"abQtStatus",0,both}, {"abQtSent",1,both}, {"abQtUp",2,both}, {"abQtDown",3,both},
+        {"abQtMove",4,both}, {"abQtRelease",5,both}, {"abQtForwarded",8,both},
+        {"abCeStatus",16,both}, {"abCeSent",17,both}, {"abCeUp",18,both}, {"abCeDown",19,both},
+        {"abCeMove",20,both}, {"abCeRelease",21,both}, {"abCeForwarded",24,legacy}, {"abCeHover",27,legacy},
+        {"abQtMask",11,both}, {"abQtContacts",7,both}, {"abPanelContacts",23,legacy}, {"abPanelFlags",27,legacy},
+        {"abWithheld",28,legacy}, {"abPanelZero",25,legacy}, {"abPanelNonzero",26,legacy},
+        {"abLocalPixels",27,local}, {"abLocalCancel",22,local}, {"abQtCtors",12,local} };
+    static_assert(sizeof fields / sizeof *fields == sizeof abCache / sizeof *abCache, "combined test fields");
+    int scope = (ab[11] & 1024) ? local : legacy;
+    for (unsigned i = 0; i < sizeof fields / sizeof *fields; ++i) {
+      bool used = fields[i].scope == both || fields[i].scope == scope;
+      updateProperty(fields[i].name, used ? ab[fields[i].index] : 0, abCache[i]);
+    }
   }
 
   void probeBeat(unsigned now, int stop = 0)
@@ -525,7 +533,7 @@ public:
     else if (what == 2) carplay_show(v);
     else if (what == 3) {
       if (v == 1 && !screen_direct_status()) {
-        // B observes Qt normally but lets only a real DiPO swipe authorize routing.
+        // A physical press during the app-only slider test cancels it.
         bool passPress = !probeActive() || carplay_probe_note(PROBE_PRESS);
         pressed = true;
         released = false;
@@ -607,7 +615,7 @@ public:
         probe_identity id = probeIdentity();
         if (probeMode == PROBE_AB) fps_begin_ab();
         probeSyncId = false;
-        carplay_probe_begin(probeMode, testStarted, &id, abMouse.apiMask);
+        carplay_probe_begin(probeMode, testStarted, &id, abMouse.apiMask, abMouse.ctorRecord);
         readDisplay(id, 0, 0, liveDisplay, livePath);
         for (int i = 18; i < PATH_FIELDS; ++i) livePath[i] = 0;
         if (v > 1) carplay_probe_compare(&id, (v - 2) & 1023, (v - 2) >> 10, livePath + 18);

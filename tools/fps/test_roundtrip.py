@@ -35,7 +35,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27", b"CP28") else "01"
+    number = "001" if "update_n" in FORMATS[data[:4].decode()] else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -111,6 +111,129 @@ STEP_B_DIRECT = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
 
 
 class Protocol(unittest.TestCase):
+    def local_sample(self):
+        # CP29 uses two format bits and nine lookup bits. B is still waiting.
+        pages = Pages()
+        pages.add(one_page(b"CP29" + HEAD26[4:] + AB + bytes.fromhex("00 08 00 00 fe 1f")))
+        meta, (row,) = pages.unpack()
+        self.assertEqual(row["qt_api_mask"], 2047)
+        return meta, row
+
+    def test_cp29_local_only(self):
+        # Two pages, five samples. B receives all moves by 6s, then releases.
+        start = AB + bytes.fromhex("00 18 00 00 fe 1f fe 0a")  # 2047, 703 (all six, choice 2)
+        moves = bytes(31) + bytes.fromhex("00 00 1b a8 04 2a 02 28 e0 03 90 4e 2a")
+        release = bytes(31) + bytes.fromhex("00 00 25 c0 02 02 02 c4 5e 02")
+        header = struct.pack("<4s4BIhhI", b"CP29", 1, 0, 10, 5, 24, 100, 150, 1)
+        wire = header + start + STEP_A + moves + release + bytes(19) + bytes.fromhex("02 00 02") + bytes(14)
+        batch = Sessions()
+        for i in (2, 1, 1):
+            part = base64.b32encode(wire[CHUNK*(i-1):CHUNK*i]).decode().rstrip("=")
+            pages = batch.add(f"CP29:{zlib.crc32(wire):08X}:{i:03}:002:{part}")
+        self.assertFalse(batch.problem(pages))
+        meta, rows = pages.unpack()
+        self.assertEqual((meta["version"], meta["elapsed_ms"]), ("0.1.29", 10000))
+        self.assertEqual(FORMATS["CP29"][:260], FORMATS["CP28"][:260])
+        self.assertEqual(FORMATS["CP29"][260:264], ["qt_ctors", "qt_start_ms", "qt_end_ms", "qt_accepted"])
+        self.assertEqual(FORMATS["CP28"][260], "qt_reserved")
+        self.assertEqual(len(set(FORMATS["CP29"])), 280)
+        self.assertEqual([r["local_status"] for r in rows], [0, 0, 2, 3, 3])
+        last = rows[-1]
+        self.assertEqual(last["qt_ctors"], 703)
+        self.assertEqual([last[k] for k in FORMATS["CP29"][264:]],
+                         [3, 21, 1, 1, 20, 1, 0, 0, 0, 0, 0, 240, 0, 5000, 6050, 22])
+        self.assertEqual((last["probe_move_n"], last["qt_move_n"], last["probe_attempts"]), (20, 20, 0))
+        with TemporaryDirectory() as tmp:
+            path = export(pages, tmp)
+            html = path.read_text(encoding="utf-8")
+            with path.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as fp:
+                sample = list(csv.DictReader(fp))[-1]
+            self.assertEqual(json.loads(path.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
+            self.assertTrue(all(sample[k] == str(last[k]) for k in FORMATS["CP29"][248:]))
+            self.assertNotIn("qt_reserved", sample)
+            self.assertFalse(any(k.startswith(("panel_", "ce_")) for k in sample))
+        for label in ("CP29 · 0.1.29", "Qt + Local", "B · Local drag", "QMouseEvent 생성자",
+                      "QMouseEvent 생성자 6종", "선택된 생성자 · 2번 QFlags · QPointF 2개",
+                      "선택만으로 생성자 호출이나 아이폰 수신을 확인할 수 없습니다.",
+                      "5초 / 6.05초", "오른쪽 이동 240/240px", "해제 포함 수락 22/22회", "드래그를 완료했습니다",
+                      "운영체제나 아이폰으로 입력을 보내지", "시험 전체 관측값 · 로컬 위젯 제외",
+                      "<b>Qt</b> · 눌림 1회 · 이동 20회 · 해제 1회 · 취소 0회", "새 접촉 0건 · 전달 호출 0회"):
+            self.assertIn(label, html)
+        for old in ("SendInput", "NotifyTouchEvent", "직접 밀기", "패널 접촉", "panel_", "ce_hover_sent"):
+            self.assertNotIn(old, html)
+        self.assertIn("유효한 표본이 없어", render(meta, []))
+
+    def test_cp29_ctor_selection(self):
+        meta, row = self.local_sample()
+        self.assertEqual(row["qt_ctors"], 0)
+        self.assertIn("초기 CP29 기록", render(meta, [row]))
+        self.assertNotIn("선택된 생성자", render(meta, [row]))
+        # Missing destructor: discovery and selection still occur, with no dispatch.
+        labels = ("QFlags · QPointF 1개", "QFlags · QPointF 2개", "QFlags · QPointF 3개",
+                  "uint · QPointF 1개", "uint · QPointF 2개", "uint · QPointF 3개")
+        for found in range(64):
+            choice = next((i for i in (2, 3, 5, 6, 1, 4) if found & (1 << (i - 1))), 0)
+            mask = 2047 & ~64 if found else 2047 & ~96
+            packed = 512 | found | (choice << 6)
+            sample = dict(row, qt_status=4, qt_api_mask=mask, qt_ctors=packed)
+            with self.subTest(found=found):
+                validate_row(sample, "CP29")
+                html = render(meta, [sample])
+                self.assertIn("QMouseEvent 소멸자", html)
+                self.assertIn("누름·이동 요청 0회", html)
+                selected = f"{choice}번 {labels[choice - 1]}" if choice else "없음"
+                self.assertIn("선택된 생성자 · " + selected, html)
+                for bit, label in enumerate(labels):
+                    result = "찾음" if found & (1 << bit) else "찾지 못함"
+                    self.assertIn(f'{bit + 1}번 {label}</th><td>{result}</td>', html)
+                for other in set(range(8)) - {choice}:
+                    with self.assertRaises(ValueError):
+                        validate_row(dict(sample, qt_ctors=512 | found | (other << 6)), "CP29")
+        missing = dict(row, qt_api_mask=1536, qt_ctors=512)
+        validate_row(missing, "CP29")
+        self.assertIn("6번 uint · QPointF 3개</th><td>DLL 로드 실패로 조회 불가", render(meta, [missing]))
+        for mask, packed in ((2047, 511), (2047, 1024), (2047, 512), (2015, 703), (2045, 703)):
+            with self.subTest(mask=mask, packed=packed), self.assertRaises(ValueError):
+                validate_row(dict(row, qt_api_mask=mask, qt_ctors=packed), "CP29")
+
+    def test_cp29_stop_and_limits(self):
+        meta, row = self.local_sample()
+        stopped = dict(row, qt_api_mask=2015, qt_status=4, local_status=8, local_sent=5, local_down_n=1,
+                       local_move_n=4, local_cancel_n=1, local_delta_px=48, local_accepted=5,
+                       local_start_ms=5000, local_end_ms=5240)
+        validate_row(stopped, "CP29")
+        html = render(meta, [stopped])
+        for label in ("필수 항목 · QMouseEvent 생성자", "로컬 드래그 중단", "오른쪽 이동 48/240px",
+                      "0 / 0 / 0 / 0</td><td>1 / 4 / 0 / 1", "눌림 0회 · 이동 0회 · 해제 0회 · 취소 0회"):
+            self.assertIn(label, html)
+        self.assertNotIn("드래그를 완료했습니다", html)
+        for status in (0, 2, 5, 7, 8):
+            validate_row(dict(row, local_status=status, qt_api_mask=1536), "CP29")
+        for key in ("local_reserved_7", "local_reserved_8", "local_reserved_9", "local_reserved_10",
+                    "local_reserved_12", "qt_ctors"):
+            with self.subTest(field=key), self.assertRaises(ValueError):
+                validate_row({**row, key: 1}, "CP29")
+        for change in (dict(qt_api_mask=1023), dict(qt_api_mask=1535), dict(qt_api_mask=2048),
+                       dict(local_status=3), dict(local_status=1), dict(local_status=6), dict(local_status=9),
+                       dict(local_accepted=4), dict(local_up=1), dict(local_release_n=1, local_up=1, local_accepted=6),
+                       dict(local_down_n=0), dict(local_move_n=21), dict(local_sent=22), dict(local_sent=4),
+                       dict(local_delta_px=49), dict(local_cancel_n=2), dict(local_end_ms=4999)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**stopped, **change}, "CP29")
+
+    def test_cp29_cross_format_and_transitions(self):
+        head = b"CP29" + HEAD26[4:]
+        first = AB + bytes.fromhex("00 08 01 00 80 18 10")  # STOP and minimal Qt marker
+        two = head[:7] + bytes([2]) + head[8:] + first + bytes(31)
+        for wire in (head + AB + bytes.fromhex("00 08 00 00 fe 0f"), b"CP28" + head[4:] + first,
+                     two + bytes.fromhex("00 08 00 00 02"),  # mask changed
+                     two + bytes.fromhex("00 10 00 00 80 08"),  # prototype to detailed lookup
+                     two + bytes.fromhex("00 00 01 00 0b")):  # resumed after stop
+            with self.subTest(tail=wire[-8:]), self.assertRaises(ValueError):
+                pages = Pages()
+                pages.add(one_page(wire))
+                pages.unpack()
+
     def panel_sample(self):
         # Only the CP28 marker and lookup bits are set (missing ctor, x() double).
         pages = Pages()
@@ -721,7 +844,8 @@ class Protocol(unittest.TestCase):
 
     def test_probe_transport_limit(self):
         for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
-                                 ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287), ("CP28", 106016, 287)):
+                                 ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287),
+                                 ("CP28", 106016, 287), ("CP29", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -1463,7 +1587,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(pages.unpack(), self.check_record(scenario))
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 29)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 30)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1473,15 +1597,15 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 visit = name.startswith("probe_visit_") or name == "recordrecover25"
-                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27", "recordrecover28")
+                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27", "recordrecover28", "recordrecover29")
                 self.assertEqual(meta["requested_s"], 24 if visit else 10)
                 if ab:
                     if name.startswith("recordrecover"):
                         self.assertEqual(meta["version"], "0.1." + name[-2:])
                     elif "SENSUS_TEST_ROOT" in os.environ:
-                        self.assertIn(meta["version"], ("0.1.26", "0.1.27", "0.1.28"))
+                        self.assertIn(meta["version"], ("0.1.26", "0.1.27", "0.1.28", "0.1.29"))
                     else:
-                        self.assertEqual(meta["version"], "0.1.28")
+                        self.assertEqual(meta["version"], "0.1.29")
                 elif visit:
                     self.assertEqual(meta["version"], "0.1.25")
                 elif name.startswith("recordrecover"):
@@ -1505,7 +1629,37 @@ class RoundTrip(unittest.TestCase):
                         self.assertEqual((last["probe_mode"], last["probe_attempts"]), (5, 0))
                         self.assertIn("10초 A/B 시험", html)
                         self.assertNotIn("SendInput 미시도", html)
-                        if meta["version"] == "0.1.28":
+                        if meta["version"] == "0.1.29":
+                            self.assertIn("Qt + Local", html)
+                            self.assertIn("QMouseEvent 생성자", html)
+                            self.assertIn(f'오른쪽 이동 {last["local_delta_px"]}/240px', html)
+                            self.assertNotIn("SendInput", html)
+                            self.assertNotIn("NotifyTouchEvent", html)
+                            self.assertEqual(last["qt_api_mask"] & 1536, 1536)
+                            if last["qt_ctors"]:
+                                self.assertIn("QMouseEvent 생성자 6종", html)
+                                self.assertIn("선택된 생성자", html)
+                            else:
+                                self.assertIn("초기 CP29 기록", html)
+                            if name == "probe_ab_ctor_727":
+                                self.assertEqual((last["qt_api_mask"], last["qt_ctors"]), (1783, 765))
+                                self.assertIn("선택된 생성자 · 3번 QFlags · QPointF 3개", html)
+                            elif name == "probe_ab_ctor_none":
+                                self.assertEqual((last["qt_api_mask"], last["qt_ctors"]), (1751, 512))
+                                self.assertIn("선택된 생성자 · 없음", html)
+                            elif name == "probe_ab_recover29":
+                                self.assertEqual(last["qt_ctors"], 703)
+                                self.assertIn("선택된 생성자 · 2번 QFlags · QPointF 2개", html)
+                            if name in ("probe_ab_success", "probe_ab_missing_qt"):
+                                self.assertEqual((last["local_status"], last["local_delta_px"], last["local_accepted"]),
+                                                 (3, 240, 22))
+                                for key in ("down_n", "move_n", "release_n", "cancel_n", "contacts", "forwarded"):
+                                    self.assertEqual(last["probe_" + key], last["qt_" + key])
+                            if name == "probe_ab_missing_qt":
+                                self.assertEqual((last["qt_status"], last["qt_api_mask"] & 32), (4, 0))
+                            if name in ("probe_ab_stop_local", "recordrecover29"):
+                                self.assertEqual((last["local_status"], last["local_cancel_n"]), (8, 1))
+                        elif meta["version"] == "0.1.28":
                             self.assertIn("QMouseEvent 생성자", html)
                             self.assertIn("NotifyTouchEvent", html)
                             self.assertIn(f'전달 판단에서 제외한 Qt 누름 알림 {last["panel_withheld"]}회', html)

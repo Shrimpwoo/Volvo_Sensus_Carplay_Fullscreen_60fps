@@ -627,11 +627,11 @@ tap("testArm"); did("cancel an armed touch trial", (4, 0))
 tell(testState=0, probeMode=0)
 tap("probeEntry"); did("new check after cancelling manual", (10, 1))
 preflight(0); tap("probeAB"); tap("probeParked")
-look("Touch test - Qt and DiPO")
+look("Touch test - Qt and Local")
 tap("probeArm"); did("arm only the requested trial", (8, 5))
 tell(testState=1, probeMode=5)
 look("Touch test - armed")
-tap("testBack"); check("arm status is visible outside the panel", "Qt + DiPO armed" in says())
+tap("testBack"); check("arm status is visible outside the panel", "Qt + Local armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42, testElapsed=0)
 wait(550); did("connecting never starts an armed touch trial")
 look("Touch test - hold")
@@ -1016,7 +1016,7 @@ check_qr("qrNext", 2); check_qr("qrNext", 3)
 check("review before leaving", "Last page" in part("qrGuide").property("text"))
 look("One visit - QR")
 
-# CP28 explicitly combines a Qt check with a physical swipe in B.
+# CP29 keeps A's Qt check and drives B's local track from app state alone.
 tap("testBack"); tap("probeEntry")
 did("A/B setup starts with the existing read-only check", (10, 1))
 preflight(3, flags=30, route=2, size=(1, 1))
@@ -1024,15 +1024,16 @@ check("A/B appears first but never defaults to automatic motion",
       part("probeAB").x() < part("probeVisit").x() and panel.property("probeChoice") == 4)
 tap("probeParked"); tap("probeAB"); tap("probeArm")
 did("switching to A/B cannot reuse another selection's consent")
-check("Qt and DiPO setup distinguishes automatic dispatch and the physical swipe",
+check("the setup distinguishes the Qt check from the hands-off local drag",
       not probe_arm.isEnabled() and panel.property("probeChoice") == 5 and not part("probeInfo").isVisible()
-      and "Qt API" in probe_text("Result") and "Wait for B" in probe_text("Outcome")
+      and "Qt API" in probe_text("Result") and "Hands off" in probe_text("Outcome")
+      and "in this app" in probe_text("Outcome")
       and "2 s" in probe_text("PlanA") and "Auto left" in probe_text("PlanA")
-      and "5–10 s" in probe_text("PlanB") and "DiPO" in probe_text("PlanB") and "Swipe right once" in probe_text("PlanB")
-      and "Hands off" in probe_text("Guide") and "STOP" in probe_text("Guide"))
+      and "5 s" in probe_text("PlanB") and "Auto right" in probe_text("PlanB") and "240 px" in probe_text("PlanB")
+      and "slider" in probe_text("Guide") and "STOP" in probe_text("Guide"))
 tap("probeParked"); look("AB - setup")
-check("parked Qt and DiPO is available with 1 by 1 metrics",
-      probe_arm.isEnabled() and probe_arm.property("label") == "Arm Qt + DiPO")
+check("parked Qt and Local is available with 1 by 1 metrics",
+      probe_arm.isEnabled() and probe_arm.property("label") == "Arm Qt + Local")
 tap("testBack"); tap("probeEntry")
 check("back clears A/B and consent", panel.property("probeChoice") == 4 and not probe_arm.isEnabled())
 preflight(3, flags=30, route=2, size=(1, 1))
@@ -1040,9 +1041,9 @@ tap("probeAB"); tap("probeParked"); tap("probeArm")
 did("A/B arms only after fresh confirmation", (10, 1), (8, 5))
 tell(testDuration=10, probeMode=5, testElapsed=0, probeState=0, probeReason=0, testState=1)
 check("A/B armed state explains the hold and allows cancellation",
-      "Qt + DiPO" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
+      "Qt + Local" in part("testHint").property("text") and "1.2 s" in part("testHint").property("text") and arm.isEnabled())
 tap("testBack")
-check("the disconnected screen names the armed test", "Qt + DiPO armed" in says())
+check("the disconnected screen names the armed test", "Qt + Local armed" in says())
 tell(car=2, live=2, pictureWidth=748, pictureHeight=856, videoFps=42)
 wait(550); look("AB - hold")
 check("the live map requires a deliberate local start",
@@ -1053,13 +1054,18 @@ hold_up(); did("A/B starts on release without a point report", (9, 1))
 tell(testState=2, probeState=1)
 ab_timer = part("probeABTimer")
 ab_badge = part("probeBadge")
+local_view, knob = part("localDragView"), part("localDragKnob")
 
 
-def check_ab_cue(title, seconds, cue="Hands off"):
-    check(title + " fits with timer and STOP",
-          title in probe_text("Phase") and ab_timer.isVisible() and probe_text("ABTimer") == "%s · %d s left" % (cue, seconds)
+def check_ab_cue(title, seconds, *, pixels=None):
+    local = pixels is not None
+    expected = "%s · %d px · %d s" % (title, pixels, seconds) if local else title
+    check(expected + " fits the badge with STOP available",
+          probe_text("Phase") == expected and local_view.isVisible() == local and ab_timer.isVisible() != local
+          and (local or probe_text("ABTimer") == "Hands off · %d s left" % seconds)
           and part("probeActionLabel").property("text") == "STOP" and all(
-              ab_badge.boundingRect().contains(item.mapRectToItem(ab_badge, item.boundingRect())) for item in (phase, ab_timer)),
+              ab_badge.boundingRect().contains(item.mapRectToItem(ab_badge, item.boundingRect()))
+              for item in (phase, local_view if local else ab_timer)),
           (probe_text("Phase"), probe_text("ABTimer")))
 
 
@@ -1075,39 +1081,105 @@ tell(abQtStatus=4)
 check_ab_cue("A · Qt · No API", 7)
 tell(testElapsed=4)
 check_ab_cue("B · Get ready", 6)
-QTest.mouseMove(view, hold_point)
-tell(testElapsed=5, abCeStatus=2, probeState=2)
-check_ab_cue("B · Swipe right once", 5, "Center, then lift")
-look("AB - panel cue")
-QTest.mouseMove(view, QPoint(264, 484))
-QTest.mouseMove(view, QPoint(300, 484))
-did("B does not report hover coordinates")
-QTest.mousePress(view, Qt.LeftButton, Qt.NoModifier, QPoint(264, 484))
-QTest.mouseMove(view, QPoint(504, 484))
-tell(abCeDown=1, abCeForwarded=1, testElapsed=6)
-check_ab_cue("B · Swipe right and lift", 4, "Center, then lift")
-QTest.mouseRelease(view, Qt.LeftButton, Qt.NoModifier, QPoint(504, 484))
-did("B reports only physical press and release to the shell", (3, 1), (3, 0))
-tell(abCeRelease=1, testElapsed=9, probeState=3)
-check_ab_cue("B · Watch map", 1)
-look("AB - panel")
+tell(testElapsed=5, abCeStatus=2, abCeDown=1, abCeSent=1, abLocalPixels=0, probeState=2)
+origin = knob.x()
+for moves, second in ((0, 5), (10, 5), (20, 6)):
+    pixels = moves * 12
+    tell(abCeMove=moves, abCeSent=moves + 1, abLocalPixels=pixels, testElapsed=second)
+    check_ab_cue("B · Local drag", 10 - second, pixels=pixels)
+    check("the local knob tracks %d px without a physical swipe" % pixels,
+          knob.isVisible() and knob.x() == origin + pixels
+          and local_view.boundingRect().contains(knob.mapRectToItem(local_view, knob.boundingRect())))
+    if moves == 10: look("AB - local drag")
+tell(abCeStatus=3, abCeRelease=1, abCeUp=1, testElapsed=9, probeState=3)
+check_ab_cue("B · Local done", 1, pixels=240)
+check("the local track holds its final position after release",
+      knob.isVisible() and knob.x() == origin + 240)
+look("AB - local complete")
+did("the automatic B animation sends no touch, coordinate or direction commands")
 hold_down(); did("STOP immediately interrupts A/B", (9, 0))
 hold_up(); did("STOP cannot start another trial")
 tell(probeState=6, probeReason=6)
-check("aborted A/B hides the live cue", "Stopped (6)" in probe_text("Phase") and not ab_timer.isVisible())
+check("aborted A/B hides the timer and the local track",
+      "Stopped (6)" in probe_text("Phase") and not ab_timer.isVisible() and not local_view.isVisible())
 QTest.mouseMove(view, QPoint(264, 484))
 did("an aborted test cannot report any more hover points")
 tell(probeMode=0, testState=3)
-check("saving A/B waits for disk status", notice.isVisible() and "Saving" in notice.property("text"))
+check("saving A/B waits for disk status", notice.isVisible() and "Saving" in notice.property("text")
+      and not local_view.isVisible())
 tell(testState=0)
 check("an earlier One visit result cannot report A/B saved", "Check results" in notice.property("text"))
-tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=9300, resultSamples=9,
-     abQtStatus=3, abCeStatus=8,
-     abQtSent=21, abQtUp=1, abQtDown=1, abQtMove=20, abQtRelease=1, abQtForwarded=22,
-     abCeSent=21, abCeUp=1, abCeDown=1, abCeMove=18, abCeRelease=1, abCeForwarded=20, abCeHover=0)
+tell(resultProbeMode=5, resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=5500, resultSamples=5,
+     abQtMask=1536, abQtStatus=4, abCeStatus=8, abCeSent=11, abCeDown=1, abCeMove=10, abCeRelease=0,
+     abCeUp=0, abLocalPixels=120, abLocalCancel=1)
 check("a partial A/B result has the unplug cue", "Partial saved" in notice.property("text"))
 tell(car=1, live=0, pictureWidth=0, pictureHeight=0, videoFps=-1, resultProbeAttempts=-1)
-tap("fpsTest"); look("AB - stopped")
+tap("fpsTest"); look("Qt and Local - stopped")
+check("a stopped CP29 result keeps the reason and QR",
+      "Qt + Local" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail") and qr.isEnabled())
+tap("probeInfo"); look("Qt and Local - cancelled")
+check("cancelling records progress without a release",
+      [probe_text("LocalValue%d" % i) for i in range(8)] == ["Stopped", "11 / 21", "1", "10", "0", "1", "120 px", "No"])
+tell(resultProbeState=4, resultProbeReason=0, resultPartial=0, resultSamples=10, resultMs=10000,
+     abCeStatus=3, abCeSent=21, abCeMove=20, abCeRelease=1, abCeUp=1, abLocalPixels=240, abLocalCancel=0)
+look("Qt and Local - details")
+check("B can finish locally without A's Qt APIs",
+      part("probePanelDetails").isVisible() and not part("probeABDetails").isVisible()
+      and not part("probeQtCtors").isVisible()
+      and [probe_text("QtApi%d" % i) for i in range(9)] == ["Missing"] * 3 + ["—"] * 6
+      and [probe_text("LocalValue%d" % i) for i in range(9)] ==
+      ["Done", "21 / 21", "1", "20", "1", "0", "240 px", "Yes", "App only"]
+      and "1 / 20 / 1" in probe_text("PanelLine2") and "No input goes to the phone" in probe_text("PanelLine3"))
+
+# The CP29 extension records six QMouseEvent lookups and the shell's choice.
+def ctor_results():
+    return [probe_text("QtCtor%d" % i) for i in range(6)]
+
+
+tell(abQtCtors=512)
+check("without Qt5Gui the six constructors are untested",
+      part("probeQtCtors").isVisible() and ctor_results() == ["—"] * 6
+      and probe_text("QtCtorChoice").endswith("None"))
+tell(abQtMask=1536 | 7 | 8 | 64 | 256)
+look("Qt and Local - missing constructors")
+check("six absent exports are different from an absent library",
+      ctor_results() == ["Missing"] * 6 and probe_text("QtApi5") == "Missing"
+      and probe_text("QtCtorChoice").endswith("None"))
+check("constructor rows distinguish the two flag types",
+      [probe_text("QtCtorType%d" % i) for i in range(2)] == ["QFlags", "uint"])
+for choice, label in enumerate(("QFlags · 1 point", "QFlags · 2 points", "QFlags · 3 points",
+                                "uint · 1 point", "uint · 2 points", "uint · 3 points"), 1):
+    tell(abQtMask=1536 | 2 | 32, abQtCtors=512 | (choice << 6) | (1 << (choice - 1)))
+    check(label + " can be selected even when other APIs prevent sending",
+          ctor_results() == ["Found" if i == choice else "Missing" for i in range(1, 7)]
+          and probe_text("QtCtorChoice") == "Selected    " + label
+          and probe_text("QtApi5") == "Found" and "No API" in probe_text("Outcome"))
+look("Qt and Local - selected but unavailable")
+tell(abQtMask=2047, abQtCtors=512 | (2 << 6) | 63, abQtStatus=3, abQtSent=21, abQtUp=1,
+     abQtDown=1, abQtMove=20, abQtRelease=1, abQtContacts=1, abQtForwarded=22)
+look("Qt and Local - all constructors")
+check("the selected constructor, observed A counts and B slider remain separate",
+      ctor_results() == ["Found"] * 6 and probe_text("QtCtorChoice").endswith("QFlags · 2 points")
+      and "1 / 20 / 1" in probe_text("PanelLine0") and "contacts  1" in probe_text("PanelLine1")
+      and "Forward calls  22" in probe_text("PanelLine1") and probe_text("LocalValue6") == "240 px")
+tell(abQtMask=1536, abQtCtors=0, abQtStatus=4, abQtSent=0, abQtUp=0,
+     abQtDown=0, abQtMove=0, abQtRelease=0, abQtContacts=0, abQtForwarded=0)
+check("the original CP29 layout returns without stale lookup results",
+      not part("probeQtCtors").isVisible() and "No input goes to the phone" in probe_text("PanelLine3"))
+tap("testBack"); look("Qt and Local - result")
+check("A and B have independent results", "No API" in probe_text("Outcome") and "B · Local" in probe_text("Outcome")
+      and "Done" in probe_text("Outcome") and "App only" in probe_text("ResultDetail")
+      and "240 px" in probe_text("ResultDetail") and "20 moves" in probe_text("ResultDetail"))
+did("viewing local evidence sends no commands")
+check_qr("testQr", 1)
+tap("testBack")
+
+# Saved CP26, CP27 and CP28 records must retain their original B semantics.
+tell(resultProbeState=6, resultProbeReason=6, resultPartial=1, resultMs=9300, resultSamples=9,
+     abQtMask=0, abQtStatus=3, abCeStatus=8,
+     abQtSent=21, abQtUp=1, abQtDown=1, abQtMove=20, abQtRelease=1, abQtForwarded=22,
+     abCeSent=21, abCeUp=1, abCeDown=1, abCeMove=18, abCeRelease=1, abCeForwarded=20, abCeHover=0)
+look("AB - stopped")
 check("stopped A/B preserves counts and the reason",
       "A/B test" in probe_text("Result") and "Stop pressed" in probe_text("ResultDetail")
       and "A · Qt" in probe_text("Outcome") and "B · CE" in probe_text("Outcome") and qr.isEnabled())
@@ -1155,6 +1227,7 @@ tap("probeInfo")
 look("Qt and DiPO - missing ctor")
 check("CP28 shows individual Qt APIs and library availability",
       part("probePanelDetails").isVisible() and not part("probeABDetails").isVisible()
+      and not part("probeQtCtors").isVisible()
       and [probe_text("QtApi%d" % i) for i in range(9)] ==
       ["Found", "Found", "Found", "Found", "Missing", "Missing", "Found", "Missing", "Found"])
 check("DiPO readiness and manual evidence are independent of missing Qt",

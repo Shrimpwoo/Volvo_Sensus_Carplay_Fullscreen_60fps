@@ -2047,7 +2047,7 @@ def record_rows(seconds, expected=b"CP20"):
               and r[111] <= min(r[107], r[109] * r[108]) and r[110] + r[111] <= r[93]
               for r in valid), [(r[30:32], r[92:]) for r in valid[:2]])
     check("gaps only carry a duration", all(r[1:] == (-1,) * (RECORD_WIDTH[magic] - 1) for r in rows if r[0] > 2500))
-    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26"):
+    if magic in (b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27"):
         check("raw skip reasons reproduce the rounded skip rate",
               all((sum(r[122:126])*1000 + r[0]//2) // r[0] == r[20] for r in valid),
               [(r[0], r[20], r[122:126]) for r in valid[:2]])
@@ -2268,7 +2268,7 @@ recordrecover13 = recordrecover14 = recordrecover
 
 
 RECORD_WIDTH = {b"CP16": 80, b"CP17": 80, b"CP18": 96, b"CP19": 112, b"CP20": 152, b"CP21": 168,
-                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280}
+                b"CP22": 176, b"CP23": 224, b"CP24": 248, b"CP25": 280, b"CP26": 280, b"CP27": 280}
 
 
 def recordrecover16():

@@ -218,8 +218,8 @@ def validate_visit_transition(prev, row):
     require(all(prev[k] <= row[k] for k in ROUTE_COUNTS))
 
 
-def validate_ab(row):
-    """CP26 counts dispatch, local Qt events and DiPO observations separately."""
+def validate_ab(row, fmt):
+    """CP26 and CP27 count dispatch, local Qt events and DiPO observations separately."""
     require(not any(row[k] for k in START_FIELDS + MANUAL_FIELDS + ["probe_start_ms", "probe_end_ms"]))
     require(all(row[k] >= 0 for k in AB_FIELDS))
     for p in AB_METHODS:
@@ -229,7 +229,10 @@ def validate_ab(row):
         status = row[p + "status"]
         require(status < len(AB_STATUS) and (p == "qt_" or status != 10))
         require(sent <= 21 and up <= 1 and seen <= hover <= (0 if p == "qt_" else 2))
-        require(p == "qt_" or not sent or seen == 2)
+        if fmt == "CP27":
+            require(hover == 0 and status not in (1, 6))
+        else:
+            require(p == "qt_" or not sent or seen == 2)
         require(not up or sent)
         require(status != 3 or (sent == 21 and up == 1))
         require(row[p + "accepted"] <= sent + up + hover)
@@ -248,9 +251,9 @@ def validate_ab_transition(prev, row):
 def validate_probe(row, fmt):
     """The probe has its own cumulative counters, independent of Qt per-window rates."""
     require(all(row[k] >= 0 for k in PROBE_FIELDS))
-    if fmt == "CP26":
+    if fmt in ("CP26", "CP27"):
         require(row["probe_mode"] == 5)
-        validate_ab(row)
+        validate_ab(row, fmt)
     elif fmt == "CP25":
         require(row["probe_mode"] == 4 and row["probe_state"] in (2, 3, 4, 6))
         validate_visit(row)
@@ -402,7 +405,7 @@ class Pages:
                             require(row["live_ms"] >= last_probe["live_ms"], "연결 후 조회 시각이 역행했습니다.")
                         if self.fmt == "CP25":
                             validate_visit_transition(last_probe, row)
-                        elif self.fmt == "CP26":
+                        elif self.fmt in ("CP26", "CP27"):
                             validate_ab_transition(last_probe, row)
                         if "coord_flags" in row:
                             fixed = COORD_FIELDS[:21] if row["probe_mode"] in (1, 5) else START_FIELDS
@@ -485,7 +488,7 @@ def read_file(name, hz=4):
     if path.suffix.lower() in VIDEO_EXTENSIONS:
         return scan_clip(path, hz)
     if path.suffix.lower() == ".txt":
-        # CP25 and CP26 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
+        # CP25 through CP27 can use 287 lines of 614 characters plus CRLF and a UTF-8 BOM.
         require(path.stat().st_size <= 180 * 1024, "텍스트 파일이 너무 큽니다.")
         return path.read_text(encoding="utf-8-sig").split()
     from PIL import Image

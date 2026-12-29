@@ -263,7 +263,7 @@ def _probe_input(r):
     return status
 
 
-def _probe_dependencies(rows):
+def _probe_dependencies(rows, fmt):
     """CP21 grouped flags cannot identify exactly which dependency was missing."""
     r = rows[-1]
     caps = r["probe_caps"]
@@ -299,8 +299,10 @@ def _probe_dependencies(rows):
     if r["probe_mode"] == 3:
         gates = '<p>자동 입력용 대상 검사는 실행하지 않습니다. 위 표는 별도로 조회한 결과입니다.</p>'
     elif r["probe_mode"] == 5:
+        detail = ("B는 포인터 이동을 미리 확인하지 않고 누름부터 시도합니다." if fmt == "CP27" else
+                  "B의 누름 전 위치 확인 결과는 위 표에 있습니다.")
         gates = ('<p>화면 크기의 통과 여부는 기존 Auto single drag의 기준입니다. A/B 시험은 앱 창과 '
-                 '소유 스레드, 앱 내부 크기를 따로 확인합니다. B의 누름 전 위치 확인 결과는 위 표에 있습니다.</p>')
+                 f'소유 스레드, 앱 내부 크기를 따로 확인합니다. {detail}</p>')
     return (
         '<div class="transfer"><h3>자동 입력 사전 검사</h3>'
         f'<p>화면 크기 {geometry} · 창 확인 경로 {PROBE_ROUTES[r["probe_route"]]}{conflict}</p>'
@@ -680,9 +682,11 @@ def _visit_gaps(data):
         '<p class="foot interactive">표본별 최장 공백의 종료 시각을 누르면 해당 표본의 세부 기록을 볼 수 있습니다.</p></section>')
 
 
-def _ab_summary(r):
+def _ab_summary(r, fmt):
     """Compare the two final snapshots without inferring delivery to the phone."""
-    labels = ("상태", "시작 / 종료", "누르기 전 이동 시도 / 확인", "누름·이동 시도 / 해제 수락", "API 수락",
+    legacy = fmt == "CP26"
+    hover_label = ("누르기 전 이동 시도 / 확인",) if legacy else ()
+    labels = ("상태", "시작 / 종료", *hover_label, "누름·이동 시도 / 해제 수락", "API 수락",
               "Qt 누름 / 이동 / 해제 / 취소", "DiPO 접촉 / 전달 호출", "DiPO 반환 0 / 그 외", "관측 결과")
 
     def method(p):
@@ -701,10 +705,15 @@ def _ab_summary(r):
         else:
             evidence = "Qt 이동과 DiPO 호출 관측"
         times = " / ".join(_seconds(r[p + k]) if r[p + k] else _DASH for k in ("start_ms", "end_ms"))
-        return (f"{status} · {AB_STATUS[status]}", times, f'{r[p + "hover_sent"]} / {r[p + "hover_seen"]}',
+        hover = (f'{r[p + "hover_sent"]} / {r[p + "hover_seen"]}',) if legacy else ()
+        return (f"{status} · {AB_STATUS[status]}", times, *hover,
                 f"{sent} / {up}", f'{r[p + "accepted"]}건', f"{down} / {move} / {release} / {cancel}",
                 f'{r[p + "contacts"]} / {r[p + "forwarded"]}', f'{r[p + "zero_n"]} / {r[p + "nonzero_n"]}', evidence)
 
+    note = ("누르기 전 이동과 해제까지 포함해 Qt 이벤트 전달 함수가 true를 반환한 횟수 또는 Windows CE가 입력을 "
+            "수락한 횟수입니다. B는 누르기 전 이동 두 건을 모두 확인해야 누름을 시도합니다." if legacy else
+            "해제를 포함해 Qt 이벤트 전달 함수가 true를 반환한 횟수 또는 Windows CE가 수락한 입력 수입니다. "
+            "B는 사전 이동 없이 누름부터 시도합니다. B의 누름·이동 시도가 1 이상이면 누름을 요청했습니다.")
     body = "".join(f'<tr><th scope="row">{label}</th><td>{qt}</td><td>{ce}</td></tr>'
                    for label, qt, ce in zip(labels, *(method(p) for p in AB_METHODS)))
     return (
@@ -714,15 +723,14 @@ def _ab_summary(r):
         '<p class="foot">열 제목의 시각과 방향은 예정된 동작입니다. Qt 이벤트는 발생 시각, DiPO는 접촉 시작 시각이 '
         '6초 전이면 A, 이후면 B에 집계합니다. 다른 접촉이나 늦게 도착한 이벤트가 섞일 수 있습니다.</p>'
         '<p class="foot">누름과 이동은 거절된 시도도 포함합니다. 해제 수락은 1이면 확인, 0이면 미확인입니다. '
-        'API 수락은 누르기 전 이동과 해제까지 포함해 Qt 이벤트 전달 함수가 true를 반환한 횟수 또는 Windows CE가 입력을 '
-        '수락한 횟수입니다. B는 누르기 전 이동 두 건을 모두 확인해야 누름을 시도합니다.</p>'
+        f'API 수락은 {note}</p>'
         '<p id="verdict" class="notice">실제 지도 이동을 화면에서 확인하세요. 전송 종료, Qt 이벤트와 DiPO 호출이 '
         '모두 기록돼도 아이폰 수신 여부는 미확인입니다. 두 방향에서 관찰한 반응을 각각 대조하세요.</p></div>')
 
 
 def _probe_summary(rows, incomplete, fmt):
     """Use the last valid snapshot. Repeated counters are not per-window samples."""
-    ab, visit = fmt == "CP26", fmt == "CP25"
+    ab, visit = fmt in ("CP26", "CP27"), fmt == "CP25"
     cp23 = "live_mask" in FORMATS[fmt]
     title = '<section id="probe"><h2>10초 터치 시험'
     if not rows:
@@ -792,7 +800,7 @@ def _probe_summary(rows, incomplete, fmt):
         warnings.append("실제 지도 이동을 화면에서 확인하세요. QR만으로 아이폰의 입력 수신이나 지도 반응을 확정할 수 없습니다.")
     warning = f'<p class="notice">{" ".join(warnings)}</p>' if warnings else ""
     if ab:
-        diagnosis = _ab_summary(r)
+        diagnosis = _ab_summary(r, fmt)
         totals = '<h3>시험 전체 관측값</h3>'
     else:
         diagnosis = (_visit_summary(rows) if visit else "") + (_coordinate_verdict(rows) if cp24 else "")
@@ -807,7 +815,7 @@ def _probe_summary(rows, incomplete, fmt):
         f'{warning}'
         f'{_coordinate_summary(rows) if cp24 else ""}'
         f'{_display_summary(rows) if cp23 else ""}'
-        f'{_probe_dependencies(rows)}'
+        f'{_probe_dependencies(rows, fmt)}'
         f'<div class="transfer">{conditions}</div>'
         '<p class="foot">횟수는 시험 시작 후 마지막 유효 구간까지의 누적값입니다. 시각은 시험 시작 기준이며 '
         '— 는 관측하지 못한 값입니다. 전달 호출은 차량에서 시도한 횟수입니다. '

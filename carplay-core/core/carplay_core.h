@@ -147,9 +147,8 @@ void carplay_probe_tick(unsigned now, int stop_reason);
 /* Only the GUI can dispatch to the local QQuickView. The C scheduler owns the fixed route. */
 typedef int (*ab_dispatch)(void *ctx, int type, int x, int y);
 void carplay_ab_tick(unsigned now, int stop_reason, ab_dispatch send, void *ctx);
-void carplay_ab_hover(int x, int y);
 void carplay_probe_direction(int bit);
-void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 or 32 CP26 fields */
+void carplay_probe_snapshot(int *fields, int *visit);   /* CP22, 24 fields + optional 14 CP25 or 32 CP26/CP27 fields */
 void carplay_probe_finish(void);
 
 /* ---- the log: <data>out\view-NNNN.log, of the last three runs. %d %u %x %s %c, and %S for 16-bit text ---- */

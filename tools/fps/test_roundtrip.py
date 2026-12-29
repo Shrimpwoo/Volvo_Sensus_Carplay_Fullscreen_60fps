@@ -35,7 +35,7 @@ def altered(text):
 
 def one_page(data):
     code = base64.b32encode(data).decode().rstrip("=")
-    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26") else "01"
+    number = "001" if data[:4] in (b"CP19", b"CP20", b"CP21", b"CP22", b"CP23", b"CP24", b"CP25", b"CP26", b"CP27") else "01"
     return f"{data[:4].decode()}:{zlib.crc32(data):08X}:{number}:{number}:{code}"
 
 
@@ -105,27 +105,46 @@ STEP_B = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
           + bytes.fromhex("00 00 bf ff 06 2a 02 02 28 02 02 04 02 02 04 04 e0 5d 80 64 30"))
 
 
+# Same B drag with no hover fields on the wire and 22 accepted events.
+STEP_B_DIRECT = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
+                 + bytes.fromhex("00 00 bf e7 06 2a 02 02 28 02 02 04 02 02 e0 5d 80 64 2c"))
+
+
 class Protocol(unittest.TestCase):
     def test_cp26_ab(self):
-        header = struct.pack("<4s4BIhhI", b"CP26", 1, 0, 10, 5, 24, 100, 150, 1)
-        wire = (header + AB + bytes(4) + STEP_A + bytes(35) + STEP_B +
+        self.check_ab("CP26", STEP_B, 24)
+
+    def test_cp27_ab(self):
+        self.check_ab("CP27", STEP_B_DIRECT, 22)
+
+    def check_ab(self, fmt, step_b, accepted):
+        header = struct.pack("<4s4BIhhI", fmt.encode(), 1, 0, 10, 5, 24, 100, 150, 1)
+        wire = (header + AB + bytes(4) + STEP_A + bytes(35) + step_b +
                 bytes(19) + bytes.fromhex("02 00 02") + bytes(14))
         key = f"{zlib.crc32(wire):08X}"
         self.assertLess(CHUNK, len(wire))
         batch = Sessions()
         for i in (2, 1, 2):
             part = base64.b32encode(wire[CHUNK*(i-1):CHUNK*i]).decode().rstrip("=")
-            pages = batch.add(f"CP26:{key}:{i:03}:002:{part}")
+            pages = batch.add(f"{fmt}:{key}:{i:03}:002:{part}")
         self.assertFalse(batch.problem(pages))
         meta, rows = pages.unpack()
-        self.assertEqual((meta["version"], len(FORMATS["CP26"]), meta["elapsed_ms"]), ("0.1.26", 280, 10000))
-        self.assertEqual(FORMATS["CP26"][:248], FORMATS["CP24"])
-        self.assertEqual(len(set(FORMATS["CP26"])), 280)
+        self.assertEqual((meta["version"], len(FORMATS[fmt]), meta["elapsed_ms"]), ("0.1." + fmt[2:], 280, 10000))
+        self.assertEqual(FORMATS[fmt][:248], FORMATS["CP24"])
+        self.assertEqual(len(set(FORMATS[fmt])), 280)
         self.assertEqual([r["qt_status"] for r in rows], [0, 3, 3, 3, 3])
         self.assertEqual([r["ce_status"] for r in rows], [0, 0, 0, 3, 3])
         last = rows[-1]
         self.assertEqual((last["probe_mode"], last["probe_state"], last["probe_attempts"]), (5, 4, 0))
-        self.assertEqual((last["qt_accepted"], last["ce_accepted"]), (22, 24))
+        self.assertEqual((last["qt_accepted"], last["ce_accepted"]), (22, accepted))
+        if fmt == "CP27":
+            self.assertEqual((last["ce_sent"], last["ce_up"], last["ce_hover_sent"], last["ce_hover_seen"]),
+                             (21, 1, 0, 0))
+            with self.assertRaises(ValueError):
+                validate_row(last, "CP26")
+        else:
+            with self.assertRaises(ValueError):
+                validate_row(last, "CP27")
         self.assertEqual((last["qt_start_ms"], last["qt_end_ms"], last["ce_start_ms"], last["ce_end_ms"]),
                          (2000, 2400, 6000, 6400))
         with TemporaryDirectory() as tmp:
@@ -134,18 +153,38 @@ class Protocol(unittest.TestCase):
             with path.with_name("samples.csv").open(encoding="utf-8-sig", newline="") as fp:
                 samples = list(csv.DictReader(fp))
             self.assertEqual(json.loads(path.with_name("record.json").read_bytes()), dict(meta=meta, rows=rows))
-            self.assertTrue(all(samples[-1][k] == str(last[k]) for k in FORMATS["CP26"][248:]))
+            self.assertTrue(all(samples[-1][k] == str(last[k]) for k in FORMATS[fmt][248:]))
             self.assertNotIn("visit_counts_0", samples[-1])
-        for label in ("CP26 · 0.1.26", "10초 A/B 시험", "A · Qt · 2초 왼쪽", "B · SendInput · 6초 오른쪽",
+        if fmt == "CP27":
+            self.assertIn("사전 이동 없이 누름부터", html)
+            self.assertNotIn("누르기 전 이동", html)
+        else:
+            self.assertIn("누르기 전 이동 시도 / 확인", html)
+        for label in (f"{fmt} · {meta['version']}", "10초 A/B 시험", "A · Qt · 2초 왼쪽", "B · SendInput · 6초 오른쪽",
                       "Qt 이동 관측 · DiPO 호출 없음", "Qt 이동과 DiPO 호출 관측", "아이폰 수신 여부는 미확인",
-                      "22건</td><td>24건", "1 / 20 / 1 / 0", "0 / 0</td><td>1 / 2", "6초 / 6.4초",
+                      f"22건</td><td>{accepted}건", "1 / 20 / 1 / 0", "0 / 0</td><td>1 / 2", "6초 / 6.4초",
                       "새 접촉 1건 · 전달 호출 2회", 'id="coordinates"', 'id="display"', 'id="ab"'):
             self.assertIn(label, html)
         for label in ("SendInput 미시도", "One visit", "수동 기준", "첫 지도 누름", "visit_counts_0"):
             self.assertNotIn(label, html)
         for status, label in enumerate(AB_STATUS):
+            if fmt == "CP27" and status in (1, 6):
+                continue
             self.assertIn(f"{status} · {label}", render(meta, [dict(last, qt_status=status)]))
         self.assertIn("유효한 표본이 없어 두 방식", render(meta, []))
+
+    def test_cp27_direct_down_without_feedback(self):
+        pages = Pages()
+        pages.add(one_page(b"CP27" + HEAD26[4:] + AB + bytes(4)))
+        _, (row,) = pages.unpack()
+        # A first SendInput request may be rejected, or accepted with no Qt event.
+        for status, accepted in ((7, 0), (2, 1)):
+            validate_row(dict(row, ce_status=status, ce_sent=1, ce_accepted=accepted), "CP27")
+        for change in (dict(ce_hover_sent=1), dict(ce_hover_seen=1), dict(qt_hover_sent=1),
+                       dict(ce_status=1), dict(ce_status=6), dict(qt_status=1), dict(qt_status=6),
+                       dict(ce_status=3, ce_sent=21, ce_up=1, ce_accepted=23)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate_row({**row, **change}, "CP27")
 
     def test_cp26_reject_cross_format_and_bad_snapshots(self):
         pages = Pages()
@@ -645,7 +684,7 @@ class Protocol(unittest.TestCase):
 
     def test_probe_transport_limit(self):
         for fmt, size, total in (("CP21", 63666, 173), ("CP22", 66691, 181), ("CP23", 84841, 230), ("CP24", 93916, 254),
-                                 ("CP25", 106016, 287), ("CP26", 106016, 287)):
+                                 ("CP25", 106016, 287), ("CP26", 106016, 287), ("CP27", 106016, 287)):
             with self.subTest(fmt=fmt):
                 self.check_probe_transport(fmt, size, total)
 
@@ -1387,7 +1426,7 @@ class RoundTrip(unittest.TestCase):
             self.assertEqual(pages.unpack(), self.check_record(scenario))
 
     def test_probe_recordings(self):
-        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25, 26)]
+        scenarios = sorted(ROOT.glob("probe_*/pages")) + [ROOT / f"recordrecover{v}/pages" for v in range(21, 28)]
         # Safety checks that prevented arming or recording intentionally have no QR pages.
         recordings = [p.parent.name for p in scenarios if any(p.glob("*.png"))]
         if not recordings and "SENSUS_TEST_ROOT" in os.environ:
@@ -1397,10 +1436,15 @@ class RoundTrip(unittest.TestCase):
             with self.subTest(scenario=name):
                 meta, rows = self.check_record(name)
                 visit = name.startswith("probe_visit_") or name == "recordrecover25"
-                ab = name.startswith("probe_ab_") or name == "recordrecover26"
+                ab = name.startswith("probe_ab_") or name in ("recordrecover26", "recordrecover27")
                 self.assertEqual(meta["requested_s"], 24 if visit else 10)
                 if ab:
-                    self.assertEqual(meta["version"], "0.1.26")
+                    if name.startswith("recordrecover"):
+                        self.assertEqual(meta["version"], "0.1." + name[-2:])
+                    elif "SENSUS_TEST_ROOT" in os.environ:
+                        self.assertIn(meta["version"], ("0.1.26", "0.1.27"))
+                    else:
+                        self.assertEqual(meta["version"], "0.1.27")
                 elif visit:
                     self.assertEqual(meta["version"], "0.1.25")
                 elif name.startswith("recordrecover"):
@@ -1426,6 +1470,9 @@ class RoundTrip(unittest.TestCase):
                         self.assertNotIn("SendInput 미시도", html)
                         for p in ("qt_", "ce_"):
                             self.assertIn(AB_STATUS[last[p + "status"]], html)
+                        if meta["version"] == "0.1.27":
+                            self.assertEqual((last["ce_hover_sent"], last["ce_hover_seen"]), (0, 0))
+                            self.assertIn("사전 이동 없이 누름부터", html)
                         if name == "probe_ab_success":
                             self.assertEqual((last["qt_status"], last["ce_status"]), (3, 3))
                             self.assertEqual(last["qt_forwarded"], 0)
@@ -1433,9 +1480,11 @@ class RoundTrip(unittest.TestCase):
                             self.assertIn("Qt 이동 관측 · DiPO 호출 없음", html)
                             self.assertIn("Qt 이동과 DiPO 호출 관측", html)
                         elif name == "probe_ab_ce_no_press":
-                            self.assertEqual((last["ce_accepted"], last["ce_down_n"]), (24, 0))
+                            accepted = 22 if meta["version"] == "0.1.27" else 24
+                            self.assertEqual((last["ce_accepted"], last["ce_down_n"]), (accepted, 0))
                             self.assertIn("Qt 누름 미관측", html)
-                        elif name in ("probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover"):
+                        elif meta["version"] == "0.1.26" and name in (
+                                "probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover"):
                             self.assertEqual((last["ce_status"], last["ce_sent"], last["ce_up"]), (6, 0, 0))
                             self.assertIn("누름 시도 없음", html)
                         elif name == "probe_ab_reject_up":

@@ -159,12 +159,9 @@ public:
   }
 
   /* MouseArea still owns the gesture. When the GUI is delivering movement
-   * ahead of a queued picture or timer, use that turn for the newest buffer.
-   * In B only, compare unpressed moves with two fixed hover targets. */
+   * ahead of a queued picture or timer, use that turn for the newest buffer. */
   bool eventFilter(QObject *watched, QEvent *e) override
   {
-    if (eventType && !pressed && probeMode == PROBE_AB && probeActive() && !changing &&
-        watched == view->object() && eventType(e) == QEvent::MouseMove) abMouse.hover(e);
     if (eventType && pressed && !changing && allowed && shown && last.layoutState == 4 &&
         watched == view->object() && (fps_status()->state == FPS_ACTIVE || seen != video_buffered())) {
       QEvent::Type type = eventType(e);
@@ -535,10 +532,6 @@ public:
         released = true;
         touchEnd = GetTickCount();
       }
-    }
-    else if (what == 13 && v > 0 && v <= 1024*1024 && probeMode == PROBE_AB && probeActive() &&
-             !pressed && !changing && allowed && shown && localPoint(v - 1, false)) {
-      carplay_ab_hover((v - 1) & 1023, (v - 1) >> 10);
     }
     else if (what == 12 && probeMode == PROBE_VISIT && probeActive() && pressed) {
       carplay_probe_direction(v);

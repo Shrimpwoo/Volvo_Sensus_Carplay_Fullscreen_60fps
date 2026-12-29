@@ -30,15 +30,15 @@ static struct {
   int (*release_dc)(HWND, HDC);
   BOOL (*rect)(HWND, RECT *);
 } input_api;
-/* CP26. One row per driver. Only observed events populate the Qt and
+/* CP26/CP27. One row per driver. Only observed events populate the Qt and
  * routing counters. No coordinates or handles enter the recording. */
-enum { AB_WAIT, AB_AIM, AB_DRAG, AB_SENT, AB_MISSING, AB_TARGET, AB_MISS,
-       AB_REJECT, AB_STOP, AB_UP_FAILED, AB_NO_PRESS };
+enum { AB_WAIT, AB_DRAG = 2, AB_SENT, AB_MISSING, AB_TARGET,
+       AB_REJECT = 7, AB_STOP, AB_UP_FAILED, AB_NO_PRESS };
 typedef struct {
   int status, sent, up, down_n, move_n, release_n, cancel_n, contacts, forwarded;
-  int zero, nonzero, hover_sent, hover_seen, start, end, accepted;
+  int zero, nonzero, hover_sent, hover_seen, start, end, accepted; /* hover fields reserved, zero since CP27 */
 } ab_result;
-_Static_assert(sizeof(ab_result) == 16 * sizeof(int), "CP26 method");
+_Static_assert(sizeof(ab_result) == 16 * sizeof(int), "A/B method");
 static struct {
   int mode, state, reason, caps, sent, up;
   probe_info info;
@@ -48,7 +48,7 @@ static struct {
   HWND window, own_window;
   int needs_up;
   ab_result ab[2];
-  int qt_up, dispatching, hover_x, hover_y;
+  int qt_up, dispatching;
   int visit_counts[6], visit_dirs[6], press_stage, route_zero, route_nonzero;
 } probe;
 

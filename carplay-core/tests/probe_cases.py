@@ -99,7 +99,10 @@ class ProbeInput:
     def window_at(cls, x, y):
         assert current is gui and Car.phone()
         cls.point_reads += 1
-        if STORY == "probe_ab_foreign" and ABInput.confirmations == 2: return 0x237
+        if ABInput.started is not None and now - ABInput.started >= 6000:
+            if STORY == "probe_ab_foreign" and (x, y) == (264, 484): return 0x237
+            if STORY == "probe_ab_ce_foreign_move" and cls.accepted == [cls.down] and (x, y) == (276, 484):
+                return 0x237
         if STORY in PANEL_CASES: return 0
         dx, dy = cls.offset()
         if (x, y) == (82, 88) or (x - dx, y - dy) == (82, 88):
@@ -627,5 +630,5 @@ def probe_run():
 
 
 for probe_case in PROBE_CASES:
-    if probe_case not in ("probe_restore", "recordrecover21", "recordrecover22", "recordrecover24", "recordrecover25", "recordrecover26", "probe_preflight"):
+    if not probe_case.startswith("recordrecover") and probe_case not in ("probe_restore", "probe_preflight"):
         globals()[probe_case] = probe_run

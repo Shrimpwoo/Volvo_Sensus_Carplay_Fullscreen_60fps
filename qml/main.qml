@@ -64,7 +64,7 @@ Item {
     property int probeMode: 0                    // 1 manual, 2 automatic, 3 screen check, 4 guided manual, 5 Qt/CE
     property int probeState: 0
     property int probeReason: 0
-    // CP26. The shell publishes both live steps and the saved A/B result.
+    // CP27 runs both steps directly. Saved CP26 results may include hover calls.
     property int abQtStatus: 0
     property int abQtSent: 0
     property int abQtUp: 0
@@ -487,8 +487,8 @@ Item {
                 }
                 Text {
                     objectName: "probeOutcome"
-                    x: 20; y: 53; font.pixelSize: tests.abResult ? 21 : 22; color: T.text
-                    text: probeSummary.abSetup ? "B drags only after two confirmed hover moves."
+                    x: 20; y: 53; font.pixelSize: tests.abResult ? 21 : 22; color: probeSummary.abSetup ? "#ffbe55" : T.text
+                    text: probeSummary.abSetup ? "B presses directly and may tap the wrong spot."
                           : probeSummary.visitSetup ? "Follow the cues  ·  No automatic input"
                           : tests.planning ? probeSummary.issue() : probeSummary.outcome()
                 }
@@ -529,8 +529,11 @@ Item {
                                 "No target", "No hover match", "Rejected", "Interrupted",
                                 "Release failed", "No Qt press"][status] || "Unknown"
                     if (!status) return "—"
-                    if (row === 1) return ce && plane.abCeHover ? String(plane.abCeHover) : "—"
                     var sent = ce ? plane.abCeSent : plane.abQtSent
+                    if (row === 1) {
+                        if (ce && plane.abCeHover) return plane.abCeHover === 1 ? "1 hover call" : "2 hover calls"
+                        return sent ? "Direct" : "—"
+                    }
                     var up = ce ? plane.abCeUp : plane.abQtUp
                     if (row === 2) return sent ? sent + " / 21" : "—"
                     if (row === 3) return up ? "Yes" : sent || status === 9 ? "No" : "—"
@@ -561,7 +564,7 @@ Item {
                         color: index % 2 ? "transparent" : "#222227"
                         Text {
                             x: 14; anchors.verticalCenter: parent.verticalCenter; color: T.text; font.pixelSize: 22
-                            text: ["Input status", "Hover calls", "Press + move calls", "Release accepted",
+                            text: ["Input status", "Before press", "Press + move calls", "Release accepted",
                                    "Qt presses", "Qt moves", "Qt releases", "DiPO forward calls"][abRow.field]
                         }
                         Repeater {
@@ -583,7 +586,7 @@ Item {
                 }
                 Text {
                     x: 14; y: 721; color: T.text2; font.pixelSize: 21
-                    text: "B needs two hover matches. A dash means no reading."
+                    text: "Direct means no hover check. A dash means no reading."
                 }
                 Text {
                     x: 14; y: 764; color: "#ffbe55"; font.pixelSize: 21
@@ -1003,7 +1006,7 @@ Item {
                                 objectName: index ? "probePlanB" : "probePlanA"
                                 anchors.centerIn: parent; horizontalAlignment: Text.AlignHCenter
                                 color: index ? "#d0c6ff" : "#91efb3"; font.pixelSize: 21; font.bold: true
-                                text: index ? "B   6 s · CE SendInput\nHover, then 240 px right" : "A   2 s · Qt mouse\n240 px left"
+                                text: index ? "B   6 s · CE SendInput\n240 px right" : "A   2 s · Qt mouse\n240 px left"
                             }
                         }
                     }
@@ -1436,14 +1439,6 @@ Item {
             property bool probeContact: false
             property bool manualRecording: plane.testState === 2 && (plane.probeMode === 1 || plane.probeMode === 4)
             property bool mapChecked: false
-            // Only the CE aiming step needs no-button motion. The map uses
-            // integral offsets in full view, so round to the nearest window pixel.
-            hoverEnabled: box.probe && plane.probeMode === 5 && plane.testState === 2 && plane.probeState < 4 &&
-                          plane.abCeStatus === 1 && !tracking && !plane.directStatus
-            onPositionChanged: if (!pressed && hoverEnabled) {
-                var hover = plane.probePoint(touch, Math.round(mouse.x), Math.round(mouse.y), false)
-                if (hover >= 0) plane.command(13, 1 + hover)
-            }
             // Keep the starting position only while the finger is down.
             // Command 12 carries a direction bit, never the gesture coordinates.
             property point swipeOrigin: Qt.point(-1, -1)
@@ -1497,7 +1492,6 @@ Item {
                 var drag = step + (stepB ? " right" : " left")
                 var delay = (stepB ? 6 : 2) - plane.testElapsed
                 if (!abState) return drag + (delay > 0 ? " in " + delay + " s" : " pending")
-                if (abState === 1) return step + " · Checking hover"
                 if (abState === 2) return drag
                 if (abState === 3) return drag + " · Watch map"
                 return step + " · " + plane.abStatus(abState)

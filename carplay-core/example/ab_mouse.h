@@ -6,12 +6,10 @@ class AbMouse {
   typedef void (*Destroy)(void *);
   typedef bool (*Send)(QObject *, QEvent *);
   typedef bool (*Notify)(QGuiApplication *, QObject *, QEvent *);
-  typedef int (*Coord)(const QEvent *);
   Construct construct = 0;
   Destroy destroy = 0;
   Send send = 0;
   Notify notify = 0;
-  Coord x = 0, y = 0;
   bool loaded = false, wide = false, known = false;
 
 public:
@@ -26,8 +24,6 @@ public:
       known = wide || GetProcAddressW(quick, L"?x@QQuickItem@@QBAMXZ");
     }
     if (!gui || !core) return;
-    x = (Coord)GetProcAddressW(gui, L"?x@QMouseEvent@@QBAHXZ");
-    y = (Coord)GetProcAddressW(gui, L"?y@QMouseEvent@@QBAHXZ");
     construct = (Construct)GetProcAddressW(gui,
         L"??0QMouseEvent@@QAA@W4Type@QEvent@@ABVQPointF@@1W4MouseButton@Qt@@V?$QFlags@W4MouseButton@Qt@@@@V?$QFlags@W4KeyboardModifier@Qt@@@@@Z");
     destroy = (Destroy)GetProcAddressW(gui, L"??1QMouseEvent@@UAA@XZ");
@@ -36,11 +32,6 @@ public:
   }
 
   bool ready() const { return known && construct && destroy && (send || notify); }
-
-  void hover(QEvent *e) const
-  {
-    if (x && y) carplay_ab_hover(x(e), y(e));
-  }
 
   bool deliver(QObject *window, int type, int px, int py, int ox, int oy) const
   {

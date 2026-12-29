@@ -1,14 +1,14 @@
-"""CP26. Separate local Qt delivery, CE acceptance, and panel / DiPO evidence."""
+"""CP27. Separate local Qt delivery, CE acceptance, and panel / DiPO evidence."""
 
 AB_CASES = (
-    "probe_ab_success", "probe_ab_qt_only", "probe_ab_qml_hover", "probe_ab_float", "probe_ab_nonzero",
+    "probe_ab_success", "probe_ab_qt_only", "probe_ab_float", "probe_ab_nonzero",
     "probe_ab_notify", "probe_ab_no_dispatch", "probe_ab_no_qreal",
     "probe_ab_missing_qt", "probe_ab_missing_ce", "probe_ab_no_press", "probe_ab_ce_no_press",
-    "probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_late_hover", "probe_ab_reject_hover",
+    "probe_ab_ce_foreign_move", "probe_ab_ce_missing_key", "probe_ab_ce_missing_at", "probe_ab_stop_down",
     "probe_ab_qt_reject", "probe_ab_qt_up", "probe_ab_foreign", "probe_ab_held", "probe_ab_ce_held", "probe_ab_cancel",
     "probe_ab_reject_down", "probe_ab_reject_move", "probe_ab_retry_up", "probe_ab_reject_up",
-    "probe_ab_stop_early", "probe_ab_stop_qt", "probe_ab_stop_hover", "probe_ab_stop_ce",
-    "probe_ab_focus", "probe_ab_stall", "probe_ab_layout", "probe_ab_extra", "recordrecover26",
+    "probe_ab_stop_early", "probe_ab_stop_qt", "probe_ab_stop_before_ce", "probe_ab_stop_ce",
+    "probe_ab_focus", "probe_ab_stall", "probe_ab_layout", "probe_ab_extra", "recordrecover26", "recordrecover27",
 )
 
 
@@ -18,25 +18,20 @@ class ABInput:
     dtor = "??1QMouseEvent@@UAA@XZ"
     dispatch = "?sendEvent@QCoreApplication@@SA_NPAVQObject@@PAVQEvent@@@Z"
     notify = "?notifyInternal@QCoreApplication@@QAA_NPAVQObject@@PAVQEvent@@@Z"
-    x, y = "?x@QMouseEvent@@QBAHXZ", "?y@QMouseEvent@@QBAHXZ"
     double, single = "?x@QQuickItem@@QBANXZ", "?x@QQuickItem@@QBAMXZ"
     qt = {ctor: "qt5gui.dll", dtor: "qt5gui.dll", dispatch: "qt5core.dll", notify: "qt5core.dll",
-          x: "qt5gui.dll", y: "qt5gui.dll", double: "qt5quick.dll", single: "qt5quick.dll"}
+          double: "qt5quick.dll", single: "qt5quick.dll"}
     missing = {"probe_ab_missing_qt": (ctor,), "probe_ab_missing_ce": ("SendInput",),
                "probe_ab_notify": (dispatch, double), "probe_ab_no_dispatch": (dispatch, notify),
-               "probe_ab_no_qreal": (double, single),
-               "probe_ab_float": (double,), "probe_ab_qml_hover": (x, y)}
+               "probe_ab_no_qreal": (double, single), "probe_ab_ce_missing_at": ("WindowFromPoint",),
+               "probe_ab_float": (double,), "probe_ab_ce_missing_key": ("GetAsyncKeyState",)}
     local = []
     event = None
     started = None
-    hovers = confirmations = 0
 
     @classmethod
     def qt_call(cls, api):
         assert current is gui and STORY in AB_CASES
-        if api in (cls.x, cls.y):
-            assert u32(arg(0)) == 5
-            return i32(arg(0) + (4 if api == cls.x else 8))
         assert props["testState"] == 2
         if api == cls.ctor:
             assert cls.event is None and arg(0)
@@ -79,25 +74,10 @@ class ABInput:
         return 1
 
     @classmethod
-    def hover(cls, x, y):
-        if STORY == "probe_ab_unconfirmed": return
-        if STORY == "probe_ab_wrong_hover" and cls.hovers == 2:
-            x += 12  # inside the 32 px radius but an inconsistent displacement
-        elif STORY not in ("probe_ab_late_hover", "probe_ab_stop_hover"):
-            cls.confirmations += 1
-        if STORY == "probe_ab_qml_hover":
-            press(13, 1 + (x - 3) + 1024 * (y - 24))
-        else:
-            event = SCRATCH + 160
-            w32(event, 5, x, y)
-            PictureSignal.event(5, event)
-
-    @classmethod
     def send_input(cls, x, y, flags):
         p = ProbeInput
         assert cls.started is not None and now - cls.started >= 6000
         assert p.up not in p.accepted
-        hover = p.down not in p.accepted and flags == p.move
         if flags == p.up:
             assert x == y == 0 and p.down in p.accepted
             retries = sum(f == p.up for _, f, _ in p.attempts)
@@ -105,28 +85,18 @@ class ABInput:
             ok = STORY != "probe_ab_reject_up" and (STORY != "probe_ab_retry_up" or retries == 1)
         else:
             assert current is gui and Car.phone() and p.window == 0x123
-            if hover:
-                assert cls.hovers == cls.confirmations < 2
-                px = (504, 264)[cls.hovers]
-                cls.hovers += 1
-                ok = STORY != "probe_ab_reject_hover"
-            else:
-                i = len(p.attempts) - cls.hovers
-                assert cls.confirmations == 2 and 0 <= i <= 20
-                assert flags == (p.move if i else p.down)
-                px = 264 + i * 12
-                ok = not ((i == 0 and STORY == "probe_ab_reject_down") or
-                          (i == 5 and STORY == "probe_ab_reject_move"))
+            i = len(p.attempts)
+            assert i <= 20 and flags == (p.move if i else p.down), (i, flags)
+            px = 264 + i * 12
+            ok = not ((i == 0 and STORY == "probe_ab_reject_down") or
+                      (i == 5 and STORY == "probe_ab_reject_move"))
             assert (x, y) == (round(px * 65535 / 767), round(484 * 65535 / 1023)), (x, y, px)
         p.attempts.append((now, flags, current is gui))
         if not ok: return 0
         p.accepted.append(flags)
         # CE delivery is asynchronous. Success does not imply a MouseArea
         # press, a real panel contact or a successful routing call.
-        if hover:
-            delay = 301 if STORY == "probe_ab_late_hover" else 1
-            soon_done.append((now + delay, lambda: cls.hover(px, 484)))
-        elif STORY != "probe_ab_ce_no_press":
+        if STORY != "probe_ab_ce_no_press":
             feedback = {p.down: lambda: press(3, 1), p.move: lambda: PictureSignal.event(5),
                         p.up: lambda: press(3, 0)}
             soon_done.append((now + 1, feedback[flags]))
@@ -140,35 +110,47 @@ def ab_summary(qt, ce):
         names = ("Status", "Sent", "Up", "Down", "Move", "Release", "Forwarded")
         check(key + " result shows the last measured counters",
               now_is(*(key + name for name in names)) == sample[:6] + (sample[8],), (sample, props))
-    check("Hover calls include rejected or unconfirmed moves", props["abCeHover"] == ce[11], ce)
+    check("Only legacy results can show hover calls", props["abCeHover"] == ce[11], ce)
 
 
 def recordrecover26():
-    """Skip a newer, CRC-correct record with an impossible accepted count."""
-    width = RECORD_WIDTH[b"CP26"]
+    """Recover legacy hover-gated and direct-B records, rejecting a corrupt newer slot."""
+    legacy = STORY == "recordrecover26"
+    magic = b"CP26" if legacy else b"CP27"
+    width = RECORD_WIDTH[magic]
     layout = struct.Struct(f"<{width}i")
     block = bytearray(32 + 121 * layout.size)
     row = [0] * width
-    row[0], row[68], row[69] = 1000, -1, -1
+    row[0], row[68], row[69] = 1800, -1, -1
     row[152:156] = [5, 1, 0, 235]
     row[168:173] = [959, 30, 2, 1, 1]
     layout.pack_into(block, 32, *row)
     for i in (1, 3): layout.pack_into(block, 32 + i * layout.size, 3000, *([-1] * (width - 1)))
+    row[0] = 2000
     row[153:155] = [6, 6]
     row[158:161] = [1, 20, 1]
     row[248:264] = [3, 21, 1, 1, 20, 1, 0, 0, 0, 0, 0, 0, 0, 2000, 2420, 22]
+    hovers = 2 if legacy else 0
+    row[264:] = [3, 21, 1, 0, 0, 0, 0, 0, 0, 0, 0, hovers, hovers, 6000, 6450, 22 + hovers]
     for seq in (4, 5):
-        struct.pack_into("<4s5I2i", block, 0, b"CP26", seq, 10, 0, 4, 0, -1, -1)
-        row[263] = 22 if seq == 4 else 23
-        layout.pack_into(block, 32 + 2 * layout.size, *row)
+        struct.pack_into("<4s5I2i", block, 0, magic, seq, 10, 0, 4, 0, -1, -1)
+        saved = row[:]
+        if seq == 5:
+            saved[154] = 8
+            if legacy: saved[263] = 23  # More accepted calls than attempts in A.
+            else: saved[275:277] = [2, 2]  # CP27 never submits hover calls.
+        layout.pack_into(block, 32 + 2 * layout.size, *saved)
         put(HOME + f"data\\fps-{seq & 1}.bin", block + struct.pack("<I", zlib.crc32(block)))
     start(); place(4); advance(1000)
-    check("restore the prior CP26 result across gaps without rearming",
+    check(f"restore the prior {magic.decode()} result across gaps without rearming",
           now_is("testState", "resultPartial", "resultSamples", "resultMs", "resultProbeMode",
-                 "resultProbeState", "resultProbeReason") == (0, 1, 4, 8000, 5, 6, 6)
+                 "resultProbeState", "resultProbeReason") == (0, 1, 4, 9800, 5, 6, 6)
           and not (ProbeInput.attempts or ABInput.local), props)
     ab_summary(tuple(row[248:264]), tuple(row[264:]))
     export_qr()
+
+
+recordrecover27 = recordrecover26
 
 
 def ab_interrupt(started):
@@ -189,13 +171,13 @@ def ab_interrupt(started):
     else:
         advance(started + 4000 - now)
         press(9, 1); press(8, 5); press(6, 1)
-        # Stale coordinates from a previous local event do not confirm B.
-        for x in (504, 264): press(13, 1 + x + 1024 * 484)
         advance(started + 5990 - now)
         check("no CE event during A or the pause", not p.attempts, p.attempts)
-        if STORY == "probe_ab_stop_hover":
+        if STORY == "probe_ab_stop_before_ce":
+            press(9, 0)
+        elif STORY == "probe_ab_stop_down":
             while not p.attempts and now < started + 6150: advance(1)
-            check("first hover only", len(p.attempts) == 1, p.attempts)
+            check("B sent the first DOWN", p.accepted == [p.down], p.attempts)
             press(9, 0)
         elif STORY in ("probe_ab_stop_ce", "probe_ab_stall", "probe_ab_focus", "probe_ab_cancel"):
             check("B is mid-drag", until(lambda: len(p.attempts) >= 5, 1000), p.attempts)
@@ -227,26 +209,32 @@ def ab_run(started):
           now_is("testState", "probeMode", "testError") == (0, 0, 0) and
           n == (len(a.local), len(p.attempts)) and a.event is None, props)
     egl_disconnect()
-    rows = record_rows(10, b"CP26")
+    rows = record_rows(10, b"CP27")
+    check("direct mode never enters a hover state or records a hover request",
+          all(r[i] not in (1, 6) and not any(r[i + 11:i + 13]) for r in rows for i in (248, 264)),
+          [r[248:] for r in rows])
     last = rows[-1]
     qt, ce = last[248:264], last[264:]
     ab_summary(qt, ce)
-    reasons = {"probe_ab_stop_early": 6, "probe_ab_stop_qt": 6, "probe_ab_stop_hover": 6,
-               "probe_ab_stop_ce": 6, "probe_ab_layout": 12, "probe_ab_focus": 4,
+    reasons = {"probe_ab_stop_early": 6, "probe_ab_stop_qt": 6, "probe_ab_stop_before_ce": 6,
+               "probe_ab_stop_ce": 6, "probe_ab_stop_down": 6, "probe_ab_ce_foreign_move": 4,
+               "probe_ab_layout": 12, "probe_ab_focus": 4,
                "probe_ab_stall": 8, "probe_ab_extra": 7, "probe_ab_reject_up": 10,
                "probe_ab_qt_up": 10, "probe_ab_foreign": 4, "probe_ab_held": 13, "probe_ab_ce_held": 13, "probe_ab_cancel": 11}
     reason = reasons.get(STORY, 0)
-    check("completion or interruption is consistent on screen and in CP26",
+    check("completion or interruption is consistent on screen and in CP27",
           now_is("resultProbeMode", "resultProbeState", "resultProbeReason") ==
           last[152:155] == (5, 6 if reason else 4, reason)
           and props["resultPartial"] == int(bool(reason)), (last[152:176], props))
     check("capture span matches the actual end",
           sum(r[0] for r in rows) == props["resultMs"] and
           (props["resultMs"] < 8000 if reason else 10000 <= props["resultMs"] <= 10100), props)
-    check("1 x 1 metrics and GDI, full Qt client, NULL hits and exact client round trips",
+    has_at = STORY != "probe_ab_ce_missing_at"
+    count = 21 if has_at else 0
+    check("1 x 1 metrics and GDI, full Qt client, NULL hits distinct from a missing API",
           last[177:189] == last[201:213] == (1, 1, 1, 1, 32768, 32768, 774, 1051, 32771, 32792, 768, 1024)
-          and last[221:223] == (31, 0) and last[224:242] ==
-          (511, 768, 1024, 32771, 32792) + (21, 0, 0, 0, 0, 0) * 2 + (21,)
+          and last[221:223] == (31 if has_at else 15, 0) and last[224:242] ==
+          (511 if has_at else 63, 768, 1024, 32771, 32792) + (count, 0, 0, 0, 0, 0) * 2 + (count,)
           and p.requests == p.releases and not p.dc, last[176:248])
     check("no packed positions in the log and no legacy Auto or press data",
           not re.search(r"\[view\] command (?:9|11|13), \d{3,}", the_log())
@@ -288,40 +276,41 @@ def ab_qt_result(started, qt):
 
 
 def ab_ce_result(started, ce):
-    p, a = ProbeInput, ABInput
-    expected = {"probe_ab_missing_ce": 4, "probe_ab_unconfirmed": 6, "probe_ab_wrong_hover": 6,
-                "probe_ab_reject_hover": 7, "probe_ab_reject_down": 7, "probe_ab_reject_move": 7,
-                "probe_ab_late_hover": 6, "probe_ab_reject_up": 9, "probe_ab_focus": 5,
+    p = ProbeInput
+    expected = {"probe_ab_missing_ce": 4, "probe_ab_ce_missing_key": 4, "probe_ab_ce_missing_at": 4,
+                "probe_ab_reject_down": 7, "probe_ab_reject_move": 7, "probe_ab_reject_up": 9,
+                "probe_ab_focus": 5, "probe_ab_ce_foreign_move": 5,
                 "probe_ab_qt_up": 8, "probe_ab_foreign": 5, "probe_ab_held": 8, "probe_ab_ce_held": 8, "probe_ab_cancel": 8,
                 "probe_ab_stall": 8, "probe_ab_extra": 8, "probe_ab_layout": 8}
     status = 8 if STORY.startswith("probe_ab_stop_") else expected.get(STORY, 3)
     calls = [flag for _, flag, _ in p.attempts]
     ups = calls.count(p.up)
     check("B distinguishes attempted, accepted and confirmed events",
-          ce[:3] == (status, len(calls) - ups - a.hovers, int(p.up in p.accepted))
-          and ce[11:13] == (a.hovers, a.confirmations) and ce[15] == len(p.accepted),
+          ce[:3] == (status, len(calls) - ups, int(p.up in p.accepted))
+          and ce[15] == len(p.accepted),
           (ce, calls, p.accepted))
     if p.attempts:
-        check("CE positioning starts at 6 s", 6000 <= p.attempts[0][0] - started <= 6020, p.attempts)
+        check("CE starts with absolute MOVE + DOWN at 6 s without a positioning call",
+              calls[0] == p.down and 6000 <= p.attempts[0][0] - started <= 6020, p.attempts)
     if status == 3:
         feedback = (0, 0, 0, 0) if STORY == "probe_ab_ce_no_press" else (1, 20, 1, 0)
-        check("two confirmed hovers precede one rightward drag and one accepted UP",
-              p.accepted == [p.move] * 2 + [p.down] + [p.move] * 20 + [p.up] and
+        check("a single rightward drag and release require no feedback",
+              p.accepted == [p.down] + [p.move] * 20 + [p.up] and
               ups == 1 + int(STORY == "probe_ab_retry_up") and ce[3:7] == feedback
-              and all(16 <= r[0] - l[0] <= 150 for l, r in zip(p.attempts[2:23], p.attempts[3:24])),
+              and all(16 <= r[0] - l[0] <= 150 for l, r in zip(p.attempts[:21], p.attempts[1:22])),
               (ce, p.attempts))
-    elif STORY in ("probe_ab_unconfirmed", "probe_ab_wrong_hover", "probe_ab_reject_hover",
-                   "probe_ab_stop_hover", "probe_ab_late_hover"):
-        check("a rejected or unconfirmed hover cannot authorize DOWN",
-              calls == [p.move] * (2 if STORY == "probe_ab_wrong_hover" else 1), calls)
+    elif STORY == "probe_ab_stop_down":
+        check("STOP after DOWN releases before any MOVE", calls == [p.down, p.up], calls)
     elif STORY == "probe_ab_reject_down":
-        check("a rejected DOWN cannot schedule movement or UP", calls == [p.move, p.move, p.down], calls)
+        check("a rejected DOWN cannot schedule movement or UP", calls == [p.down], calls)
     elif STORY == "probe_ab_reject_move":
-        check("a rejected drag move triggers immediate UP", calls == [p.move] * 2 + [p.down] + [p.move] * 5 + [p.up], calls)
+        check("a rejected drag move triggers immediate UP", calls == [p.down] + [p.move] * 5 + [p.up], calls)
     elif STORY == "probe_ab_reject_up":
         check("both UP attempts failed and retries stopped", calls[-2:] == [p.up, p.up] and not ce[2], calls)
     elif STORY == "probe_ab_foreign":
-        check("a positive foreign hit overrides confirmed hovers", calls == [p.move, p.move], calls)
+        check("a positive foreign hit blocks DOWN", not calls, calls)
+    elif STORY == "probe_ab_ce_foreign_move":
+        check("a foreign hit after DOWN forces immediate release", calls == [p.down, p.up], calls)
     elif STORY == "probe_ab_cancel":
         check("a Qt cancellation is not counted as a normal release", ce[5:7] == (0, 1), ce)
     elif STORY not in ("probe_ab_stop_ce", "probe_ab_stall", "probe_ab_focus"):

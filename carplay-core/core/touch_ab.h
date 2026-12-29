@@ -1,7 +1,6 @@
 /* Parked A/B, private to touch_probe.h. One fixed gesture per method.
- * The desktop may report 1x1 and no hit even on the real map. For B,
- * observe two no-button moves on this very view before allowing DOWN.
- * Never use measured positions to choose a path. */
+ * B starts with one absolute MOVE | LEFTDOWN in our foreground view.
+ * Observe Qt and DiPO delivery independently of CE acceptance. */
 static int ab_target(void)
 {
   HWND w = probe.own_window;
@@ -10,31 +9,6 @@ static int ab_target(void)
   RECT rect;
   return path_api.client && path_api.client(w, &rect) &&
          !rect.left && !rect.top && rect.right == P_SCREEN_W && rect.bottom == P_SCREEN_H;
-}
-
-static int ab_near(int x, int y, int slop)
-{
-  return x >= y - slop && x <= y + slop;
-}
-
-void carplay_ab_hover(int x, int y)
-{
-  lock_in(&probe_lock);
-  ab_result *a = &probe.ab[1];
-  if (probe.mode == PROBE_AB && probe.state == P_DRAG && !probe.held &&
-      a->status == AB_AIM && a->hover_sent == a->hover_seen + 1 &&
-      GetTickCount() - probe.previous <= 300) {
-    POINT p = probe_point(a->hover_seen ? P_STEPS : 0);
-    /* Allow the known non-client offset. Require the same translation
-     * at both endpoints and a real 240 px displacement. */
-    if (ab_near(x, p.x, 32) && ab_near(y, p.y, 32) &&
-        (!a->hover_seen || (ab_near(x, probe.hover_x - 240, 4) && ab_near(y, probe.hover_y, 4)))) {
-      ++a->hover_seen;
-      probe.hover_x = x;
-      probe.hover_y = y;
-    }
-  }
-  lock_out(&probe_lock);
 }
 
 /* Qt enters our event filter and QML synchronously. The observer, STOP
@@ -108,39 +82,22 @@ static void ab_ce(u32 now)
   if (a->status == AB_WAIT) {
     a->start = now - probe.origin;
     if (!input_api.send || !input_api.key || !input_api.at) { ab_finish(a, AB_MISSING, now); return; }
-    a->status = AB_AIM;
+    a->status = AB_DRAG;
     probe.state = P_DRAG;
   }
   if (!probe.needs_up && (probe.held || (input_api.key(1) & 0x8000))) {
     probe_stop(now, P_HELD);
     return;
   }
-  if (a->status == AB_AIM) {
-    if (a->hover_seen < a->hover_sent) {
-      if (now - probe.previous > 300) ab_finish(a, AB_MISS, now);
-      return;
-    }
-    if (a->hover_sent && now - probe.previous < 32) return;
-    if (a->hover_sent < 2) {
-      POINT p = probe_point(a->hover_sent ? P_STEPS : 0);
-      probe.previous = now;
-      ++a->hover_sent;
-      if (ab_ce_send(p, 0x8001u)) ++a->accepted;
-      else ab_finish(a, AB_REJECT, now);
-      return;
-    }
-    if (now - probe.previous > 300) { ab_finish(a, AB_MISS, now); return; }
-    a->status = AB_DRAG;
-  }
-  if (now - probe.previous < 16) return;
+  if (a->sent && now - probe.previous < 16) return;
   if (a->sent == P_STEPS + 1) {
     if (!probe_release(now)) probe_stop(now, P_UP_FAILED);
     else ab_finish(a, AB_SENT, now);
     return;
   }
   POINT p = probe_point(P_STEPS - a->sent);
-  /* Never accept a positive hit on another window, even if our own
-   * view previously saw both hovers. Reject layout or ownership loss. */
+  /* The IHU can report 1x1 and return NULL here. Do not require a
+   * positive hit, but stop on another window even before the first DOWN. */
   HWND hit = input_api.at(p);
   if (hit && hit != probe.own_window) { probe_stop(now, P_FOCUS); return; }
   u32 tick = GetTickCount();

@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.25
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.26
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -121,11 +121,17 @@ def compare_timings(html, valid, fmt):
             require(fmt in ("CP23", "CP24") and "10초 화면 진단" in html and "SendInput 미시도 · 호출 0회" in html and
                     not (last["probe_expected"] or last["probe_attempts"]), "Read-only display check")
         elif last["probe_mode"] == 5:
-            require(fmt == "CP26" and 'id="ab"' in html and "10초 A/B 시험" in html, "Missing A/B summary")
+            require(fmt in ("CP26", "CP27") and 'id="ab"' in html and "10초 A/B 시험" in html, "Missing A/B summary")
             require("SendInput 미시도" not in html and "One visit" not in html and 'id="visit"' not in html,
                     "Legacy probe status leaked into the A/B comparison")
-            for keys in (("sent", "up"), ("down_n", "move_n", "release_n", "cancel_n"),
-                         ("contacts", "forwarded"), ("zero_n", "nonzero_n"), ("hover_sent", "hover_seen")):
+            pairs = [("sent", "up"), ("down_n", "move_n", "release_n", "cancel_n"),
+                     ("contacts", "forwarded"), ("zero_n", "nonzero_n")]
+            if fmt == "CP26":
+                pairs.append(("hover_sent", "hover_seen"))
+            else:
+                require("사전 이동 없이 누름부터" in html and "누르기 전 이동" not in html,
+                        "Incorrect direct SendInput explanation")
+            for keys in pairs:
                 cells = "".join("<td>" + " / ".join(str(last[p + key]) for key in keys) + "</td>"
                                 for p in ("qt_", "ce_"))
                 require(cells in html, "Missing A/B comparison " + keys[0])
@@ -229,10 +235,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # The 0.1.25 analyzer covers all prior formats. Check CP26 against
+        # The 0.1.26 analyzer covers all prior formats. Check CP27 against
         # the original ARM slot and an independent encoder instead.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP26":
+        if pages.fmt != "CP27":
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:
@@ -242,7 +248,7 @@ def compare(baseline, *, scenario=None, historical=None):
             folder = dest / ("CarPlay-" + pages.key)
             require((folder / "report.html").stat().st_size > 0, "Missing report")
             outputs.append([(folder / path).read_bytes() for path in ("record.json", "samples.csv", "report.html")])
-        if pages.fmt != "CP26":
+        if pages.fmt != "CP27":
             require(outputs[0] == outputs[1], "CSV, JSON or HTML changed")
         if "egl_direct" in FORMATS[pages.fmt]:
             folder = work / "candidate" / ("CarPlay-" + pages.key)
@@ -289,7 +295,7 @@ def main():
             compare(program.resolve(), scenario=args.root / name)
     for route in sorted(args.root.glob("route_*/pages")):
         compare(program.resolve(), scenario=route.parent)
-    backups = [args.root / f"recordrecover{v}/pages" for v in (21, 22, 23, 24, 25, 26)]
+    backups = [args.root / f"recordrecover{v}/pages" for v in range(21, 28)]
     for probe in sorted(args.root.glob("probe_*/pages")) + backups:
         if any(probe.glob("*.png")):
             compare(program.resolve(), scenario=probe.parent)

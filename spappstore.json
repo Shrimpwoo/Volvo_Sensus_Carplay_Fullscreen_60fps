@@ -140,6 +140,21 @@
           ]
         }
       ]
+    },
+    {
+      "id": "0x000000F4",
+      "name": "Drag Test",
+      "version": "0.1.30",
+      "versionCode": 32,
+      "summary": "IHU 3.2. Needs a live SensusCarPlay 1.0.11-beta receiver. Parked only. One 240 px map drag after hold and release.",
+      "author": "Shrimpwoo + contributors",
+      "url": "packages/0x000000F4-0.1.30.zip",
+      "size": 47936,
+      "sha256": "b7a6e7bc3ca154ab12668ea9363c023adadaa1163d7f5ebd6ab41e7922852dba",
+      "ihu": [
+        "3.2"
+      ],
+      "icon": "images/0x000000F4.png"
     }
   ]
 }

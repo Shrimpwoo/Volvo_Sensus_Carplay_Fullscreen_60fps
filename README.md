@@ -1,4 +1,15 @@
-# Volvo Sensus CarPlay Full · 0.1.29
+# Volvo Sensus · Drag Test 0.1.30과 CarPlay Full 0.1.29
+
+## 0.1.30 · 주차 중 지도 드래그 시험
+
+0.1.29 B에서 확인한 오른쪽 240px 드래그를 한 번 보냅니다. 차량용과 Mac용은 각각 따로 실행합니다. 두 경로 모두 실제 지도 이동 여부는 화면에서 확인해야 합니다. 실차와 실제 iPhone에서 동작은 아직 검증하지 않았습니다.
+
+- **차량용 [Drag Test 설치 및 실행 안내](receiver-test/README.md)** · Homebrew → Repositories → Refresh → Apps → **Drag Test → Install**. IHU 3.2 전용입니다. [별도 수신기 SensusCarPlay 1.0.11-beta](https://github.com/klusekP/SensusCarPlay)와 연결된 iPhone이 필요합니다. 순정 CarPlay 연결만으로는 실행할 수 없습니다. 수신기는 포함되지 않으며 연결, 오디오, 계기판 동작에 영향을 줄 수 있습니다.
+- **[Mac 도구 ZIP](packages/CarPlayDrag-Mac-0.1.30.zip)** · [실제 iPhone과 Apple CarPlay Simulator로 실행하기](tools/carplay-simulator/README.ko.md). 기본 동작은 입력을 보내지 않는 미리보기입니다.
+
+## CarPlay Full · 0.1.29 유지
+
+아래는 기존 CarPlay Full 앱의 사용법입니다. Drag Test와 설치 항목 및 기록이 분리됩니다.
 
 IHU 3.2용 CarPlay 전체화면 앱입니다. 748 × 856, 60fps 요청, NV12 형식, BT.601 색상 변환과 선형 필터를 유지합니다. 실제 출력은 입력과 헤드유닛 성능에 따라 달라집니다.
 

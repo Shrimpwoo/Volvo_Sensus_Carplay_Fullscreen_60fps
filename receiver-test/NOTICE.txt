@@ -1,0 +1,14 @@
+Drag Test 0.1.30 for IHU 3.2 (0x000000F4)
+Copyright (c) 2026 Shrimpwoo and contributors.
+This separate application is free software under GPL version 3 or later.
+No warranty. See LICENSE.txt. Corresponding source, build tools and installation instructions:
+https://github.com/Shrimpwoo/Volvo_Sensus_Carplay_Fullscreen_60fps/tree/main/receiver-test
+https://github.com/Shrimpwoo/Volvo_Sensus_Carplay_Fullscreen_60fps/tree/main/carplay-core/ihu
+
+The view and decoder use code from SensusCarPlay by klusekP.
+https://github.com/klusekP/SensusCarPlay-Source/tree/e9e8c5f6351948a73a8d050e7a2f2966ccda2b5b
+Modified 2026-12-29. Replaced the tile logic and QML, removed receiver management,
+added an opt-in, one-shot gesture test and session checks. See upstream-NOTICE.txt
+for original credits. The receiver, its networking, audio, pairing and system
+integration are NOT distributed here. The included Qt host interface and
+OpenIHU runtime retain their MIT licenses.

@@ -378,7 +378,9 @@ def ab_run(started):
         check("normal steps stay 50 to 150 ms apart and never start during countdown",
               3000 <= a.calls[0][0] - started <= 3150 and times[0] == a.calls[0][0] and
               all(50 <= y - x <= 150 for x, y in zip(times, times[1:] if complete else times[1:-1]))
-              and times[0] - started == b[13] and times[-1] - started == b[14], (times, started, b))
+              # The ARM GetTickCount mock returns the integer part of each
+              # timestamp. Compare those exact ticks.
+              and int(times[0]) - int(started) == b[13] and int(times[-1]) - int(started) == b[14], (times, started, b))
     if complete:
         check("a request alone never counts as a Qt or DiPO event",
               b[3:7] == ((1, 40 if STORY == "probe_ab_touch" else 20, 1, 0) if a.qt else (0,) * 4) and

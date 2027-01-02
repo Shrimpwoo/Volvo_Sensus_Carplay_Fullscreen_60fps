@@ -286,6 +286,31 @@ public:
    * onPicture consumes the notification, even when another path wins. */
   unsigned activeProfile() const { return fps_status()->state == FPS_ACTIVE ? profile : 0; }
 
+  void cancelReminder()
+  {
+    if (reminderTimer) killTimer(reminderTimer);
+    reminderTimer = 0;
+    reminderTicket = 0;
+  }
+
+  void issueUpdate(unsigned source, int action, bool touching)
+  {
+    ++origins[(action == UPDATE_FIRST ? 0 : 3) + source - 1];
+    if (action != UPDATE_FIRST) {
+      ++retries;
+      if (action == UPDATE_EARLY) ++early;
+      if (touching) ++touchRetries;
+    }
+    ++pictureRequests;
+    if (source == REQUEST_TIMER) ++rescued;
+    unsigned start = GetTickCount();
+    view->quickWindow()->update();
+    unsigned elapsed = GetTickCount() - start;
+    ++updates;
+    updateMs += elapsed;
+    if (elapsed > updateMax) updateMax = elapsed;
+  }
+
   void requestLatest(unsigned source)
   {
     bool fromTimer = source == REQUEST_TIMER;
@@ -296,26 +321,19 @@ public:
       seen = generation;
       unsigned now = GetTickCount();
       bool touching = last.layoutState == 4 && touchWindow(now);
-      int action = screen_requested(touching, source, activeProfile() & 2);
+      unsigned ticket, delay;
+      int action = screen_requested(touching, source, activeProfile() & 2, &ticket, &delay);
+      if (reminderTimer && reminderTicket != ticket) cancelReminder();
       if (action == UPDATE_HELD) {
         ++held;
         if (touching) ++touchHeld;
+        if (ticket && !reminderTimer && !changing) {
+          reminderTicket = ticket;
+          reminderTimer = startTimer((int)delay, Qt::PreciseTimer);
+        }
         return;
       }
-      ++origins[(action == UPDATE_FIRST ? 0 : 3) + source - 1];
-      if (action != UPDATE_FIRST) {
-        ++retries;
-        if (action == UPDATE_EARLY) ++early;
-        if (touching) ++touchRetries;
-      }
-      ++pictureRequests;
-      if (fromTimer) ++rescued;
-      unsigned start = GetTickCount();
-      view->quickWindow()->update();
-      unsigned elapsed = GetTickCount() - start;
-      ++updates;
-      updateMs += elapsed;
-      if (elapsed > updateMax) updateMax = elapsed;
+      issueUpdate(source, action, touching);
     }
   }
 
@@ -733,6 +751,17 @@ protected:
   void timerEvent(QTimerEvent *e) override
   {
     if (e->timerId() == beat) { onBeat(); return; }
+    if (reminderTimer && e->timerId() == reminderTimer) {
+      unsigned ticket = reminderTicket;
+      cancelReminder();
+      if (shown && allowed && !changing && last.layoutState == 4 && carplay_live == LIVE_YES &&
+          carplay_link == LINK_PHONE && !(activeProfile() & 2) && touchWindow(GetTickCount())) {
+        int action = screen_touch_retry(ticket);
+        if (action != UPDATE_HELD) issueUpdate(REQUEST_TIMER, action, true);
+      }
+      return;
+    }
+    if (!timer || e->timerId() != timer) return;
     applyLayout();
     /* shown for two seconds and nothing drawn: the window is hidden and shown again, which brought the first frame of SPAppstore's early versions */
     if (allowed && !frameCount() && ++blank % 8 == 0) {
@@ -1011,7 +1040,7 @@ private:
     if (on == allowed || (on && !loaded)) return;
     allowed = on;
     LOG("[view] window %s", on ? "shown" : "hidden");
-    if (!on) { view->window()->hide(); return; }
+    if (!on) { cancelReminder(); view->window()->hide(); return; }
     if (plain && !frameCount()) {
       HANDLE h = CreateFileW(plain_mark, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
       if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
@@ -1059,6 +1088,8 @@ private:
   int lastCar = -99, lastSize = -99, lastLive = -99, lastRestore = -99;
   int lastDirectStatus = 0;
   int beat;                                            /* the timer of onBeat */
+  int reminderTimer = 0;
+  unsigned reminderTicket = 0;
   int described;                                       /* the tile: 0 to be given, 1 name and picture, 2 empty */
   unsigned beats, seen;
   unsigned coming = 0;                                 /* timestamp of outstanding notification, 0 if none */

@@ -15,6 +15,7 @@ typedef struct {
 } h264_info;
 typedef struct { int profile, constraints, level, width, height, ref_frames, progressive; } h264_sps;
 void h264_look(h264_info *i, const u8 *p, u32 n);
+void h264_take(h264_info *i, u8 *p, u32 n);           /* convert a complete length-prefixed record in place, or read Annex B */
 int h264_read_sps(h264_sps *s, const u8 *p, u32 n);    /* 1: understood */
 #ifdef __cplusplus
 }

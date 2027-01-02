@@ -1,6 +1,6 @@
 """Cross-check ARM slots and QR pages with two independent analyzer processes.
 
-Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.30
+Run after carplay-core/tests/test_unit.py. Provide a trusted, pinned 0.1.31
 tools/fps folder or its analyzer.py. Optionally supply historical record.json
 files. The analyzer executables installed on the PC are never used or updated.
 """
@@ -334,10 +334,10 @@ def compare(baseline, *, scenario=None, historical=None):
         if scenario and scenario.name == "recordmixed14":
             require(pages.fmt == "CP14" and len(rows) == 121 and
                     any(r["swaps"] > r["packed"] + r["direct"] > 0 for r in rows), "Missing mixed CP14")
-        # CP31 is new. For any format predating the baseline, compare byte
+        # Recheck CP31 too when the baseline supports it. Compare byte
         # for byte in addition to the ARM slot and independent encoder above.
         programs = [("candidate", HERE / "analyzer.py")]
-        if pages.fmt != "CP31" and (pages.fmt not in ("CP29", "CP30") or pages.fmt in baseline_formats(baseline)):
+        if pages.fmt not in ("CP29", "CP30", "CP31") or pages.fmt in baseline_formats(baseline):
             programs.append(("baseline", baseline))
         outputs = []
         for name, program in programs:

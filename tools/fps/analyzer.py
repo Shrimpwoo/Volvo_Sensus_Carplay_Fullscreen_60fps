@@ -1,4 +1,4 @@
-"""Offline decoder for CarPlay Full 0.1.12 through 0.1.31 diagnostic QR pages."""
+"""Offline decoder and before/after comparison through CarPlay Full 0.1.32."""
 import argparse
 import os
 from pathlib import Path
@@ -8,10 +8,11 @@ import threading
 import webbrowser
 
 from fps_schema import VERSIONS
+from compare import compare
 from record import PREFIXES, Pages, export, parse_page, read_file, scan_image
 
 APP = "Sensus FPS Analyzer"
-VERSION_RANGE = VERSIONS["CP12"] + " – " + VERSIONS["CP31"]
+VERSION_RANGE = VERSIONS["CP12"] + " – 0.1.32"
 FORMATS_TEXT = "·".join(reversed(VERSIONS))
 FROZEN = getattr(sys, "frozen", False)
 DEFAULT_DIR = (Path(sys.executable).parent if FROZEN else Path.cwd()) / "measurements"
@@ -84,7 +85,7 @@ def gui(target, hz=4):
             w["state"] = "disabled" if busy else "normal"
         analyze["state"] = "normal" if ready and not busy else "disabled"
         meter["text"] = f"{len(pages.parts)} / {pages.total or '–'}"
-        version = "0.1.14 / 0.1.15" if pages.fmt == "CP14" else VERSIONS.get(pages.fmt)
+        version = pages.fmt + " 형식" if pages.fmt else ""
         session["text"] = (f"{pages.key}   ·   {version}   ·   중복 {batch.duplicates.get(pages.key, 0)}건"
                            if pages.key else "세션 대기 중")
         progress.delete("all")
@@ -212,6 +213,24 @@ def gui(target, hz=4):
         except Exception as err:
             messagebox.showerror(APP, str(err), parent=root)
 
+    def compare_files():
+        nonlocal current_report
+        paths = []
+        for step in ("이전", "이후"):
+            selected = filedialog.askopenfilename(
+                parent=root, title=f"{step} 시험의 record.json 선택",
+                initialdir=str(target if target.exists() else target.parent),
+                filetypes=[("FPS 분석 기록", "record.json"), ("JSON", "*.json")])
+            if not selected:
+                return
+            paths.append(selected)
+        try:
+            current_report = compare(*paths, target)
+            note["text"] = "전후 비교 완료   ·   " + current_report.name
+            webbrowser.open(current_report.resolve().as_uri())
+        except (ValueError, OSError) as err:
+            messagebox.showerror(APP, str(err), parent=root)
+
     def directory():
         nonlocal target
         p = filedialog.askdirectory(title="분석 결과를 저장할 폴더", parent=root, initialdir=str(target if target.exists() else target.parent))
@@ -262,6 +281,7 @@ def gui(target, hz=4):
     footer.pack(fill="x")
     button(footer, "저장 위치 변경", directory).pack(side="left")
     button(footer, "폴더 열기", open_folder).pack(side="left", padx=9)
+    button(footer, "전후 비교", compare_files).pack(side="left")
     analyze = button(footer, "분석 보고서 만들기", generate, True)
     analyze.pack(side="right")
     note = label(body, "파일은 이 PC에서만 읽습니다. HTML, CSV, JSON을 세션별로 저장합니다.", 10,
@@ -277,9 +297,26 @@ def main():
     parser = argparse.ArgumentParser(description=APP + " · CarPlay Full " + VERSION_RANGE)
     parser.add_argument("photos", nargs="*", help=f"QR 사진·동영상 또는 {FORMATS_TEXT} 텍스트 파일")
     parser.add_argument("--out", type=Path, default=DEFAULT_DIR)
+    parser.add_argument("--compare", nargs=2, type=Path, metavar=("BEFORE", "AFTER"),
+                        help="이전과 이후 시험의 record.json을 순서대로 비교")
     parser.add_argument("--hz", type=int, choices=range(1, 31), default=4, metavar="1~30",
                         help="동영상 QR 검사 빈도, 기본 초당 4장")
     args = parser.parse_args()
+    if args.compare:
+        if args.photos:
+            parser.error("--compare에는 record.json 파일 두 개만 지정하세요.")
+        try:
+            path = compare(*args.compare, args.out)
+            if sys.stdout:
+                print(path)
+            return 0
+        except (ValueError, OSError) as err:
+            if sys.stderr:
+                print(err, file=sys.stderr)
+            else:
+                from tkinter import messagebox
+                messagebox.showerror(APP, str(err))
+            return 1
     if not args.photos:
         gui(args.out, args.hz)
         return 0

@@ -42,9 +42,29 @@ void (*volatile video_came)(void);
 volatile int video_failed;
 
 /* ---- the queue from carplay.c ---- */
-#define SLOTS 24
+/* Compressed data only. The six decoded buffers and GPU loans are independent.
+ * A burst from a wireless adapter can outlive decoder startup. Allocate on
+ * demand and leave room for a maximum-sized record before consuming it. */
+enum { SLOTS = 128, STEADY_SLOTS = 24, BURST_MS = 1500, QUEUE_BUDGET = 8 * 1024 * 1024, PAGE_BYTES = 4096,
+       MAX_RECORD = (INPUT_RING_BYTES + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1) };
 static struct input_slot { u8 *p; u32 n, cap, ts; int config; } slot[SLOTS];
-static u32 slot_in, slot_out, slots_full;
+static u32 slot_in, slot_out, slots_full, burst_at;
+static int startup;
+static u32 reserved;   /* only the producer allocates/frees, including storage swapped into decoder.current */
+/* Lock acquisition only, excluding upload_guard and the copy itself. The
+ * caller already owns lk. Millisecond ticks are coarse on the head unit. */
+static struct { u32 samples, total, peak, depth; } take_cost;
+
+void video_pipeline_log(void)
+{
+  if (!work) return;
+  lock_in(&lk);
+  u32 samples = take_cost.samples, total = take_cost.total, peak = take_cost.peak, depth = take_cost.depth;
+  memset(&take_cost, 0, sizeof take_cost);
+  lock_out(&lk);
+  LOG("[speed] take_n=%u lock_ms=%u lock_max_ms=%u input_peak=%u reserved_kib=%u",
+      samples, total, peak, depth, reserved / 1024);
+}
 
 /* ---- the pictures ---- */
 static u8 *picture[4];
@@ -164,26 +184,60 @@ void video_upload_end(u32 elapsed)
 
 void video_push(const u8 *p, u32 n, u32 ts, int config)
 {
+  /* One producer also owns start/stop. The decoder swaps a slot out under
+   * lk and keeps slot_out pinned until it is through with that input. It
+   * cannot see the producer's slot before the final increment of slot_in. */
   lock_in(&lk);
-  if (slot_in - slot_out >= SLOTS || !wanted) {
-    if (slots_full++ < 5) LOGE("[video] a picture is lost: %s", wanted ? "the decoder does not keep up" : "nothing is started");
-    lock_out(&lk);
+  int generation = asked, active = wanted, full = slot_in - slot_out >= SLOTS;
+  if (slot_in == slot_out) slot_in = slot_out = 0;
+  u32 i = slot_in % SLOTS;
+  lock_out(&lk);
+  if (full || !active || !n || n > INPUT_RING_BYTES) {
+    if (slots_full++ < 5) LOGE("[video] a picture is lost: %s", active ? "no room" : "nothing is started");
     return;
   }
-  u32 i = slot_in % SLOTS;
   if (slot[i].cap < n) {
-    u32 cap = (n + 65536) & ~65535u;
+    u32 cap = (n + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
+    if (reserved - slot[i].cap + cap > QUEUE_BUDGET) { LOGE("[video] input budget exceeded"); return; }
+    reserved -= slot[i].cap;
     if (slot[i].p) ihu_free(slot[i].p);
     slot[i].p = ihu_alloc(cap);
     slot[i].cap = slot[i].p ? cap : 0;
+    reserved += slot[i].cap;
   }
-  if (slot[i].cap >= n) { copy_fast(slot[i].p, p, n); slot[i].n = n; slot[i].ts = ts; slot[i].config = config; slot_in++; }
-  else LOGE("[video] no memory for a picture of %u bytes", n);
+  if (!slot[i].p) { LOGE("[video] no memory for a picture of %u bytes", n); return; }
+  copy_fast(slot[i].p, p, n);
+  slot[i].n = n; slot[i].ts = ts; slot[i].config = config;
+  lock_in(&lk);
+  if (generation == asked && wanted) {
+    u32 depth = ++slot_in - slot_out;
+    if (depth > take_cost.depth) take_cost.depth = depth;
+  }
   lock_out(&lk);
   SetEvent(work);
 }
 
-int video_room(void) { return SLOTS - (int)(slot_in - slot_out); }
+/* Producer only. The consumer can only grow the free interval while we
+ * trim stale buffers. Never free the in-flight input or a published slot. */
+int video_room(void)
+{
+  if (!work) return SLOTS;
+  /* Absorb startup bursts only. Let an existing backlog drain in order
+   * before admitting more input under the normal low-latency limit. */
+  if (startup && GetTickCount() - burst_at >= BURST_MS) startup = 0;
+  lock_in(&lk);
+  u32 first = slot_in, used = slot_in - slot_out, free_slots = SLOTS - used;
+  int active = wanted;
+  lock_out(&lk);
+  if (!active) return SLOTS;
+  for (u32 k = free_slots; k && reserved > QUEUE_BUDGET - MAX_RECORD; --k) {
+    struct input_slot *s = &slot[(first + k - 1) % SLOTS];
+    if (s->p) { reserved -= s->cap; ihu_free(s->p); *s = (struct input_slot){0}; }
+  }
+  if (reserved > QUEUE_BUDGET - MAX_RECORD) return 0;
+  if (!startup) return used >= STEADY_SLOTS ? 0 : STEADY_SLOTS - (int)used;
+  return (int)free_slots;
+}
 
 /* ---- the decoder ---- */
 static struct {
@@ -1270,7 +1324,9 @@ int video_take(video_frame *f)
   int wake = 0;
   if (!work) return 0;
   lock_in(&upload_guard);
+  u32 wait_start = GetTickCount();
   lock_in(&lk);
+  u32 acquired = GetTickCount();
   if (!picture_mode || !latest.w || !wanted || !live_stream || latest.stream != live_stream) {
     lock_out(&lk);
     lock_out(&upload_guard);
@@ -1281,7 +1337,11 @@ int video_take(video_frame *f)
   f->fresh = is_fresh;
   f->direct = offered != 0;
   if (is_fresh) {
-    u32 t = GetTickCount(), gap = t - taken_at;
+    u32 t = acquired, gap = t - taken_at;
+    u32 elapsed = t - wait_start;
+    ++take_cost.samples;
+    take_cost.total += elapsed;
+    if (elapsed > take_cost.peak) take_cost.peak = elapsed;
     if (gap > 250) gap = 0;
     next_gap = gap < last_gap ? gap : last_gap;
     last_gap = gap;
@@ -1368,7 +1428,9 @@ static void threads(void)
 void video_start(int w, int h, int x, int y, int cw, int ch)
 {
   threads();
+  burst_at = GetTickCount(); startup = 1;
   lock_in(&lk);
+  memset(&take_cost, 0, sizeof take_cost);
   want.w = w; want.h = h; want.x = x; want.y = y; want.cw = cw; want.ch = ch;
   __atomic_store_n(&live_stream, 0, __ATOMIC_RELEASE);
   slot_out = slot_in; slots_full = 0; video_failed = 0; wanted = 1; asked++;

@@ -7,18 +7,28 @@
     {
       "id": "0x000000DB",
       "name": "CarPlay Full",
-      "version": "0.1.31",
-      "versionCode": 33,
-      "summary": "IHU 3.2. Parked NAVER drag. One 240 px attempt with Windows CE, Qt/QML and DiPO diagnostics. Confirm a clear map. Close Lysview.",
+      "version": "0.1.32",
+      "versionCode": 34,
+      "summary": "IHU 3.2. Faster video handoff and touch redraw retries. Same parked NAVER drag and diagnostics. Close Lysview.",
       "author": "nis057489 + contributors",
-      "url": "packages/0x000000DB-0.1.31.zip",
-      "size": 154357,
-      "sha256": "83a573b9a04cca54ea5ecf04d1cc35710c42d2ee7329b9b56a94fd55bc42f285",
+      "url": "packages/0x000000DB-0.1.32.zip",
+      "size": 155932,
+      "sha256": "44fb39025f92e95723a264f73d5acf3f04f230d1180989a385ad212161b68f08",
       "ihu": [
         "3.2"
       ],
       "icon": "images/0x000000DB.png",
       "versions": [
+        {
+          "version": "0.1.31",
+          "versionCode": 33,
+          "url": "packages/0x000000DB-0.1.31.zip",
+          "size": 154357,
+          "sha256": "83a573b9a04cca54ea5ecf04d1cc35710c42d2ee7329b9b56a94fd55bc42f285",
+          "ihu": [
+            "3.2"
+          ]
+        },
         {
           "version": "0.1.30",
           "versionCode": 32,
@@ -125,16 +135,6 @@
           "url": "packages/0x000000DB-0.1.20.zip",
           "size": 119280,
           "sha256": "4ee996ed0af5452f0d2b20cbf33eb24d8b2a016daaeed2070835e6ebe9ad25a6",
-          "ihu": [
-            "3.2"
-          ]
-        },
-        {
-          "version": "0.1.19",
-          "versionCode": 21,
-          "url": "packages/0x000000DB-0.1.19.zip",
-          "size": 117315,
-          "sha256": "2efd8b10e92f369e10c93237480475e69ee74e0e015d10eb6488a04b3a30503f",
           "ihu": [
             "3.2"
           ]

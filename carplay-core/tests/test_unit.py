@@ -1031,6 +1031,10 @@ class Car:
                 records.extend((struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in settings(*c.size))))
             wait = c.write(*records, struct.pack("<Q", 0), b"".join(struct.pack(">I", len(u)) + u for u in units))      # each with its length in front
             if not wait: c.sent.append(b"".join(b"\0\0\0\1" + u for u in units))
+            if STORY == "route_burst" and not n and not wait:
+                Decoder.ready = now + 95
+                for i in range(72):
+                    route_packet(i)
             rate = 28 if STORY in ("input28", "route_input28") else (c.get(c.TOLD + 0x10) or 60)
             due = now + (wait or 1000 / rate)
             # The phone runs independently of the simulated upload stalls.
@@ -1209,6 +1213,7 @@ def advance(ms):
             if t[1] <= now: t[1] = now + t[0]; w32(SCRATCH + 128, i); call(u32(u32(t[2]) + 24), t[2], SCRATCH + 128)
         PictureSignal.deliver()
         if updates and now >= Textures.next_render:
+            render_start = now
             updates = 0
             if "beforeSynchronizing()" in links:
                 emit("beforeSynchronizing()")
@@ -1222,6 +1227,9 @@ def advance(ms):
                 emit("frameSwapped()")
             if STORY == "renderthrottle": Textures.next_render = now + 33
             if Textures.rate: Textures.next_render = now + 1000 / Textures.rate
+            # A slow render can itself span the next input and worker tick.
+            # Yield to the test at its deadline even if another frame is ready.
+            if now > render_start and now >= end: return
         if ran and any(t.wake <= now or (t.on and t.on()) for t in threads) or born or pending: continue
         if now >= end: return
         soon = [end] + [t.wake for t in threads if t.wake > now] + [t[1] for t in timers.values() if t[1] > now] + [x[0] for x in soon_done]

@@ -5,7 +5,8 @@ BLOCKED_ROUTES = {"route_missing": 5, "route_bad_import": 11, "route_no_pool": 1
 SHARED_ROUTES = ("route_shared", "route_shared_call", "route_shared_popup")
 DIRECT_ROUTES = ("route_direct", "route_home", "route_exit", "route_direct_call", "route_direct_popup",
                  "route_export_sync", "route_partial_sync", "route_mixed", "route_bad_import", "route_no_pool",
-                 "route_finish60", "route_qttiming", "route_ab0", "route_ab1", "route_ab2", "route_ab3")
+                 "route_finish60", "route_qttiming", "route_ab0", "route_ab1", "route_ab2", "route_ab3",
+                 "route_burst", "route_deadline")
 ROUTE_CASES = COMMON_ROUTES + (DIRECT_ROUTES if BUILD_DIRECT else SHARED_ROUTES)
 EGL_CASES += ROUTE_CASES
 WIDE += ROUTE_CASES
@@ -214,6 +215,53 @@ def route_ab0():
 
 
 route_ab1 = route_ab2 = route_ab3 = route_ab0
+
+
+def route_packet(index):
+    # Mix multi-unit length-prefixed packets with an Annex B fallback.
+    units = [b"\x09\xf0", b"\x21" + bytes([index + 1]) * (100 + index * 7)]
+    annex = b"".join(b"\0\0\0\1" + u for u in units)
+    packet = annex if index % 3 == 1 else b"".join(struct.pack(">I", len(u)) + u for u in units)
+    assert not Car.write(struct.pack("<Q", 0), packet)
+    Car.sent.append(annex)
+
+
+def route_burst():
+    connected()
+    live()
+    advance(5900)
+    Car.paused = True
+    advance(180)
+    check("startup burst reaches the decoder byte-for-byte in order without a lost packet",
+          len(Car.sent) > 73 and not Car.lost and Decoder.given == Car.sent, (len(Car.sent), len(Decoder.given)))
+    peaks = [int(n) for n in re.findall(r"input_peak=(\d+)", the_log())]
+    check("startup actually uses the extended compressed queue and reports render lock timing",
+          peaks and 72 <= max(peaks) <= 128 and "lock_max_ms=" in the_log(), peaks)
+    egl_disconnect()
+
+
+def route_deadline():
+    route_start(60)
+    Car.paused = True
+    advance(240)
+    press(3, 1)
+    Textures.next_render = now + 500
+    before = PictureSignal.requests
+    route_packet(0)
+    advance(2)
+    check("arrival wakes the reader before a 4 ms polling cycle", Decoder.given[-1] == Car.sent[-1])
+    advance(5)
+    route_packet(1)
+    advance(6)
+    check("a second publication is held before 16 ms", PictureSignal.requests == before + 1)
+    advance(8)
+    check("touch deadline requests the held picture without a third input", PictureSignal.requests == before + 2)
+    advance(70)
+    check("no repeated reminders for an unchanged picture", PictureSignal.requests == before + 2)
+    Textures.next_render = 0
+    advance(70)
+    press(3, 0)
+    egl_disconnect()
 
 
 def route_qttiming():

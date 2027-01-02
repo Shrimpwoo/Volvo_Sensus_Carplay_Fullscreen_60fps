@@ -1,6 +1,9 @@
 CarPlay Core | Personal, noncommercial project
 Made from Lysview (https://github.com/Lystic317/lysviewv2.0) by way of CarPlay Full (https://github.com/nis057489/Sensus_Fullscreen_Carplay).
 Changed by nis057489 in December 2026: only CarPlay is left, split into a core and an example, with up to 60 pictures a second.
+CarPlay Full 0.1.32 (2027-01-02) adapts the length-aware H.264 reader, frame-ready wake-up,
+input slot reuse and shorter queue lock from nis057489/Sensus-CarPlay-Core (GPL-2.0),
+https://github.com/nis057489/Sensus-CarPlay-Core/tree/c08563d5d79153020c1eebdba4cd3be0a290648d
 Experimental. Not affiliated with Volvo or Apple.
 
 Copyright (C) 2026 Zephyre195

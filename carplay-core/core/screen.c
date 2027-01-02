@@ -555,6 +555,7 @@ typedef struct {
   u32 id, first, source, touching, reminders, last;
 } update_request;
 static update_request outstanding;
+static u32 syncing;                                    /* under request_lock, for the GUI reminder only */
 unsigned screen_fresh_draws(void) { return __atomic_load_n(&screen_drawn, __ATOMIC_RELAXED); }
 unsigned screen_fresh_swaps(void) { return __atomic_load_n(&fresh_swaps, __ATOMIC_RELAXED); }
 static u32 start_closed;
@@ -585,15 +586,17 @@ static struct {
   u32 start, last, fresh, gaps, late, idle, max, waits, wait, upload, uploads, submit, swap;
 } pace;
 
-int screen_requested(int touching, u32 source, int slow_retry)
+int screen_requested(int touching, u32 source, int slow_retry, u32 *ticket, u32 *delay)
 {
   static u32 serial;
   int action = UPDATE_HELD;
+  *ticket = *delay = 0;
   lock_in(&request_lock);
   u32 now = GetTickCount();
   if (!outstanding.id) {
     if (!++serial) ++serial;
     outstanding = (update_request){serial, now, source, !!touching, 0, now};
+    syncing = 0;
     action = UPDATE_FIRST;
   } else {
     u32 elapsed = now - outstanding.last;
@@ -601,6 +604,27 @@ int screen_requested(int touching, u32 source, int slow_retry)
       ++outstanding.reminders;
       outstanding.last = now;
       action = elapsed < 40 ? UPDATE_EARLY : UPDATE_RETRY;
+    } else if (touching && !slow_retry && !outstanding.reminders && !syncing) {
+      /* A second publication got here just before the touch deadline.
+       * Do not wait another entire frame for a third publication. */
+      *ticket = outstanding.id;
+      *delay = 16 - elapsed;
+    }
+  }
+  lock_out(&request_lock);
+  return action;
+}
+
+int screen_touch_retry(u32 ticket)
+{
+  int action = UPDATE_HELD;
+  lock_in(&request_lock);
+  if (ticket && outstanding.id == ticket && !syncing && !outstanding.reminders) {
+    u32 now = GetTickCount(), age = now - outstanding.first;
+    if (age >= 16 && age < 1000) {
+      ++outstanding.reminders;
+      outstanding.last = now;
+      action = age < 40 ? UPDATE_EARLY : UPDATE_RETRY;
     }
   }
   lock_out(&request_lock);
@@ -615,6 +639,7 @@ void screen_sync(void)
 {
   lock_in(&request_lock);
   sync_request = outstanding.id;
+  syncing = sync_request;
   after_request = 0;
   lock_out(&request_lock);
   if (sync_request) sync_tick = GetTickCount();

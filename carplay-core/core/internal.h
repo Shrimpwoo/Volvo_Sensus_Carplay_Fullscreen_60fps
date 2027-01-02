@@ -19,13 +19,14 @@ void touch_stack(int pages);                           /* before a function with
 void carplay_on(int place);                            /* PLACE_... Only in full view are touches passed on */
 enum { START_W = 144, START_H = 64, TIMER_W = 88, BADGE_H = 48, COUNTER_W = 288 };
 int screen_start_contact(u32 now, u32 down);           /* includes a queued press just before Start disappeared */
-void set_start_codes(u8 *p, u32 n);                    /* in place of each unit's length */
 
 /* ---- video.c ---- */
+enum { INPUT_RING_BYTES = 0x70800u };
 extern volatile int video_failed;                      /* 1: the decoder cannot be had */
 void video_start(int width, int height, int crop_x, int crop_y, int crop_w, int crop_h);     /* a new stream */
 void video_push(const u8 *p, u32 n, u32 ts, int config);
 int video_room(void);                                  /* how many more video_push takes now */
+void video_pipeline_log(void);
 void video_stop(void);
 void video_drawn(void);                                /* the picture that video_take gave has been drawn: for the log */
 /* Packed-path reason for the HUD, ordered as in main.qml. */

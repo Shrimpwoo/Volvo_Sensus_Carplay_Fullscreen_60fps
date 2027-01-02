@@ -523,10 +523,10 @@ static void give_back(void)
 
 /* ---- the ring. A record is its length, the data, and zeros up to a multiple of 4; it goes on at the start of the data where it does not
  * fit. Each picture is two records: 8 bytes of time, then H.264. The writer moves `put` on after the length and after the data. */
-#define RING 0x70800u
+#define RING ((u32)INPUT_RING_BYTES)
 typedef struct { u32 magic, put, got, used, readers, stop; u8 data[RING]; } ring_map;      /* stop: the reader is to end, once it is empty */
 static volatile ring_map *ring;
-static HANDLE ring_lock, ring_event;
+static HANDLE ring_lock, ring_event, picture_ready;
 static u8 *picture;
 static u32 at, seen, was_behind;                       /* where we are; `put` a round ago: what is before it has surely arrived in memory */
 static u32 first_seen, got_before, got_moved;
@@ -571,6 +571,7 @@ static DWORD guard(void *unused)
     int others = ring->used || ring->stop;
     if (others) SetEvent(ring_event);
     ReleaseMutex(ring_lock);
+    if (picture_ready) SetEvent(picture_ready);
     if (others) Sleep(10);                             /* so that it is the other one that waits now */
   }
   return 0;
@@ -584,6 +585,7 @@ static int open_ring(void)
     if (r->magic != 0x11435612) { LOGE("[ring] another form: %x", r->magic); return 0; }
     ring_lock = CreateMutexW(0, 0, L"DIPOQUEUELOCK"); ring_event = CreateEventW(0, 0, 0, L"DIPOQUEUEEVENT");
     if (!(picture = ihu_alloc(RING)) || !ring_lock || !ring_event) return 0;
+    picture_ready = CreateEventW(0, 0, 0, 0);          /* private auto-reset hint, polling still works without it */
     ring = r;
     if (thread_start("guard", guard, 0, 0, 100)) guarded = &r->used;
   }
@@ -592,17 +594,6 @@ static int open_ring(void)
   begun = 0; first_seen = 0; need_key = 1; lost = 0;
   LOG("[ring] open: put %u, got %u, used %u, %u open it", ring->put, ring->got, ring->used, ring->readers);
   return 1;
-}
-
-/* The phone sends each unit with its length in front, 4 bytes, the highest first. The decoder wants start codes, which are as long. */
-void set_start_codes(u8 *p, u32 n)
-{
-  static const u8 code[4] = { 0, 0, 0, 1 };
-  u32 i, k;
-#define UNIT_BYTES (k = (u32)p[i] << 24 | p[i + 1] << 16 | p[i + 2] << 8 | p[i + 3])
-  for (i = 0; n - i > 4 && UNIT_BYTES && k <= n - i - 4; i += 4 + k) ;
-  if (i != n) return;                                  /* those are no lengths */
-  for (i = 0; i < n; i += 4 + k) { UNIT_BYTES; memcpy(p + i, code, 4); }
 }
 
 /* count.pictures includes settings and resets on a disconnect. Leave all
@@ -674,8 +665,7 @@ static void show_picture(u32 n, u32 now)
 {
   static int odd;
   h264_info i;
-  set_start_codes(picture, n);
-  h264_look(&i, picture, n);
+  h264_take(&i, picture, n);
   if (!i.starts || i.bad) { if (odd++ < 5) { char h[80]; LOGE("[ring] %u bytes that are no H.264: %s", n, hex_text(h, sizeof h, picture, n, 16)); } return; }
   if (i.body != ~0u) count_input(now);
   count.pictures++; count.bytes += n; came = now;
@@ -705,6 +695,21 @@ static void read_ring(u32 now)
   __sync_synchronize();
   if (behind < was_behind) { LOGE("[ring] overtaken by the writer"); at = seen; was_behind = 0; lost = 1; return; }
   if (ring->got != got_before || !ring->used) { got_before = ring->got; got_moved = now; if (first_seen) begun = 1; }
+  /* A completed writer has released the mutex. Take a snapshot only and
+   * release before copying. A busy writer leaves the old boundary intact. */
+  if (begun && end != seen) {
+    DWORD status = WaitForSingleObject(ring_lock, 0);
+    if (!status) {
+      end = seen = ring->put;
+      u32 available = (end - at + RING) % RING;
+      ReleaseMutex(ring_lock);
+      if (available < behind) { at = end; lost = 1; was_behind = 0; return; }
+      behind = available;
+    } else {
+      if (status == 0x80) ReleaseMutex(ring_lock);
+      seen = end;
+    }
+  }
   if (!begun) {                                        /* the unit's player goes first: it gets its decoder before we ask for one */
     was_behind = behind;
     if (behind && !first_seen) { first_seen = now; got_moved = now; LOG("[ring] something comes"); }
@@ -718,6 +723,7 @@ static void read_ring(u32 now)
     if (at == end || at + 4 == end) break;             /* nothing, or only its length */
     u32 n = *(volatile u32 *)(ring->data + at), from = at + 4, part = RING - from;
     if (!n || n > RING - 8) { LOGE("[ring] a length of %x at %u", n, at); at = seen; lost = 1; break; }
+    if (4 + ((n + 3) & ~3u) > (end - at + RING) % RING) break;
     if (n < part) part = n;
     copy_fast(picture, (const void *)(ring->data + from), part);
     copy_fast(picture + part, (const void *)ring->data, n - part);
@@ -794,8 +800,18 @@ static void speed(u32 now)
   if (!from || t > 8000 || count.pictures < came_then) { from = now | 1; came_then = count.pictures; decoded_then = video_pictures; drawn_then = screen_drawn; least = room; return; }
   if (room < least) least = room;
   if (t < 5000) return;
+  video_pipeline_log();
   LOG("[speed] a second: %u came, %u decoded, %u drawn; the decoder's queue had at least %d places free", (count.pictures - came_then) * 1000 / t, (video_pictures - decoded_then) * 1000 / t, (screen_drawn - drawn_then) * 1000 / t, least);
   from = now | 1; came_then = count.pictures; decoded_then = video_pictures; drawn_then = screen_drawn; least = room;
+}
+
+static void wait_for_picture(int ready, int active)
+{
+  if (ready && active && picture_ready) {
+    DWORD status = WaitForSingleObject(picture_ready, 4);
+    if (!status || status == 258) return;
+  }
+  Sleep(ready ? 4 : 100);
 }
 
 static DWORD worker(void *unused)
@@ -804,7 +820,7 @@ static DWORD worker(void *unused)
   int ready = 0, state = 0;
   (void)unused;
   touch_stack(8);
-  for (;; Sleep(ready ? 4 : 100)) {
+  for (;; wait_for_picture(ready, state)) {
     u32 now = GetTickCount();
     if (trying && (ending || (int)(now - trying) > SETTLE_MS)) { trying = 0; DeleteFileW(kept(L"full-try")); }
     if (ending) {                                      /* the unit's own CarPlay page comes next, perhaps: it needs the unit's size */
@@ -815,7 +831,8 @@ static DWORD worker(void *unused)
     }
     if (ready && now - listed > 2000) { listed = now; programs(); }
     int go = wanted && full;
-    if (now - looked >= (state || !ready ? 40u : 250u)) {
+    int poll = now - looked >= (state || !ready ? 40u : 250u);
+    if (poll) {
       looked = now;
       static u32 searched;
       if (!ready) {
@@ -851,7 +868,7 @@ static DWORD worker(void *unused)
     }
     if (!go || carplay_link != LINK_PHONE) { LOG("[car] %s", !wanted ? "stopped" : !full ? "not on the screen any more" : "the iPhone is gone"); state = 0; end_live(LIVE_NO); continue; }
 
-    if (looked == now) observe_menu(now);
+    if (poll) observe_menu(now);
     if (is.status >= SAID_UNKNOWN) { changed = now; continue; }
     if (taken && is.status != said) {                  /* the menu shows something else: a call, the camera, a message. It has taken the screen back itself */
       LOG("[car] the menu now says %u, it said %u", is.status, said);
@@ -883,7 +900,7 @@ static DWORD worker(void *unused)
     if (video_pictures != decoded) { decoded = video_pictures; decoded_at = now; given = count.pictures; carplay_live = LIVE_YES; if (now - since > 20000) tries = 0; }
     if (carplay_w) {
       const u32 a[4] = { (u32)carplay_x, (u32)carplay_y, (u32)carplay_w, (u32)carplay_h };
-      if (looked == now) { place_touches(a); if (is.input && !word(is.input + 0x38)) poke_word(is.input + 0x38, 1); }
+      if (poll) { place_touches(a); if (is.input && !word(is.input + 0x38)) poke_word(is.input + 0x38, 1); }
     }
     if (now - reported > (now - since < 20000 ? 1000u : 10000u)) {
       reported = now;

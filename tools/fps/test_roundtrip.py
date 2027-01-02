@@ -15,6 +15,7 @@ from fps_schema import (AB_STATUS, BASE_FIELDS, BEFORE_FIELDS, BOTTLENECK_FIELDS
                         PROBE_DETAIL_FIELDS, PROBE_FIELDS, PROBE_REASONS, PROFILE_FIELDS, TRIAL_FIELDS,
                         UPDATE_FIELDS, VERSIONS)
 from analyzer import Sessions
+from compare import compare, continuous, stats
 from record import (CHUNK, MAX_BYTES, Pages, export, read_file, scan_image,
                     validate_ab_transition, validate_row, validate_visit_transition)
 from report import _path_evidence, _route_summary, _unassigned, render
@@ -112,6 +113,38 @@ STEP_B_DIRECT = (bytes(19) + bytes.fromhex("c0 0d 02 28 02 02 04") + bytes(10)
 
 
 class Protocol(unittest.TestCase):
+    def test_before_after_weighting(self):
+        rows = [dict(span_ms=ms, swaps=count, **{"in": rate}, dec=rate, buf=rate, skip=0, replaced=0,
+                     stalls=1, swap_long=2, signals=n, waits=n, touch_queue_n=n, touch_wait_n=n,
+                     touch_queue_ms=n, touch_wait_ms=duration)
+                for ms, count, rate, n, duration in [(500, 25, 58, 2, 8), (1500, 45, 30, 6, 48)]]
+        total = stats(rows)
+        self.assertEqual((total["fps"], total["in"], total["stalls"], total["swap_long"]), (35, 37, 1, 2))
+        self.assertEqual(total["touch_wait"], 7)
+        self.assertEqual(stats(list(filter(continuous, rows)))["fps"], 50)
+        self.assertNotIn("touch_sync", total)
+        self.assertFalse(continuous(dict(rows[0], signals=3)))
+        self.assertEqual(stats([]), {})
+
+    def test_before_after_exports(self):
+        with TemporaryDirectory() as tmp:
+            a, b = Pages(), Pages()
+            a.add(one_page(HEAD20 + WINDOW20))
+            b.add(one_page(HEAD20[:-4] + struct.pack("<I", 2) + WINDOW20))
+            first, second = [export(p, tmp).with_name("record.json") for p in (a, b)]
+            previous = first.read_bytes()
+            result = compare(first, second, tmp).read_text(encoding="utf8")
+            self.assertIn("5.00</td><td>5.00</td><td>+0.00", result)
+            self.assertIn("&gt;2500</td><td>&gt;2500</td><td>—", result)
+            self.assertEqual(first.read_bytes(), previous)
+            with self.assertRaisesRegex(ValueError, "같은 세션"):
+                compare(first, first, tmp)
+            d = json.loads(second.read_bytes())
+            d["rows"][0]["swaps"] = -5
+            second.write_text(json.dumps(d), encoding="utf8")
+            with self.assertRaises(ValueError):
+                compare(first, second, tmp)
+
     def test_cp31_diagnostics(self):
         # Same five time windows as CP30. The three different move counts
         # (43 window, 16 QML, 20 held Qt) must survive independently.

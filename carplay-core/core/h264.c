@@ -1,5 +1,18 @@
 #include "h264.h"
 
+/* Shared by the Annex B fallback and the length-prefixed fast path. */
+static void inspect_unit(h264_info *i, const u8 *p, u32 start, u32 from, u32 to)
+{
+  while (to > from && !p[to - 1]) --to;
+  if (to == from || (p[from] & 0x80)) { ++i->bad; return; }
+  unsigned type = p[from] & 31;
+  ++i->units;
+  i->types |= 1u << type;
+  if (type >= 1 && type <= 5 && i->body == ~0u) i->body = start;
+  if (type == 7 && !i->sps) { i->sps = p + from; i->sps_bytes = to - from; }
+  if (type == 8 && !i->pps) { i->pps = p + from; i->pps_bytes = to - from; }
+}
+
 void h264_look(h264_info *i, const u8 *p, u32 n)
 {
   u32 at = 0, from = 0;
@@ -11,23 +24,38 @@ void h264_look(h264_info *i, const u8 *p, u32 n)
     int code = at + 3 <= n && !p[at] && !p[at + 1] && p[at + 2] == 1;
     if (code || at >= n) {
       u32 to = at < n ? at : n;
-      if (open) {
-        while (to > from && !p[to - 1]) to--;          /* zeros in front of the next start code */
-        if (to == from || p[from] & 0x80) i->bad++;
-        else {
-          int type = p[from] & 31;
-          i->units++;
-          i->types |= 1u << type;
-          if (type >= 1 && type <= 5 && i->body == ~0u) i->body = from >= 4 && !p[from - 4] ? from - 4 : from - 3;
-          if (type == 7 && !i->sps) { i->sps = p + from; i->sps_bytes = to - from; }
-          if (type == 8 && !i->pps) { i->pps = p + from; i->pps_bytes = to - from; }
-        }
-      }
+      if (open) inspect_unit(i, p, from >= 4 && !p[from - 4] ? from - 4 : from - 3, from, to);
       if (!code) return;
       open = 1;
       at += 3;
       from = at;
     } else at++;
+  }
+}
+
+static u32 unit_length(const u8 *p)
+{
+  return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+}
+
+/* Validate the entire record before changing a byte. Jump from one length
+ * to the next instead of scanning the compressed picture for start codes. */
+void h264_take(h264_info *i, u8 *p, u32 n)
+{
+  u32 at = 0;
+  while (n - at > 4) {
+    u32 bytes = unit_length(p + at);
+    if (!bytes || bytes > n - at - 4) break;
+    at += 4 + bytes;
+  }
+  if (!n || at != n) { h264_look(i, p, n); return; }
+  *i = (h264_info){.starts = 1, .body = ~0u};
+  for (at = 0; at < n;) {
+    u32 next = at + 4 + unit_length(p + at);
+    p[at] = p[at + 1] = p[at + 2] = 0;
+    p[at + 3] = 1;
+    inspect_unit(i, p, at, at + 4, next);
+    at = next;
   }
 }
 

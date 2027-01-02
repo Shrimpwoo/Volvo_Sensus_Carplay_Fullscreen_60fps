@@ -71,7 +71,8 @@ int screen_direct_status(void);                       /* -1 waiting, 0 ready/oth
 void screen_draw(void);                                /* on the drawing thread, with Qt's context: draws over what Qt has drawn, and leaves its settings alone */
 enum { UPDATE_HELD, UPDATE_FIRST, UPDATE_RETRY, UPDATE_EARLY };
 enum { REQUEST_SIGNAL = 1, REQUEST_MOVE, REQUEST_TIMER };
-int screen_requested(int touching, unsigned source, int slow_retry);
+int screen_requested(int touching, unsigned source, int slow_retry, unsigned *ticket, unsigned *delay);
+int screen_touch_retry(unsigned ticket);
 void screen_beat(unsigned tick);
 void screen_sync(void);                                 /* optional direct beforeSynchronizing callback */
 void screen_after_sync(void);                          /* optional direct afterSynchronizing callback */
